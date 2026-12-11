@@ -16,6 +16,7 @@ import {
   listHostNginxRevisions,
   rollbackHostNginxRevision,
   type HostNginxSnapshot,
+  type IssueNginxTlsCertResult,
   type NginxCertStatusDto,
   type NginxConfigTestFailedDetails,
   type NginxRevisionDetailDto,
@@ -28,6 +29,7 @@ import { useAuthStore } from '@/stores/authStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import EmptyState from '@/components/common/EmptyState.vue';
 import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
+import HostCertbotModal from '@/components/hosts/sysops/HostCertbotModal.vue';
 import HostNginxVhostModal from '@/components/hosts/sysops/HostNginxVhostModal.vue';
 import { formatCertDaysRemaining, formatUtcTimestamp, isAbortError, truncateDigest } from '@/utils/format';
 
@@ -50,6 +52,7 @@ const snapshot = ref<HostNginxSnapshot | null>(null);
 
 const editorOpen = ref(false);
 const editingVhost = ref<NginxVhostSummaryDto | null>(null);
+const certbotOpen = ref(false);
 
 const historyFilterVhost = ref<string | null>(null);
 const revisions = ref<NginxRevisionSummaryDto[]>([]);
@@ -285,6 +288,12 @@ function handleVhostSaved(res: NginxVhostApplyResponse): void {
   void refresh();
 }
 
+function handleCertbotIssued(res: IssueNginxTlsCertResult): void {
+  certbotOpen.value = false;
+  actionNotice.value = `${res.renewed ? 'Renewed' : 'Issued'} TLS certificate for ${res.domain} (${res.cert_path}).`;
+  void refresh();
+}
+
 async function runConfirmMutation(): Promise<void> {
   if (!props.host || !canConfirmMutation.value) return;
   const host = props.host;
@@ -354,6 +363,7 @@ watch(
     abortAll();
     editorOpen.value = false;
     editingVhost.value = null;
+    certbotOpen.value = false;
     deleteTarget.value = null;
     rollbackTarget.value = null;
     historyFilterVhost.value = null;
@@ -392,6 +402,9 @@ defineExpose({ refresh });
         <span v-if="snapshot" class="badge badge-neutral font-mono">Layout: {{ snapshot.layout }}</span>
       </div>
       <div class="head-actions">
+        <button v-if="isAdmin" type="button" class="btn btn-secondary btn-sm" data-testid="nginx-certbot-btn" :disabled="!snapshot?.installed || submitting" @click="certbotOpen = true">
+          <BaseIcon name="lucide:shield-check" :size="14" /><span>Issue TLS Cert</span>
+        </button>
         <button v-if="isAdmin" type="button" class="btn btn-primary btn-sm" data-testid="nginx-new-vhost-btn" :disabled="!snapshot?.installed || submitting" @click="openCreateVhost">
           <BaseIcon name="plus" :size="14" /><span>New Vhost</span>
         </button>
@@ -490,6 +503,7 @@ defineExpose({ refresh });
     </template>
 
     <HostNginxVhostModal v-if="host" :open="editorOpen" :node-id="host.id" :hostname="host.hostname" :default-layout="snapshot?.layout ?? NGINX_LAYOUT.CONF_D" :editing-vhost="editingVhost" @close="editorOpen = false; editingVhost = null" @saved="handleVhostSaved" />
+    <HostCertbotModal v-if="host" :open="certbotOpen" :node-id="host.id" :hostname="host.hostname" @close="certbotOpen = false" @issued="handleCertbotIssued" />
 
     <Teleport to="body">
       <div v-if="(deleteTarget || rollbackTarget) && host" class="modal-backdrop z-100" :data-testid="deleteTarget ? 'nginx-delete-dialog' : 'nginx-rollback-dialog'" @click.self="closeModals">

@@ -56,6 +56,8 @@ const editingApp = ref<DeployAppDto | null>(null);
 const detailApp = ref<DeployAppDto | null>(null);
 const deleteTarget = ref<DeployAppDto | null>(null);
 const deleteApprovalId = ref('');
+const deleteTeardownRuntime = ref(false);
+const deleteRemoveNginxVhost = ref(false);
 
 // One-time webhook secret shown right after creation or rotation — wiped on dismiss/switch/unmount.
 const webhookSecretOnce = ref<{ appId: string; appName: string; workspaceId: string; secret: string } | null>(null);
@@ -231,19 +233,31 @@ async function handleQuickDeploy(app: DeployAppDto): Promise<void> {
   }
 }
 
+function openDeleteAppConfirm(app: DeployAppDto): void {
+  if (!props.isAdmin || busyId.value) return;
+  deleteTarget.value = app;
+  deleteApprovalId.value = '';
+  deleteTeardownRuntime.value = false;
+  deleteRemoveNginxVhost.value = false;
+  errorMessage.value = null;
+}
+
+function closeDeleteAppConfirm(): void {
+  deleteTarget.value = null;
+  deleteApprovalId.value = '';
+  deleteTeardownRuntime.value = false;
+  deleteRemoveNginxVhost.value = false;
+}
+
 async function handleDeleteApp(app: DeployAppDto): Promise<void> {
   if (!props.isAdmin || busyId.value) return;
-  if (!auth.canBypassFourEyes) {
-    if (deleteTarget.value?.id !== app.id) {
-      deleteTarget.value = app;
-      deleteApprovalId.value = '';
-      errorMessage.value = null;
-      return;
-    }
-    if (!APPROVAL_UUID_REGEX.test(deleteApprovalId.value.trim())) {
-      errorMessage.value = 'Approved 4-Eyes ticket UUID is required to delete this deploy app.';
-      return;
-    }
+  if (deleteTarget.value?.id !== app.id) {
+    openDeleteAppConfirm(app);
+    return;
+  }
+  if (!auth.canBypassFourEyes && !APPROVAL_UUID_REGEX.test(deleteApprovalId.value.trim())) {
+    errorMessage.value = 'Approved 4-Eyes ticket UUID is required to delete this deploy app.';
+    return;
   }
   const reqWs = props.workspaceId;
   mutateEpoch += 1;
@@ -268,16 +282,30 @@ async function handleDeleteApp(app: DeployAppDto): Promise<void> {
       awaitingStepUp = false;
     }
     if (!stepUpToken || myEpoch !== mutateEpoch || ctrl.signal.aborted || props.workspaceId !== reqWs) return;
-    await deleteDeployApp(app.id, stepUpToken, {
+    const teardown = deleteTeardownRuntime.value;
+    const removeVhost = teardown && deleteRemoveNginxVhost.value;
+    const res = await deleteDeployApp(app.id, stepUpToken, {
       approvalRequestId: deleteApprovalId.value.trim() || undefined,
+      teardownRuntime: teardown,
+      removeNginxVhost: removeVhost,
       signal: ctrl.signal,
     });
     if (myEpoch !== mutateEpoch || ctrl.signal.aborted || props.workspaceId !== reqWs) return;
     apps.value = apps.value.filter((a) => a.id !== app.id);
     if (detailApp.value?.id === app.id) detailApp.value = null;
-    deleteTarget.value = null;
-    deleteApprovalId.value = '';
-    actionNotice.value = `Deleted deploy app "${app.name}".`;
+    closeDeleteAppConfirm();
+    const td = res.data?.teardown ?? null;
+    const warnings = td?.warnings ?? [];
+    const warnSuffix = warnings.length > 0 ? ` (warnings: ${warnings.join('; ')})` : '';
+    const ctrInfo =
+      td && typeof td.removed_containers === 'number'
+        ? ` — removed ${td.removed_containers} container(s)${td.removed_nginx_vhost ? ' + Nginx vhost' : ''}`
+        : removeVhost
+          ? ' + Nginx vhost'
+          : '';
+    actionNotice.value = teardown
+      ? `Deleted deploy app "${app.name}" and tore down host runtime${ctrInfo}${warnSuffix}.`
+      : `Deleted deploy app "${app.name}".`;
   } catch (err) {
     if (isAbortError(err) || myEpoch !== mutateEpoch || props.workspaceId !== reqWs) return;
     errorMessage.value = err instanceof Error ? err.message : 'Failed to delete deploy app.';
@@ -346,22 +374,42 @@ defineExpose({ refreshAll });
       <button type="button" class="btn btn-secondary btn-xs" @click="refreshAll">Retry</button>
     </div>
 
-    <div v-if="deleteTarget" class="card delete-confirm-card">
+    <div v-if="deleteTarget" class="card delete-confirm-card" data-testid="deploy-delete-confirm-card">
       <div class="banner-head">
-        <strong>Confirm 4-Eyes Deletion of "{{ deleteTarget.name }}" ({{ deleteTarget.slug }})</strong>
-        <button type="button" class="btn btn-ghost btn-xs" @click="deleteTarget = null; deleteApprovalId = ''">Cancel</button>
+        <strong>Confirm Deletion of "{{ deleteTarget.name }}" ({{ deleteTarget.slug }})</strong>
+        <button type="button" class="btn btn-ghost btn-xs" :disabled="busyId === deleteTarget.id" @click="closeDeleteAppConfirm">Cancel</button>
+      </div>
+      <div v-if="deleteTarget.build_kind !== DEPLOY_BUILD_KIND.K8S_MANIFEST" class="teardown-checks">
+        <label class="teardown-check">
+          <input
+            v-model="deleteTeardownRuntime"
+            type="checkbox"
+            data-testid="deploy-delete-teardown-checkbox"
+            :disabled="busyId === deleteTarget.id"
+          />
+          <span>Also stop &amp; remove host containers/stack (<code>teardown_runtime</code>)</span>
+        </label>
+        <label class="teardown-check">
+          <input
+            v-model="deleteRemoveNginxVhost"
+            type="checkbox"
+            data-testid="deploy-delete-remove-nginx-checkbox"
+            :disabled="busyId === deleteTarget.id || !deleteTeardownRuntime"
+          />
+          <span>Remove managed Nginx vhost (<code>remove_nginx_vhost</code>)</span>
+        </label>
       </div>
       <FourEyesApprovalBar
         v-model="deleteApprovalId"
         :action-kind="ACTION_DEPLOY_APP_DELETE"
         :target-id="deleteTarget.id"
-        :payload="buildDeployAppDeleteApprovalPayload(deleteTarget.id)"
+        :payload="buildDeployAppDeleteApprovalPayload(deleteTarget.id, { teardownRuntime: deleteTeardownRuntime, removeNginxVhost: deleteTeardownRuntime && deleteRemoveNginxVhost })"
         input-test-id="deploy-delete-approval-input"
         mandatory
         :disabled="busyId === deleteTarget.id"
       />
       <div class="row-actions">
-        <button type="button" class="btn btn-danger btn-xs" :disabled="busyId === deleteTarget.id" @click="handleDeleteApp(deleteTarget)">
+        <button type="button" class="btn btn-danger btn-xs" data-testid="deploy-delete-confirm-btn" :disabled="busyId === deleteTarget.id" @click="handleDeleteApp(deleteTarget)">
           Confirm Delete
         </button>
       </div>
@@ -460,7 +508,7 @@ defineExpose({ refreshAll });
           <button v-if="isOperatorOrHigher" type="button" class="btn btn-secondary btn-xs" @click="editingApp = asApp(row); modalOpen = true">
             Edit
           </button>
-          <button v-if="isAdmin" type="button" class="btn btn-danger btn-xs" :disabled="busyId === asApp(row).id" @click="handleDeleteApp(asApp(row))">
+          <button v-if="isAdmin" type="button" class="btn btn-danger btn-xs" :data-testid="`delete-deploy-app-${asApp(row).id}`" :disabled="busyId === asApp(row).id" @click="handleDeleteApp(asApp(row))">
             Delete
           </button>
         </div>
@@ -495,6 +543,8 @@ defineExpose({ refreshAll });
 .banner-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .banner-code { font-size: 12px; color: var(--text-primary); word-break: break-all; }
 .delete-confirm-card { padding: 14px; display: flex; flex-direction: column; gap: 10px; }
+.teardown-checks { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border-radius: var(--rounded-md); background-color: var(--surface-1); border: 1px solid var(--color-border-subtle); }
+.teardown-check { display: inline-flex; align-items: center; gap: 8px; font-size: var(--text-caption); color: var(--text-primary); cursor: pointer; }
 .notice-banner { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 12px 16px; border-radius: var(--rounded-lg); background-color: var(--color-status-online-bg); border: 1px solid var(--color-border-subtle); font-size: var(--text-caption); }
 .err-copy { flex: 1; }
 .cell-col { display: flex; flex-direction: column; gap: 2px; min-width: 0; }

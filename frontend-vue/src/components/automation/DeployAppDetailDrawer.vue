@@ -3,27 +3,50 @@ import { computed, onBeforeUnmount, onUnmounted, ref, useId, watch } from 'vue';
 import { APPROVAL_UUID_REGEX } from '@/api/approvals';
 import {
   ACTION_DEPLOY_APP_MUTATE, ACTION_DEPLOY_APP_ROLLBACK, ACTION_DEPLOY_APP_TRIGGER,
-  DEPLOY_POLL_INTERVAL_MS, buildDeployAppRotateWebhookApprovalPayload, buildDeployEnvMutateApprovalPayload,
-  buildDeployRollbackApprovalPayload, buildDeployTriggerApprovalPayload, buildDeployWebhookUrl,
-  canRollbackDeployRelease, deleteDeployEnvVar, deployBuildKindLabel, deployStatusBadgeClass,
-  getDeployApp, getDeployReleaseLog, isActiveDeployReleaseStatus, isPrivilegedDeployConfig, listDeployEnvVars,
-  listDeployReleases, rollbackDeployRelease, rotateDeployWebhookSecret, triggerDeployApp,
-  upsertDeployEnvVars, type DeployAppDto, type DeployEnvVarDto, type DeployReleaseDto, type DeployReleaseLogDto,
+  DEPLOY_POLL_INTERVAL_MS, DEPLOY_SLOT, DEPLOY_STREAM_PHASE,
+  buildDeployAppRotateWebhookApprovalPayload, buildDeployEnvMutateApprovalPayload,
+  buildDeployReleaseStreamUrl, buildDeployRollbackApprovalPayload, buildDeployTriggerApprovalPayload,
+  buildDeployWebhookUrl, cancelDeployRelease, canRollbackDeployRelease, deleteDeployEnvVar,
+  deployBuildKindLabel, deployStatusBadgeClass, getDeployApp, getDeployReleaseLog,
+  isActiveDeployReleaseStatus, isPrivilegedDeployConfig, listDeployEnvVars, listDeployReleases,
+  rollbackDeployRelease, rotateDeployWebhookSecret, triggerDeployApp, upsertDeployEnvVars,
+  type DeployAppDto, type DeployEnvVarDto, type DeployReleaseDto, type DeployReleaseLogDto,
+  type DeploySlot,
 } from '@/api/deployApps';
+import { SSE_STREAM_STATE, useSseStream } from '@/composables/useSseStream';
 import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import CopyButton from '@/components/common/CopyButton.vue';
 import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
+import LiveStreamTerminal from '@/components/common/LiveStreamTerminal.vue';
 import SlideOverDrawer from '@/components/common/SlideOverDrawer.vue';
+import DeployRuntimePanel from '@/components/automation/DeployRuntimePanel.vue';
 import { capitalizeLabel, formatRelativeTime, isAbortError } from '@/utils/format';
 
 const SUBTAB = {
   RELEASES: 'releases',
+  RUNTIME: 'runtime',
   ENV: 'env',
   WEBHOOK: 'webhook',
 } as const;
 type SubTab = (typeof SUBTAB)[keyof typeof SUBTAB];
+
+const PIPELINE_STEPS = [
+  { key: DEPLOY_STREAM_PHASE.CLONE, label: 'Clone' },
+  { key: DEPLOY_STREAM_PHASE.BUILD, label: 'Build' },
+  { key: DEPLOY_STREAM_PHASE.HEALTHCHECK, label: 'Healthcheck' },
+  { key: DEPLOY_STREAM_PHASE.PROXY_CUTOVER, label: 'Proxy Cutover' },
+  { key: DEPLOY_STREAM_PHASE.DRAIN, label: 'Drain' },
+  { key: DEPLOY_STREAM_PHASE.DONE, label: 'Done' },
+] as const;
+
+function normalizePhaseKey(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const lower = raw.trim().toLowerCase();
+  if (lower === DEPLOY_STREAM_PHASE.SWAP) return DEPLOY_STREAM_PHASE.PROXY_CUTOVER;
+  return lower;
+}
 
 const props = defineProps<{
   open: boolean;
@@ -53,10 +76,14 @@ const loadingReleases = ref(false);
 const loadingLog = ref(false);
 const loadingEnv = ref(false);
 const deploying = ref(false);
+const cancellingRelease = ref(false);
 const rollingBackId = ref<string | null>(null);
 const savingEnv = ref(false);
 const deletingEnvKey = ref<string | null>(null);
 const rotatingSecret = ref(false);
+const streamingReleaseId = ref<string | null>(null);
+const liveSlotOverride = ref<{ slot: DeploySlot; port: number | null } | null>(null);
+const buildStream = useSseStream();
 
 const errorMessage = ref<string | null>(null);
 const actionNotice = ref<string | null>(null);
@@ -105,6 +132,64 @@ const webhookFullUrl = computed(() =>
 const hasActiveRelease = computed(() =>
   releases.value.some((r) => isActiveDeployReleaseStatus(r.status)),
 );
+
+const activeBuildRelease = computed<DeployReleaseDto | null>(() => {
+  if (selectedReleaseId.value) {
+    const sel = releases.value.find((r) => r.id === selectedReleaseId.value);
+    if (sel && isActiveDeployReleaseStatus(sel.status)) return sel;
+  }
+  return releases.value.find((r) => isActiveDeployReleaseStatus(r.status)) ?? null;
+});
+
+const canCancelActiveBuild = computed(() =>
+  Boolean(
+    props.app &&
+      canTriggerDeploy.value &&
+      (activeBuildRelease.value || buildStream.isStreaming.value) &&
+      !cancellingRelease.value,
+  ),
+);
+
+const displayActiveSlot = computed<DeploySlot | null>(
+  () => liveSlotOverride.value?.slot ?? props.app?.active_slot ?? null,
+);
+const displayActivePort = computed<number | null>(
+  () => liveSlotOverride.value?.port ?? props.app?.active_upstream_port ?? null,
+);
+
+const showLiveStreamView = computed(
+  () =>
+    streamingReleaseId.value !== null &&
+    streamingReleaseId.value === selectedReleaseId.value &&
+    buildStream.state.value !== SSE_STREAM_STATE.IDLE &&
+    buildStream.state.value !== SSE_STREAM_STATE.FALLBACK,
+);
+
+const reachedStepIndex = computed<number>(() => {
+  if (buildStream.state.value === SSE_STREAM_STATE.DONE && buildStream.doneResult.value?.exit_code === 0) {
+    return PIPELINE_STEPS.length - 1;
+  }
+  let maxIdx = -1;
+  for (const p of buildStream.phases.value) {
+    const norm = normalizePhaseKey(p.phase);
+    const idx = PIPELINE_STEPS.findIndex((s) => s.key === norm);
+    if (idx > maxIdx) maxIdx = idx;
+  }
+  return maxIdx;
+});
+
+function phasePillClass(idx: number): string {
+  if (buildStream.state.value === SSE_STREAM_STATE.ERROR && idx === reachedStepIndex.value) {
+    return 'badge-rose';
+  }
+  if (idx < reachedStepIndex.value || (idx === PIPELINE_STEPS.length - 1 && reachedStepIndex.value === idx)) {
+    return 'badge-emerald';
+  }
+  if (idx === reachedStepIndex.value) {
+    return 'badge-sky';
+  }
+  return 'badge-neutral';
+}
 
 const triggerApprovalPayload = computed<Record<string, unknown> | null>(() =>
   props.app && needsTriggerGov.value ? buildDeployTriggerApprovalPayload(props.app, props.app.branch, null, []) : null,
@@ -183,15 +268,92 @@ function wipeSecretsAndDrafts(): void {
 function abortAllAsync(): void {
   drawerEpoch += 1;
   stopPolling();
+  buildStream.reset();
+  streamingReleaseId.value = null;
+  liveSlotOverride.value = null;
   loadController?.abort(); loadController = null;
   logController?.abort(); logController = null;
   mutateController?.abort(); mutateController = null;
   loadingReleases.value = false; loadingLog.value = false; loadingEnv.value = false;
-  deploying.value = false; rollingBackId.value = null;
+  deploying.value = false; cancellingRelease.value = false; rollingBackId.value = null;
   savingEnv.value = false; deletingEnvKey.value = null; rotatingSecret.value = false;
   if (awaitingStepUp) {
     awaitingStepUp = false;
     appStore.cancelStepUp();
+  }
+}
+
+async function startReleaseStream(appId: string, releaseId: string): Promise<void> {
+  const myEpoch = drawerEpoch;
+  const reqWs = props.workspaceId;
+  selectedReleaseId.value = releaseId;
+  streamingReleaseId.value = releaseId;
+
+  const outcome = await buildStream.start({
+    url: buildDeployReleaseStreamUrl(appId, releaseId),
+    workspaceId: reqWs,
+    allowFallback: true,
+    onDone: (ev) => {
+      if (ev.summary_json && typeof ev.summary_json === 'object' && !Array.isArray(ev.summary_json)) {
+        const sj = ev.summary_json as Record<string, unknown>;
+        const rawSlot = sj.active_slot ?? sj.slot;
+        if (rawSlot === DEPLOY_SLOT.BLUE || rawSlot === DEPLOY_SLOT.GREEN) {
+          const rawPort = sj.active_upstream_port ?? sj.upstream_port;
+          liveSlotOverride.value = {
+            slot: rawSlot,
+            port: typeof rawPort === 'number' && Number.isFinite(rawPort) ? rawPort : null,
+          };
+        }
+      }
+    },
+  });
+  if (!isCurrent(myEpoch, appId, reqWs)) return;
+
+  if (outcome.status === SSE_STREAM_STATE.FALLBACK) {
+    streamingReleaseId.value = null;
+    if (hasActiveRelease.value) {
+      ensurePolling();
+    }
+    return;
+  }
+
+  if (outcome.status === SSE_STREAM_STATE.DONE || outcome.status === SSE_STREAM_STATE.ERROR) {
+    stopPolling();
+    const ctrl = new AbortController();
+    pollController = ctrl;
+    try {
+      const relRes = await listDeployReleases(appId, { limit: 30 }, ctrl.signal);
+      if (isCurrent(myEpoch, appId, reqWs) && !ctrl.signal.aborted && Array.isArray(relRes.data)) {
+        releases.value = relRes.data;
+      }
+      await syncAppStatus(appId, myEpoch, reqWs, ctrl.signal, true);
+    } catch (err) {
+      if (!isAbortError(err) && isCurrent(myEpoch, appId, reqWs)) {
+        console.warn('DeployAppDetailDrawer: post-stream refresh failed:', err);
+      }
+    }
+  }
+}
+
+async function handleCancelBuild(): Promise<void> {
+  const rel = activeBuildRelease.value;
+  const releaseId = rel?.id ?? streamingReleaseId.value ?? selectedReleaseId.value;
+  if (!props.app || !releaseId || cancellingRelease.value || !canTriggerDeploy.value) return;
+  const appId = props.app.id;
+  const myEpoch = drawerEpoch;
+  cancellingRelease.value = true;
+  errorMessage.value = null;
+  try {
+    await cancelDeployRelease(appId, releaseId);
+    buildStream.stop();
+    if (!isCurrent(myEpoch, appId)) return;
+    actionNotice.value = `Cancellation requested for release ${rel ? `#${rel.release_number}` : releaseId.slice(0, 8)}.`;
+    void pollReleases();
+  } catch (err) {
+    if (isAbortError(err) || !isCurrent(myEpoch, appId)) return;
+    errorMessage.value = err instanceof Error ? err.message : 'Failed to cancel active build.';
+  } finally {
+    if (myEpoch === drawerEpoch) cancellingRelease.value = false;
   }
 }
 
@@ -207,6 +369,15 @@ async function fetchReleaseLog(releaseId: string): Promise<void> {
   const appId = props.app.id;
   const myEpoch = drawerEpoch;
   selectedReleaseId.value = releaseId;
+  const rel = releases.value.find((r) => r.id === releaseId);
+  if (rel && isActiveDeployReleaseStatus(rel.status)) {
+    void startReleaseStream(appId, releaseId);
+    return;
+  }
+  if (streamingReleaseId.value && streamingReleaseId.value !== releaseId) {
+    buildStream.stop();
+    streamingReleaseId.value = null;
+  }
   logController?.abort();
   const ctrl = new AbortController();
   logController = ctrl;
@@ -242,9 +413,14 @@ async function loadDrawerData(): Promise<void> {
     if (!isCurrent(myEpoch, appId, reqWs) || ctrl.signal.aborted) return;
     releases.value = Array.isArray(relRes.data) ? relRes.data : [];
     envVars.value = Array.isArray(envRes.data) ? envRes.data : [];
-    if (hasActiveRelease.value) ensurePolling();
     if (releases.value[0] && !selectedReleaseId.value) {
-      void fetchReleaseLog(releases.value[0].id);
+      if (isActiveDeployReleaseStatus(releases.value[0].status)) {
+        void startReleaseStream(appId, releases.value[0].id);
+      } else {
+        void fetchReleaseLog(releases.value[0].id);
+      }
+    } else if (hasActiveRelease.value) {
+      ensurePolling();
     }
     await syncAppStatus(appId, myEpoch, reqWs, ctrl.signal, false);
   } catch (err) {
@@ -364,7 +540,11 @@ async function handleDeployNow(): Promise<void> {
     selectedReleaseId.value = res.data.id;
     actionNotice.value = `Release #${res.data.release_number} queued.`;
     triggerApprovalId.value = '';
-    ensurePolling();
+    if (isActiveDeployReleaseStatus(res.data.status)) {
+      void startReleaseStream(appId, res.data.id);
+    } else {
+      ensurePolling();
+    }
   } catch (err) {
     if (isAbortError(err) || !isCurrent(myEpoch, appId)) return;
     errorMessage.value = err instanceof Error ? err.message : 'Failed to trigger deployment.';
@@ -568,6 +748,9 @@ async function handleRotateWebhookSecret(): Promise<void> {
         <button type="button" role="tab" class="subtab-btn" :aria-selected="activeSubTab === SUBTAB.RELEASES" data-testid="deploy-subtab-releases" @click="activeSubTab = SUBTAB.RELEASES">
           Releases &amp; Logs
         </button>
+        <button type="button" role="tab" class="subtab-btn" :aria-selected="activeSubTab === SUBTAB.RUNTIME" data-testid="deploy-subtab-runtime" @click="activeSubTab = SUBTAB.RUNTIME">
+          Runtime
+        </button>
         <button type="button" role="tab" class="subtab-btn" :aria-selected="activeSubTab === SUBTAB.ENV" data-testid="deploy-subtab-env" @click="activeSubTab = SUBTAB.ENV">
           Env Vault ({{ envVars.length }})
         </button>
@@ -590,9 +773,30 @@ async function handleRotateWebhookSecret(): Promise<void> {
         <div class="toolbar-row">
           <div class="meta-pills">
             <span class="badge" :class="deployStatusBadgeClass(app.last_status)" data-testid="drawer-app-last-status">{{ capitalizeLabel(app.last_status) }}</span>
-            <span v-if="hasActiveRelease" class="badge badge-amber">Polling every 2s...</span>
+            <span
+              v-if="displayActiveSlot"
+              class="badge font-mono"
+              :class="displayActiveSlot === DEPLOY_SLOT.GREEN ? 'badge-emerald' : 'badge-sky'"
+              data-testid="deploy-active-slot-badge"
+            >
+              {{ displayActiveSlot.toUpperCase() }}<template v-if="displayActivePort"> :{{ displayActivePort }}</template>
+            </span>
+            <span v-if="buildStream.isStreaming.value" class="badge badge-emerald font-mono">Live SSE</span>
+            <span v-else-if="hasActiveRelease" class="badge badge-amber">Polling every 2s...</span>
           </div>
           <div class="btn-row">
+            <button
+              v-if="canCancelActiveBuild"
+              type="button"
+              class="btn btn-danger btn-xs"
+              data-testid="drawer-cancel-release-btn"
+              :disabled="cancellingRelease"
+              @click="handleCancelBuild"
+            >
+              <span v-if="cancellingRelease" class="spinner" aria-hidden="true" />
+              <BaseIcon v-else name="x" :size="13" />
+              <span>Cancel Build</span>
+            </button>
             <button type="button" class="btn btn-secondary btn-xs" :disabled="loadingReleases" @click="loadDrawerData">
               <BaseIcon name="refresh" :size="13" /><span>Refresh</span>
             </button>
@@ -681,7 +885,37 @@ async function handleRotateWebhookSecret(): Promise<void> {
           </table>
         </div>
 
-        <div class="log-card card" data-testid="deploy-build-log-pane">
+        <div v-if="showLiveStreamView" class="phase-strip card" data-testid="deploy-phase-strip">
+          <div class="phase-pills">
+            <span
+              v-for="(step, idx) in PIPELINE_STEPS"
+              :key="step.key"
+              class="badge font-mono"
+              :class="phasePillClass(idx)"
+              :data-testid="`deploy-phase-pill-${step.key}`"
+            >
+              {{ step.label }}
+            </span>
+          </div>
+          <p v-if="buildStream.phaseMessage.value" class="sub-copy font-mono">
+            {{ buildStream.phaseMessage.value }}
+          </p>
+        </div>
+
+        <LiveStreamTerminal
+          v-if="showLiveStreamView"
+          :title="`Live Build Stream${activeBuildRelease ? ` · Release #${activeBuildRelease.release_number}` : ''}`"
+          :state="buildStream.state.value"
+          :lines="buildStream.lines.value"
+          :evicted-lines="buildStream.evictedLines.value"
+          :auto-scroll="buildStream.autoScroll.value"
+          :error-message="buildStream.errorMessage.value"
+          empty-text="Streaming build output from agent..."
+          test-id="deploy-build-log-pane"
+          @toggle-auto-scroll="buildStream.toggleAutoScroll"
+        />
+
+        <div v-else class="log-card card" data-testid="deploy-build-log-pane">
           <div class="log-head">
             <span class="font-mono log-title">
               Build Log {{ activeLog ? `· Release #${activeLog.release_number}` : '' }}
@@ -695,6 +929,14 @@ async function handleRotateWebhookSecret(): Promise<void> {
           <pre class="log-pre font-mono">{{ loadingLog ? 'Loading build log...' : activeLog?.build_log || 'Select a release or click Deploy Now to inspect build output.' }}</pre>
         </div>
       </section>
+
+      <!-- SUBTAB 2: LIVE RUNTIME -->
+      <DeployRuntimePanel
+        v-else-if="activeSubTab === SUBTAB.RUNTIME"
+        :app="app"
+        :workspace-id="workspaceId"
+        :is-operator-or-higher="isOperatorOrHigher"
+      />
 
       <!-- SUBTAB 2: ENV VAULT -->
       <section v-else-if="activeSubTab === SUBTAB.ENV" class="section-stack">
@@ -861,6 +1103,8 @@ async function handleRotateWebhookSecret(): Promise<void> {
 .sub-copy { font-size: 11px; color: var(--text-muted); margin: 0; }
 .compact-badge { align-self: flex-start; width: fit-content; }
 .pad-card { padding: 14px; display: flex; flex-direction: column; gap: 10px; }
+.phase-strip { padding: 10px 12px; display: flex; flex-direction: column; gap: 6px; }
+.phase-pills { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .form-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .env-flags-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .flag-check { display: inline-flex; align-items: center; gap: 6px; font-size: var(--text-caption); color: var(--text-secondary); }

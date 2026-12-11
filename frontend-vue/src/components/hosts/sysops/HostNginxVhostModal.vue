@@ -23,10 +23,15 @@ import { useAuthStore } from '@/stores/authStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import CopyButton from '@/components/common/CopyButton.vue';
 import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
+import HostCertbotModal from '@/components/hosts/sysops/HostCertbotModal.vue';
+import HostNginxWizardForm, { type CertOverridePayload } from '@/components/hosts/sysops/HostNginxWizardForm.vue';
+import type { IssueNginxTlsCertResult } from '@/api/sysops';
 import { formatBytes, isAbortError, truncateDigest } from '@/utils/format';
 
 const EDITOR_VIEW = { EDIT: 'edit', DIFF: 'diff' } as const;
 type EditorView = (typeof EDITOR_VIEW)[keyof typeof EDITOR_VIEW];
+const NGINX_EDITOR_MODE = { WIZARD: 'wizard', RAW: 'raw' } as const;
+type NginxEditorMode = (typeof NGINX_EDITOR_MODE)[keyof typeof NGINX_EDITOR_MODE];
 
 const DEFAULT_VHOST_TEMPLATE =
   'server {\n    listen 80;\n    server_name example.com;\n\n    location / {\n        return 200 "ok\\n";\n    }\n}\n';
@@ -67,6 +72,10 @@ const originalContent = ref('');
 const draftContent = ref('');
 const draftSha256 = ref<string | null>(null);
 const activeView = ref<EditorView>(EDITOR_VIEW.EDIT);
+const editorMode = ref<NginxEditorMode>(NGINX_EDITOR_MODE.WIZARD);
+const certbotOpen = ref(false);
+const certbotInitialDomain = ref('');
+const certOverride = ref<CertOverridePayload | null>(null);
 const approvalRequestId = ref('');
 const gutterRef = ref<HTMLPreElement | null>(null);
 
@@ -236,14 +245,43 @@ async function handleSave(): Promise<void> {
   }
 }
 
+function handleOpenCertbot(domain: string): void {
+  certbotInitialDomain.value = domain;
+  certbotOpen.value = true;
+}
+
+function handleCertbotIssued(result: IssueNginxTlsCertResult): void {
+  certOverride.value = {
+    certPath: result.cert_path,
+    keyPath: result.key_path,
+    domain: result.domain,
+  };
+  certbotOpen.value = false;
+}
+
+function handleWizardSwitchToRaw(payload: {
+  name: string;
+  layout: NginxVhostLayout;
+  content: string;
+  enabled: boolean;
+}): void {
+  draftName.value = payload.name;
+  draftLayout.value = payload.layout;
+  draftContent.value = payload.content;
+  draftEnabled.value = payload.enabled;
+  activeView.value = EDITOR_VIEW.EDIT;
+  editorMode.value = NGINX_EDITOR_MODE.RAW;
+  void refreshDraftSha();
+}
+
 function handleClose(): void {
-  if (saving.value) return;
+  if (saving.value || certbotOpen.value) return;
   abortAll();
   emit('close');
 }
 
 function onKeydown(event: KeyboardEvent): void {
-  if (event.key === 'Escape' && props.open && !saving.value && !app.stepUpPrompt) {
+  if (event.key === 'Escape' && props.open && !saving.value && !certbotOpen.value && !app.stepUpPrompt) {
     event.preventDefault();
     handleClose();
   }
@@ -260,11 +298,15 @@ watch(
       testFailed.value = null;
       approvalRequestId.value = '';
       activeView.value = EDITOR_VIEW.EDIT;
+      certbotOpen.value = false;
+      certOverride.value = null;
       window.addEventListener('keydown', onKeydown);
       if (props.editingVhost) {
+        editorMode.value = NGINX_EDITOR_MODE.RAW;
         loadedVhost.value = null;
         void loadExistingVhost();
       } else {
+        editorMode.value = NGINX_EDITOR_MODE.WIZARD;
         loadedVhost.value = null;
         draftLayout.value = props.defaultLayout;
         draftName.value = props.defaultLayout === NGINX_LAYOUT.CONF_D ? 'app.conf' : 'app';
@@ -275,6 +317,7 @@ watch(
       }
     } else {
       window.removeEventListener('keydown', onKeydown);
+      certbotOpen.value = false;
       abortAll();
     }
   },
@@ -307,95 +350,146 @@ onUnmounted(() => {
           </button>
         </header>
 
-        <div v-if="loadError" class="alert-banner" role="alert">
-          <BaseIcon name="alert-circle" :size="15" /><span class="flex-1">{{ loadError }}</span>
-          <button type="button" class="btn btn-secondary btn-xs" @click="loadExistingVhost">Retry</button>
-        </div>
-
-        <div v-if="conflictMessage" class="conflict-banner" role="alert" data-testid="nginx-editor-conflict-banner">
-          <BaseIcon name="alert-triangle" :size="16" />
-          <div class="conflict-copy"><strong>Optimistic Lock Conflict (409)</strong><span>{{ conflictMessage }}</span></div>
-          <button v-if="isEditing" type="button" class="btn btn-secondary btn-xs" data-testid="nginx-editor-reload-btn" :disabled="loading || saving" @click="loadExistingVhost">
-            <BaseIcon name="refresh" :size="13" /><span>Reload Latest</span>
-          </button>
-        </div>
-
-        <div v-if="testFailed" class="test-fail-box" role="alert" data-testid="nginx-test-failed-banner">
-          <div class="test-fail-head">
-            <BaseIcon name="lucide:shield-alert" :size="16" />
-            <strong>{{ testFailed.rolled_back ? `422 nginx -t Failed (exit ${testFailed.exit_code}) — Auto-Rolled Back Safely` : `CRITICAL: nginx -t Failed (exit ${testFailed.exit_code}) & Automatic Rollback Failed` }}</strong>
-          </div>
-          <pre class="test-fail-stderr font-mono">{{ testFailed.nginx_test_stderr }}</pre>
-          <p v-if="testFailed.restore_error" class="sub-copy font-mono">Restore Error: {{ testFailed.restore_error }}</p>
-        </div>
-
-        <div v-if="saveError" class="alert-banner" role="alert" data-testid="nginx-editor-error">
-          <BaseIcon name="alert-circle" :size="15" /><span>{{ saveError }}</span>
-        </div>
-
-        <div v-if="loading" class="editor-skeleton" aria-busy="true">
-          <USkeleton class="h-10 w-full" /><USkeleton class="h-56 w-full" />
-        </div>
-
-        <template v-else-if="!isEditing || loadedVhost">
-          <div class="meta-form-row">
-            <div class="field-group">
-              <label :for="nameId" class="field-label">Vhost Filename</label>
-              <input :id="nameId" v-model="draftName" type="text" class="input input-sm font-mono" data-testid="nginx-vhost-name-input" :disabled="saving || isEditing" placeholder="app.conf" />
-              <span v-if="nameError" class="field-err">{{ nameError }}</span>
-            </div>
-            <div class="field-group">
-              <label :for="layoutId" class="field-label">Directory Layout</label>
-              <select :id="layoutId" v-model="draftLayout" class="select select-sm font-mono" data-testid="nginx-vhost-layout-select" :disabled="saving || isEditing">
-                <option :value="NGINX_LAYOUT.SITES_AVAILABLE">sites-available / sites-enabled</option>
-                <option :value="NGINX_LAYOUT.CONF_D">conf.d (*.conf)</option>
-              </select>
-            </div>
-            <div class="field-group toggle-col">
-              <label :for="enabledId" class="enable-toggle">
-                <input :id="enabledId" v-model="draftEnabled" type="checkbox" class="ui-switch" data-testid="nginx-vhost-enabled-toggle" :disabled="saving" />
-                <span>{{ draftEnabled ? 'Enabled (active)' : 'Disabled' }}</span>
-              </label>
-            </div>
-          </div>
-
-          <div class="editor-toolbar">
-            <div class="segmented-control" role="tablist" aria-label="Nginx editor view">
-              <button type="button" role="tab" class="segmented-btn" :class="{ 'is-active': activeView === EDITOR_VIEW.EDIT }" :aria-selected="activeView === EDITOR_VIEW.EDIT" data-testid="nginx-editor-tab-edit" @click="activeView = EDITOR_VIEW.EDIT">Config Editor</button>
-              <button type="button" role="tab" class="segmented-btn" :class="{ 'is-active': activeView === EDITOR_VIEW.DIFF }" :aria-selected="activeView === EDITOR_VIEW.DIFF" data-testid="nginx-editor-tab-diff" @click="activeView = EDITOR_VIEW.DIFF">Diff Preview (+{{ diffSummary.added }} / -{{ diffSummary.removed }})</button>
-            </div>
-            <span class="sub-copy font-mono" :class="{ 'text-danger': exceedsLimit }">{{ formatBytes(draftByteLength) }} / {{ formatBytes(MAX_NGINX_VHOST_BYTES) }} · {{ lineCount }} lines</span>
-          </div>
-
-          <div v-if="activeView === EDITOR_VIEW.EDIT" class="code-editor-shell">
-            <pre ref="gutterRef" class="line-gutter font-mono" aria-hidden="true">{{ lineNumbersText }}</pre>
-            <textarea v-model="draftContent" class="code-textarea font-mono" data-testid="nginx-editor-textarea" spellcheck="false" wrap="off" :disabled="saving" aria-label="Nginx virtual host configuration" @scroll="syncGutterScroll" />
-          </div>
-
-          <div v-else class="diff-view font-mono" data-testid="nginx-editor-diff-view">
-            <div v-if="diffSummary.added === 0 && diffSummary.removed === 0" class="diff-empty">No unsaved modifications compared to the active host config.</div>
-            <div v-for="(line, idx) in diffSummary.lines" :key="idx" class="diff-row" :class="{ 'diff-add': line.kind === DIFF_LINE_KIND.ADD, 'diff-rem': line.kind === DIFF_LINE_KIND.REMOVE }">
-              <span class="diff-ln">{{ line.oldLine ?? '' }}</span><span class="diff-ln">{{ line.newLine ?? '' }}</span>
-              <span class="diff-code">{{ line.kind === DIFF_LINE_KIND.ADD ? '+' : line.kind === DIFF_LINE_KIND.REMOVE ? '-' : ' ' }}{{ line.text }}</span>
-            </div>
-          </div>
-
-          <FourEyesApprovalBar v-model="approvalRequestId" :action-kind="ACTION_HOST_NGINX_MUTATE" :target-id="nodeId" :target-label="`${hostname}:${draftName || 'vhost'}`" :payload="approvalPayload" :mandatory="true" :reason="`Apply Nginx vhost ${draftName} on ${hostname}`" input-test-id="nginx-editor-approval-input" queue-btn-test-id="nginx-editor-queue-approval-btn" :disabled="saving" />
-
-          <footer class="modal-actions">
-            <button type="button" class="btn btn-secondary" :disabled="saving" @click="handleClose">Cancel</button>
-            <button type="button" class="btn btn-primary" data-testid="nginx-editor-save-btn" :disabled="!canSave" @click="handleSave">
-              <span v-if="saving" class="spinner" aria-hidden="true" /><span>{{ saving ? 'Testing & Reloading...' : 'Validate (nginx -t) & Apply' }}</span>
+        <div v-if="!isEditing" class="mode-switcher-bar">
+          <div class="segmented-control" role="tablist" aria-label="Nginx vhost creation mode">
+            <button
+              type="button"
+              role="tab"
+              class="segmented-btn"
+              :class="{ 'is-active': editorMode === NGINX_EDITOR_MODE.WIZARD }"
+              :aria-selected="editorMode === NGINX_EDITOR_MODE.WIZARD"
+              data-testid="nginx-mode-wizard-tab"
+              @click="editorMode = NGINX_EDITOR_MODE.WIZARD"
+            >
+              Reverse Proxy Wizard
             </button>
-          </footer>
+            <button
+              type="button"
+              role="tab"
+              class="segmented-btn"
+              :class="{ 'is-active': editorMode === NGINX_EDITOR_MODE.RAW }"
+              :aria-selected="editorMode === NGINX_EDITOR_MODE.RAW"
+              data-testid="nginx-mode-raw-tab"
+              @click="editorMode = NGINX_EDITOR_MODE.RAW"
+            >
+              Raw Config
+            </button>
+          </div>
+        </div>
+
+        <HostNginxWizardForm
+          v-if="!isEditing && editorMode === NGINX_EDITOR_MODE.WIZARD"
+          :node-id="nodeId"
+          :hostname="hostname"
+          :default-layout="defaultLayout"
+          :cert-override="certOverride"
+          @saved="emit('saved', $event)"
+          @open-certbot="handleOpenCertbot"
+          @switch-to-raw="handleWizardSwitchToRaw"
+          @cancel="handleClose"
+        />
+
+        <template v-else>
+          <div v-if="loadError" class="alert-banner" role="alert">
+            <BaseIcon name="alert-circle" :size="15" /><span class="flex-1">{{ loadError }}</span>
+            <button type="button" class="btn btn-secondary btn-xs" @click="loadExistingVhost">Retry</button>
+          </div>
+
+          <div v-if="conflictMessage" class="conflict-banner" role="alert" data-testid="nginx-editor-conflict-banner">
+            <BaseIcon name="alert-triangle" :size="16" />
+            <div class="conflict-copy"><strong>Optimistic Lock Conflict (409)</strong><span>{{ conflictMessage }}</span></div>
+            <button v-if="isEditing" type="button" class="btn btn-secondary btn-xs" data-testid="nginx-editor-reload-btn" :disabled="loading || saving" @click="loadExistingVhost">
+              <BaseIcon name="refresh" :size="13" /><span>Reload Latest</span>
+            </button>
+          </div>
+
+          <div v-if="testFailed" class="test-fail-box" role="alert" data-testid="nginx-test-failed-banner">
+            <div class="test-fail-head">
+              <BaseIcon name="lucide:shield-alert" :size="16" />
+              <strong>{{ testFailed.rolled_back ? `422 nginx -t Failed (exit ${testFailed.exit_code}) — Auto-Rolled Back Safely` : `CRITICAL: nginx -t Failed (exit ${testFailed.exit_code}) & Automatic Rollback Failed` }}</strong>
+            </div>
+            <pre class="test-fail-stderr font-mono">{{ testFailed.nginx_test_stderr }}</pre>
+            <p v-if="testFailed.restore_error" class="sub-copy font-mono">Restore Error: {{ testFailed.restore_error }}</p>
+          </div>
+
+          <div v-if="saveError" class="alert-banner" role="alert" data-testid="nginx-editor-error">
+            <BaseIcon name="alert-circle" :size="15" /><span>{{ saveError }}</span>
+          </div>
+
+          <div v-if="loading" class="editor-skeleton" aria-busy="true">
+            <USkeleton class="h-10 w-full" /><USkeleton class="h-56 w-full" />
+          </div>
+
+          <template v-else-if="!isEditing || loadedVhost">
+            <div class="meta-form-row">
+              <div class="field-group">
+                <label :for="nameId" class="field-label">Vhost Filename</label>
+                <input :id="nameId" v-model="draftName" type="text" class="input input-sm font-mono" data-testid="nginx-vhost-name-input" :disabled="saving || isEditing" placeholder="app.conf" />
+                <span v-if="nameError" class="field-err">{{ nameError }}</span>
+              </div>
+              <div class="field-group">
+                <label :for="layoutId" class="field-label">Directory Layout</label>
+                <select :id="layoutId" v-model="draftLayout" class="select select-sm font-mono" data-testid="nginx-vhost-layout-select" :disabled="saving || isEditing">
+                  <option :value="NGINX_LAYOUT.SITES_AVAILABLE">sites-available / sites-enabled</option>
+                  <option :value="NGINX_LAYOUT.CONF_D">conf.d (*.conf)</option>
+                </select>
+              </div>
+              <div class="field-group toggle-col">
+                <label :for="enabledId" class="enable-toggle">
+                  <input :id="enabledId" v-model="draftEnabled" type="checkbox" class="ui-switch" data-testid="nginx-vhost-enabled-toggle" :disabled="saving" />
+                  <span>{{ draftEnabled ? 'Enabled (active)' : 'Disabled' }}</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="editor-toolbar">
+              <div class="segmented-control" role="tablist" aria-label="Nginx editor view">
+                <button type="button" role="tab" class="segmented-btn" :class="{ 'is-active': activeView === EDITOR_VIEW.EDIT }" :aria-selected="activeView === EDITOR_VIEW.EDIT" data-testid="nginx-editor-tab-edit" @click="activeView = EDITOR_VIEW.EDIT">Config Editor</button>
+                <button type="button" role="tab" class="segmented-btn" :class="{ 'is-active': activeView === EDITOR_VIEW.DIFF }" :aria-selected="activeView === EDITOR_VIEW.DIFF" data-testid="nginx-editor-tab-diff" @click="activeView = EDITOR_VIEW.DIFF">Diff Preview (+{{ diffSummary.added }} / -{{ diffSummary.removed }})</button>
+              </div>
+              <span class="sub-copy font-mono" :class="{ 'text-danger': exceedsLimit }">{{ formatBytes(draftByteLength) }} / {{ formatBytes(MAX_NGINX_VHOST_BYTES) }} · {{ lineCount }} lines</span>
+            </div>
+
+            <div v-if="activeView === EDITOR_VIEW.EDIT" class="code-editor-shell">
+              <pre ref="gutterRef" class="line-gutter font-mono" aria-hidden="true">{{ lineNumbersText }}</pre>
+              <textarea v-model="draftContent" class="code-textarea font-mono" data-testid="nginx-editor-textarea" spellcheck="false" wrap="off" :disabled="saving" aria-label="Nginx virtual host configuration" @scroll="syncGutterScroll" />
+            </div>
+
+            <div v-else class="diff-view font-mono" data-testid="nginx-editor-diff-view">
+              <div v-if="diffSummary.added === 0 && diffSummary.removed === 0" class="diff-empty">No unsaved modifications compared to the active host config.</div>
+              <div v-for="(line, idx) in diffSummary.lines" :key="idx" class="diff-row" :class="{ 'diff-add': line.kind === DIFF_LINE_KIND.ADD, 'diff-rem': line.kind === DIFF_LINE_KIND.REMOVE }">
+                <span class="diff-ln">{{ line.oldLine ?? '' }}</span><span class="diff-ln">{{ line.newLine ?? '' }}</span>
+                <span class="diff-code">{{ line.kind === DIFF_LINE_KIND.ADD ? '+' : line.kind === DIFF_LINE_KIND.REMOVE ? '-' : ' ' }}{{ line.text }}</span>
+              </div>
+            </div>
+
+            <FourEyesApprovalBar v-model="approvalRequestId" :action-kind="ACTION_HOST_NGINX_MUTATE" :target-id="nodeId" :target-label="`${hostname}:${draftName || 'vhost'}`" :payload="approvalPayload" :mandatory="true" :reason="`Apply Nginx vhost ${draftName} on ${hostname}`" input-test-id="nginx-editor-approval-input" queue-btn-test-id="nginx-editor-queue-approval-btn" :disabled="saving" />
+
+            <footer class="modal-actions">
+              <button type="button" class="btn btn-secondary" :disabled="saving" @click="handleClose">Cancel</button>
+              <button type="button" class="btn btn-primary" data-testid="nginx-editor-save-btn" :disabled="!canSave" @click="handleSave">
+                <span v-if="saving" class="spinner" aria-hidden="true" /><span>{{ saving ? 'Testing & Reloading...' : 'Validate (nginx -t) & Apply' }}</span>
+              </button>
+            </footer>
+          </template>
         </template>
       </section>
     </div>
   </Teleport>
+
+  <HostCertbotModal
+    :open="certbotOpen"
+    :node-id="nodeId"
+    :hostname="hostname"
+    :initial-domain="certbotInitialDomain"
+    @close="certbotOpen = false"
+    @issued="handleCertbotIssued"
+  />
 </template>
 
 <style scoped>
 .ngx-dialog { width: min(940px, 96vw); max-height: 92vh; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; }
+.mode-switcher-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .modal-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
 .head-meta { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1; }
 .sub-row, .editor-toolbar, .modal-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }

@@ -273,6 +273,11 @@ function startPollingRun(runId: string): void {
   scheduleNextPoll(runId, myEpoch);
 }
 
+function handleStreamRefresh(): void {
+  if (!activeRun.value) return;
+  void pollOnce(activeRun.value.id, pollEpoch);
+}
+
 function upsertRecentRun(run: ScriptRunSummaryDto): void {
   const exists = recentRuns.value.some((r) => r.id === run.id);
   recentRuns.value = exists
@@ -691,6 +696,7 @@ defineExpose({ refreshAll });
       :polling="polling"
       :cancelling="cancelling"
       @cancel="handleCancelRun"
+      @refresh-run="handleStreamRefresh"
     />
 
     <section class="card sr-card">

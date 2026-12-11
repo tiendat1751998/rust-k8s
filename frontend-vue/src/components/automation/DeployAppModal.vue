@@ -6,24 +6,40 @@ import {
   DEFAULT_COMPOSE_PATH,
   DEFAULT_DEPLOY_BRANCH,
   DEFAULT_DEPLOY_CONTEXT_DIR,
+  DEFAULT_DEPLOY_HEALTHCHECK_PATH,
+  DEFAULT_DEPLOY_HEALTHCHECK_TIMEOUT_SECS,
   DEFAULT_DOCKERFILE_PATH,
   DEPLOY_BUILD_KIND,
+  DEPLOY_HEALTHCHECK_KIND,
+  MAX_DEPLOY_CPU_MILLICORES,
+  MAX_DEPLOY_HEALTHCHECK_TIMEOUT_SECS,
+  MAX_DEPLOY_MEMORY_MB,
+  MIN_DEPLOY_CPU_MILLICORES,
+  MIN_DEPLOY_HEALTHCHECK_TIMEOUT_SECS,
+  MIN_DEPLOY_MEMORY_MB,
   buildDeployAppCreateApprovalPayload,
   buildDeployAppUpdateApprovalPayload,
   createDeployApp,
   deriveDeploySlug,
   isPrivilegedDeployConfig,
   updateDeployApp,
+  validateDeployDockerNetworkClient,
+  validateDeployHealthcheckPathClient,
+  validateDeployVolumeBindingClient,
   type CreateDeployAppRequest,
   type DeployAppDto,
   type DeployBuildKind,
+  type DeployVolumeBinding,
+  type HealthcheckKind,
   type UpdateDeployAppRequest,
 } from '@/api/deployApps';
+import { validateNginxServerNameClient } from '@/api/sysops';
 import type { ClusterKind, ClusterSummaryDto, HostSummaryDto } from '@/api/hosts';
 import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
+import DeployAdvancedConfigSection from '@/components/automation/DeployAdvancedConfigSection.vue';
 import { isAbortError } from '@/utils/format';
 
 const K8S_CLUSTER_KIND: ClusterKind = 'kubernetes';
@@ -88,6 +104,15 @@ const allowBindMounts = ref(false);
 const autoDeploy = ref(false);
 const requireApproval = ref(false);
 const approvalRequestId = ref('');
+const healthcheckKind = ref<HealthcheckKind>(DEPLOY_HEALTHCHECK_KIND.TCP);
+const healthcheckPath = ref(DEFAULT_DEPLOY_HEALTHCHECK_PATH);
+const healthcheckTimeoutSecs = ref<string | number>(DEFAULT_DEPLOY_HEALTHCHECK_TIMEOUT_SECS);
+const nginxAutoProxy = ref(false);
+const memoryMb = ref<string | number>('');
+const cpuMillicores = ref<string | number>('');
+const dockerNetwork = ref('');
+const volumeBindings = ref<DeployVolumeBinding[]>([]);
+const allowExistingVolumes = ref(false);
 
 const submitting = ref(false);
 const errorMessage = ref<string | null>(null);
@@ -110,12 +135,28 @@ function parseOptPort(raw: string | number | null | undefined): number | null {
   return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : null;
 }
 
-const nextSpecPrivileged = computed(() =>
-  isPrivilegedDeployConfig({
+function parseOptIntInRange(
+  raw: string | number | null | undefined,
+  min: number,
+  max: number,
+): number | null {
+  const t = String(raw ?? '').trim();
+  if (!t || !/^\d+$/.test(t)) return null;
+  const n = Number.parseInt(t, 10);
+  return Number.isInteger(n) && n >= min && n <= max ? n : null;
+}
+
+const nextSpecPrivileged = computed(() => {
+  const ex = isEditMode.value ? props.app : null;
+  const effHostPort = clearPorts.value ? null : parseOptPort(hostPort.value) ?? ex?.host_port ?? null;
+  return isPrivilegedDeployConfig({
     allow_bind_mounts: !isK8sKind.value && allowBindMounts.value,
+    allow_existing_volumes: !isK8sKind.value && allowExistingVolumes.value,
+    nginx_auto_proxy: !isK8sKind.value && nginxAutoProxy.value,
+    host_port: effHostPort,
     k8s_namespace: isK8sKind.value ? k8sNamespace.value : null,
-  }),
-);
+  });
+});
 
 const requiresGovernance = computed(() => {
   if (nextSpecPrivileged.value) return true;
@@ -128,6 +169,16 @@ const blockedByNonAdmin = computed(() => requiresGovernance.value && !auth.isAdm
 const approvalPayload = computed<Record<string, unknown> | null>(() => {
   if (!requiresGovernance.value) return null;
   const ex = isEditMode.value ? props.app : null;
+  const effDomain = clearPublicDomain.value
+    ? null
+    : publicDomain.value.trim() || ex?.public_domain || null;
+  const cleanVols: DeployVolumeBinding[] = isDockerfileKind.value
+    ? volumeBindings.value.map((v) => ({
+        source: v.source.trim(),
+        target: v.target.trim(),
+        read_only: Boolean(v.read_only),
+      }))
+    : [];
   const specInput = {
     slug: ex ? ex.slug : slug.value.trim(),
     build_kind: buildKind.value,
@@ -141,6 +192,10 @@ const approvalPayload = computed<Record<string, unknown> | null>(() => {
     manifest_path: isK8sKind.value ? manifestPath.value.trim() || ex?.manifest_path || null : null,
     build_context_dir: buildContextDir.value.trim() || ex?.build_context_dir || DEFAULT_DEPLOY_CONTEXT_DIR,
     allow_bind_mounts: !isK8sKind.value && allowBindMounts.value,
+    allow_existing_volumes: !isK8sKind.value && allowExistingVolumes.value,
+    nginx_auto_proxy: !isK8sKind.value && nginxAutoProxy.value,
+    public_domain: effDomain,
+    volume_bindings: cleanVols,
     auto_deploy: autoDeploy.value,
     require_approval: requireApproval.value,
     target_port: clearPorts.value ? null : parseOptPort(targetPort.value) ?? ex?.target_port ?? null,
@@ -189,6 +244,54 @@ const validationError = computed<string | null>(() => {
     const effTarget = parsedTargetPort ?? (isEditMode.value ? props.app?.target_port ?? null : null);
     if (rawHostPort && effTarget === null) {
       return 'Host port requires a target port.';
+    }
+  }
+  if (!isK8sKind.value) {
+    if (nginxAutoProxy.value) {
+      const effDomain = clearPublicDomain.value ? '' : publicDomain.value.trim();
+      if (!effDomain) {
+        return 'Public domain (FQDN) is required when Zero-Downtime Auto-Proxy is enabled.';
+      }
+      const domErr = validateNginxServerNameClient(effDomain);
+      if (domErr) return domErr;
+      const effTargetPort = clearPorts.value
+        ? null
+        : parseOptPort(targetPort.value) ?? (isEditMode.value ? props.app?.target_port ?? null : null);
+      if (isDockerfileKind.value && effTargetPort === null) {
+        return 'Target port is required for Dockerfile Zero-Downtime Auto-Proxy.';
+      }
+    }
+    if (healthcheckKind.value === DEPLOY_HEALTHCHECK_KIND.HTTP) {
+      const pathErr = validateDeployHealthcheckPathClient(healthcheckPath.value);
+      if (pathErr) return pathErr;
+    }
+    if (
+      parseOptIntInRange(
+        healthcheckTimeoutSecs.value,
+        MIN_DEPLOY_HEALTHCHECK_TIMEOUT_SECS,
+        MAX_DEPLOY_HEALTHCHECK_TIMEOUT_SECS,
+      ) === null
+    ) {
+      return `Healthcheck timeout must be between ${MIN_DEPLOY_HEALTHCHECK_TIMEOUT_SECS} and ${MAX_DEPLOY_HEALTHCHECK_TIMEOUT_SECS} seconds.`;
+    }
+    const rawMem = String(memoryMb.value ?? '').trim();
+    if (rawMem && parseOptIntInRange(rawMem, MIN_DEPLOY_MEMORY_MB, MAX_DEPLOY_MEMORY_MB) === null) {
+      return `Memory limit must be between ${MIN_DEPLOY_MEMORY_MB} and ${MAX_DEPLOY_MEMORY_MB} MiB.`;
+    }
+    const rawCpu = String(cpuMillicores.value ?? '').trim();
+    if (
+      rawCpu &&
+      parseOptIntInRange(rawCpu, MIN_DEPLOY_CPU_MILLICORES, MAX_DEPLOY_CPU_MILLICORES) === null
+    ) {
+      return `CPU limit must be between ${MIN_DEPLOY_CPU_MILLICORES} and ${MAX_DEPLOY_CPU_MILLICORES} millicores.`;
+    }
+    const netErr = validateDeployDockerNetworkClient(dockerNetwork.value);
+    if (netErr) return netErr;
+    if (isDockerfileKind.value) {
+      for (const vol of volumeBindings.value) {
+        const volErr = validateDeployVolumeBindingClient(vol, allowBindMounts.value);
+        if (volErr) return volErr;
+      }
     }
   }
   if (requiresGovernance.value && !auth.canBypassFourEyes) {
@@ -244,6 +347,20 @@ function hydrateFromProps(): void {
     allowBindMounts.value = props.app.allow_bind_mounts;
     autoDeploy.value = props.app.auto_deploy;
     requireApproval.value = props.app.require_approval;
+    healthcheckKind.value = props.app.healthcheck_kind ?? DEPLOY_HEALTHCHECK_KIND.TCP;
+    healthcheckPath.value = props.app.healthcheck_path || DEFAULT_DEPLOY_HEALTHCHECK_PATH;
+    healthcheckTimeoutSecs.value =
+      props.app.healthcheck_timeout_secs ?? DEFAULT_DEPLOY_HEALTHCHECK_TIMEOUT_SECS;
+    nginxAutoProxy.value = Boolean(props.app.nginx_auto_proxy);
+    memoryMb.value = props.app.memory_mb ? String(props.app.memory_mb) : '';
+    cpuMillicores.value = props.app.cpu_millicores ? String(props.app.cpu_millicores) : '';
+    dockerNetwork.value = props.app.docker_network ?? '';
+    volumeBindings.value = (props.app.volume_bindings ?? []).map((v) => ({
+      source: v.source,
+      target: v.target,
+      read_only: Boolean(v.read_only),
+    }));
+    allowExistingVolumes.value = Boolean(props.app.allow_existing_volumes);
   } else {
     name.value = '';
     slug.value = '';
@@ -265,6 +382,15 @@ function hydrateFromProps(): void {
     allowBindMounts.value = false;
     autoDeploy.value = false;
     requireApproval.value = false;
+    healthcheckKind.value = DEPLOY_HEALTHCHECK_KIND.TCP;
+    healthcheckPath.value = DEFAULT_DEPLOY_HEALTHCHECK_PATH;
+    healthcheckTimeoutSecs.value = DEFAULT_DEPLOY_HEALTHCHECK_TIMEOUT_SECS;
+    nginxAutoProxy.value = false;
+    memoryMb.value = '';
+    cpuMillicores.value = '';
+    dockerNetwork.value = '';
+    volumeBindings.value = [];
+    allowExistingVolumes.value = false;
   }
 }
 
@@ -384,6 +510,65 @@ async function handleSubmit(): Promise<void> {
 
     const parsedTargetPort = parseOptPort(targetPort.value);
     const parsedHostPort = parseOptPort(hostPort.value);
+    const parsedHcTimeout = parseOptIntInRange(
+      healthcheckTimeoutSecs.value,
+      MIN_DEPLOY_HEALTHCHECK_TIMEOUT_SECS,
+      MAX_DEPLOY_HEALTHCHECK_TIMEOUT_SECS,
+    );
+    const parsedMemoryMb = parseOptIntInRange(memoryMb.value, MIN_DEPLOY_MEMORY_MB, MAX_DEPLOY_MEMORY_MB);
+    const parsedCpuMillicores = parseOptIntInRange(
+      cpuMillicores.value,
+      MIN_DEPLOY_CPU_MILLICORES,
+      MAX_DEPLOY_CPU_MILLICORES,
+    );
+    const cleanDockerNetwork = dockerNetwork.value.trim();
+    const cleanVolumes: DeployVolumeBinding[] = isDockerfileKind.value
+      ? volumeBindings.value.map((v) => ({
+          source: v.source.trim(),
+          target: v.target.trim(),
+          read_only: Boolean(v.read_only),
+        }))
+      : [];
+    const advancedFields = !isK8sKind.value
+      ? {
+          ...(healthcheckKind.value !== DEPLOY_HEALTHCHECK_KIND.TCP || isEditMode.value
+            ? { healthcheck_kind: healthcheckKind.value }
+            : {}),
+          ...(healthcheckPath.value.trim() !== DEFAULT_DEPLOY_HEALTHCHECK_PATH ||
+          healthcheckKind.value === DEPLOY_HEALTHCHECK_KIND.HTTP ||
+          isEditMode.value
+            ? { healthcheck_path: healthcheckPath.value.trim() || DEFAULT_DEPLOY_HEALTHCHECK_PATH }
+            : {}),
+          ...(parsedHcTimeout !== null &&
+          (parsedHcTimeout !== DEFAULT_DEPLOY_HEALTHCHECK_TIMEOUT_SECS || isEditMode.value)
+            ? { healthcheck_timeout_secs: parsedHcTimeout }
+            : {}),
+          ...(nginxAutoProxy.value || isEditMode.value
+            ? { nginx_auto_proxy: nginxAutoProxy.value }
+            : {}),
+          ...(parsedMemoryMb !== null
+            ? { memory_mb: parsedMemoryMb }
+            : isEditMode.value && props.app?.memory_mb !== null && props.app?.memory_mb !== undefined
+              ? { clear_memory_mb: true }
+              : {}),
+          ...(parsedCpuMillicores !== null
+            ? { cpu_millicores: parsedCpuMillicores }
+            : isEditMode.value && props.app?.cpu_millicores !== null && props.app?.cpu_millicores !== undefined
+              ? { clear_cpu_millicores: true }
+              : {}),
+          ...(cleanDockerNetwork
+            ? { docker_network: cleanDockerNetwork }
+            : isEditMode.value && props.app?.docker_network
+              ? { clear_docker_network: true }
+              : {}),
+          ...(cleanVolumes.length > 0 || (isEditMode.value && (props.app?.volume_bindings?.length ?? 0) > 0)
+            ? { volume_bindings: cleanVolumes }
+            : {}),
+          ...(allowExistingVolumes.value || isEditMode.value
+            ? { allow_existing_volumes: allowExistingVolumes.value }
+            : {}),
+        }
+      : {};
     let savedDto: DeployAppDto;
     if (isEditMode.value && props.app) {
       const req: UpdateDeployAppRequest = {
@@ -393,6 +578,7 @@ async function handleSubmit(): Promise<void> {
         build_context_dir: buildContextDir.value.trim() || DEFAULT_DEPLOY_CONTEXT_DIR,
         auto_deploy: autoDeploy.value,
         require_approval: requireApproval.value,
+        ...advancedFields,
         ...(isK8sKind.value
           ? {
               cluster_id: clusterId.value.trim(),
@@ -444,6 +630,7 @@ async function handleSubmit(): Promise<void> {
         build_context_dir: buildContextDir.value.trim() || DEFAULT_DEPLOY_CONTEXT_DIR,
         auto_deploy: autoDeploy.value,
         require_approval: requireApproval.value,
+        ...advancedFields,
         ...(isK8sKind.value
           ? {
               cluster_id: clusterId.value.trim(),
@@ -627,6 +814,22 @@ async function handleSubmit(): Promise<void> {
               </label>
             </div>
           </div>
+
+          <DeployAdvancedConfigSection
+            v-if="!isK8sKind"
+            v-model:healthcheck-kind="healthcheckKind"
+            v-model:healthcheck-path="healthcheckPath"
+            v-model:healthcheck-timeout-secs="healthcheckTimeoutSecs"
+            v-model:nginx-auto-proxy="nginxAutoProxy"
+            v-model:memory-mb="memoryMb"
+            v-model:cpu-millicores="cpuMillicores"
+            v-model:docker-network="dockerNetwork"
+            v-model:volume-bindings="volumeBindings"
+            v-model:allow-existing-volumes="allowExistingVolumes"
+            :is-dockerfile="isDockerfileKind"
+            :allow-bind-mounts="allowBindMounts"
+            :disabled="submitting"
+          />
 
           <div class="toggle-stack">
             <label class="switch-card">

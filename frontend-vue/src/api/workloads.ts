@@ -962,6 +962,10 @@ export async function pullDockerImage(
   });
 }
 
+export function buildDockerImagePullStreamUrl(): string {
+  return '/api/v1/workloads/docker/images/pull/stream';
+}
+
 export async function deleteDockerImage(
   imageId: string,
   opts: {

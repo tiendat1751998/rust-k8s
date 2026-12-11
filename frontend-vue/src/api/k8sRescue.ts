@@ -563,6 +563,25 @@ export async function getHostJournal(
   );
 }
 
+export function buildHostJournalStreamUrl(
+  nodeId: string,
+  unit: string,
+  lines = K8S_RESCUE_DEFAULT_JOURNAL_LINES,
+  follow = true,
+): string {
+  const cleanUnit = unit.trim();
+  const boundedLines = Math.min(
+    JOURNAL_MAX_LINES,
+    Math.max(JOURNAL_MIN_LINES, Math.trunc(lines || K8S_RESCUE_DEFAULT_JOURNAL_LINES)),
+  );
+  const params = new URLSearchParams({
+    unit: cleanUnit,
+    lines: String(boundedLines),
+    follow: follow ? 'true' : 'false',
+  });
+  return `/api/v1/hosts/${encodeURIComponent(nodeId)}/journal/stream?${params.toString()}`;
+}
+
 export async function runHostSystemdOp(
   nodeId: string,
   payload: HostSystemdOpRequest,

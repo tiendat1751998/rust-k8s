@@ -6,6 +6,7 @@ import {
   ACTION_HOST_PACKAGES_MUTATE,
   APT_UPGRADE_MODE,
   MAX_APT_UPGRADE_PACKAGES,
+  buildHostPackagesUpgradeStreamUrl,
   buildPackagesRefreshApprovalPayload,
   buildPackagesUpgradeApprovalPayload,
   listHostPackages,
@@ -15,12 +16,14 @@ import {
   type HostPackagesOpResultDto,
   type HostPackagesSnapshot,
 } from '@/api/sysops';
+import { SSE_STREAM_STATE, useSseStream } from '@/composables/useSseStream';
 import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import CopyButton from '@/components/common/CopyButton.vue';
 import EmptyState from '@/components/common/EmptyState.vue';
 import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
+import LiveStreamTerminal from '@/components/common/LiveStreamTerminal.vue';
 import { formatUtcTimestamp, isAbortError, splitRedactedSegments } from '@/utils/format';
 
 const PKG_OP_KIND = {
@@ -57,6 +60,7 @@ const selectedNames = ref<string[]>([]);
 const pendingOp = ref<PkgOpKind | null>(null);
 const opApprovalId = ref('');
 const opError = ref<string | null>(null);
+const upgradeSse = useSseStream();
 
 let listController: AbortController | null = null;
 let opController: AbortController | null = null;
@@ -104,6 +108,45 @@ const canConfirmOp = computed(() => {
 
 const outputLines = computed(() => (lastOpResult.value?.output ?? '').split(/\r?\n/));
 
+const showLiveUpgradeTerminal = computed(() => {
+  const st = upgradeSse.state.value;
+  return (
+    pendingOp.value !== null &&
+    pendingOp.value !== PKG_OP_KIND.REFRESH &&
+    (st === SSE_STREAM_STATE.CONNECTING ||
+      st === SSE_STREAM_STATE.STREAMING ||
+      upgradeSse.lines.value.length > 0)
+  );
+});
+
+function extractOpResultDto(raw: unknown): HostPackagesOpResultDto | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const candidate = raw as Partial<HostPackagesOpResultDto>;
+  if (
+    typeof candidate.exit_code === 'number' &&
+    candidate.snapshot &&
+    typeof candidate.snapshot === 'object' &&
+    Array.isArray(candidate.snapshot.upgradable)
+  ) {
+    return candidate as HostPackagesOpResultDto;
+  }
+  return null;
+}
+
+function applyOpSuccess(kind: PkgOpKind, data: HostPackagesOpResultDto): void {
+  lastOpResult.value = data;
+  outputExpanded.value = true;
+  snapshot.value = data.snapshot;
+  const stillAvailable = new Set(data.snapshot.upgradable.map((p) => p.name));
+  selectedNames.value = selectedNames.value.filter((n) => stillAvailable.has(n));
+  pendingOp.value = null;
+  opApprovalId.value = '';
+  actionNotice.value =
+    kind === PKG_OP_KIND.REFRESH
+      ? `APT index refreshed (${data.duration_ms} ms).`
+      : `Upgraded ${data.upgraded_packages.length} package(s) in ${data.duration_ms} ms.`;
+}
+
 function cancelStepUpIfWaiting(): void {
   if (awaitingStepUp) {
     awaitingStepUp = false;
@@ -116,6 +159,7 @@ function abortAll(): void {
   listController = null;
   opController?.abort();
   opController = null;
+  upgradeSse.stop();
   loading.value = false;
   executing.value = false;
   cancelStepUpIfWaiting();
@@ -175,10 +219,12 @@ function openOpModal(kind: PkgOpKind): void {
   pendingOp.value = kind;
   opApprovalId.value = '';
   opError.value = null;
+  upgradeSse.reset();
 }
 
 function closeOpModal(): void {
   if (executing.value) return;
+  upgradeSse.reset();
   pendingOp.value = null;
   opApprovalId.value = '';
   opError.value = null;
@@ -215,32 +261,94 @@ async function confirmOp(): Promise<void> {
       approvalRequestId: opApprovalId.value.trim() || undefined,
       signal: ctrl.signal,
     };
-    const res =
-      kind === PKG_OP_KIND.REFRESH
-        ? await refreshHostAptIndex(host.id, opts)
-        : await upgradeHostPackages(
-            host.id,
-            {
-              mode:
-                kind === PKG_OP_KIND.UPGRADE_SECURITY
-                  ? APT_UPGRADE_MODE.SECURITY_ONLY
-                  : APT_UPGRADE_MODE.SELECTED_PACKAGES,
-              packages: kind === PKG_OP_KIND.UPGRADE_SECURITY ? [] : selectedNames.value,
-            },
-            opts,
-          );
+    if (kind === PKG_OP_KIND.REFRESH) {
+      const res = await refreshHostAptIndex(host.id, opts);
+      if (opController !== ctrl || ctrl.signal.aborted) return;
+      applyOpSuccess(kind, res.data);
+      return;
+    }
+
+    const upgradeReq = {
+      mode:
+        kind === PKG_OP_KIND.UPGRADE_SECURITY
+          ? APT_UPGRADE_MODE.SECURITY_ONLY
+          : APT_UPGRADE_MODE.SELECTED_PACKAGES,
+      packages: kind === PKG_OP_KIND.UPGRADE_SECURITY ? [] : [...selectedNames.value],
+    };
+
+    const outcome = await upgradeSse.start({
+      url: buildHostPackagesUpgradeStreamUrl(host.id),
+      method: 'POST',
+      body: upgradeReq,
+      stepUpToken,
+      approvalRequestId: opApprovalId.value.trim() || undefined,
+      allowFallback: true,
+    });
     if (opController !== ctrl || ctrl.signal.aborted) return;
-    lastOpResult.value = res.data;
-    outputExpanded.value = true;
-    snapshot.value = res.data.snapshot;
-    const stillAvailable = new Set(res.data.snapshot.upgradable.map((p) => p.name));
-    selectedNames.value = selectedNames.value.filter((n) => stillAvailable.has(n));
-    pendingOp.value = null;
-    opApprovalId.value = '';
-    actionNotice.value =
-      kind === PKG_OP_KIND.REFRESH
-        ? `APT index refreshed (${res.data.duration_ms} ms).`
-        : `Upgraded ${res.data.upgraded_packages.length} package(s) in ${res.data.duration_ms} ms.`;
+
+    if (outcome.status === SSE_STREAM_STATE.DONE) {
+      const parsed = extractOpResultDto(outcome.done?.summary_json);
+      const exitCode = parsed ? parsed.exit_code : (outcome.done?.exit_code ?? 0);
+      const streamedOutput = upgradeSse.lines.value.map((l) => l.text).join('\n');
+      const fallbackSnap = snapshot.value ?? {
+        checked_at: new Date().toISOString(),
+        apt_available: true,
+        upgradable: [],
+        total_upgradable: 0,
+        security_upgradable: 0,
+        truncated: false,
+        reboot_required: false,
+        reboot_required_pkgs: [],
+      };
+      const resultDto: HostPackagesOpResultDto = parsed ?? {
+        mode: upgradeReq.mode,
+        upgraded_packages: upgradeReq.packages,
+        exit_code: exitCode,
+        duration_ms: 0,
+        output: streamedOutput,
+        output_truncated: upgradeSse.evictedLines.value > 0,
+        reboot_required: fallbackSnap.reboot_required,
+        snapshot: fallbackSnap,
+      };
+      if (exitCode !== 0) {
+        lastOpResult.value = resultDto;
+        outputExpanded.value = true;
+        if (parsed) {
+          snapshot.value = parsed.snapshot;
+        } else {
+          void refresh();
+        }
+        opError.value = `APT upgrade exited with non-zero code ${exitCode}. Inspect output for details.`;
+        return;
+      }
+      applyOpSuccess(kind, resultDto);
+      if (!parsed) {
+        void refresh();
+      }
+      return;
+    }
+
+    if (outcome.status === SSE_STREAM_STATE.FALLBACK) {
+      const maybeDirect =
+        outcome.jsonPayload && typeof outcome.jsonPayload === 'object'
+          ? extractOpResultDto((outcome.jsonPayload as { data?: unknown }).data)
+          : null;
+      if (maybeDirect) {
+        applyOpSuccess(kind, maybeDirect);
+        return;
+      }
+      const res = await upgradeHostPackages(host.id, upgradeReq, opts);
+      if (opController !== ctrl || ctrl.signal.aborted) return;
+      applyOpSuccess(kind, res.data);
+      return;
+    }
+
+    if (outcome.status === SSE_STREAM_STATE.CANCELLED) {
+      opError.value = 'APT upgrade stream cancelled.';
+      return;
+    }
+
+    opError.value = outcome.message || 'APT package upgrade failed.';
   } catch (err) {
     if (isAbortError(err) || opController !== ctrl) return;
     opError.value = err instanceof Error ? err.message : 'APT package operation failed.';
@@ -494,6 +602,25 @@ defineExpose({ refresh });
             <span>{{ opError }}</span>
           </div>
 
+          <div v-if="upgradeSse.currentPhase.value && executing" class="phase-pill-row font-mono" data-testid="pkg-upgrade-phase-banner">
+            <span class="badge badge-sky">{{ upgradeSse.currentPhase.value }}</span>
+            <span class="sub-copy">{{ upgradeSse.phaseMessage.value }}</span>
+          </div>
+
+          <LiveStreamTerminal
+            v-if="showLiveUpgradeTerminal"
+            title="Live APT Upgrade Output"
+            :state="upgradeSse.state.value"
+            :lines="upgradeSse.lines.value"
+            :evicted-lines="upgradeSse.evictedLines.value"
+            :auto-scroll="upgradeSse.autoScroll.value"
+            :error-message="upgradeSse.errorMessage.value"
+            empty-text="Streaming apt-get output..."
+            max-height-class="sm"
+            test-id="pkg-upgrade-live-terminal"
+            @toggle-auto-scroll="upgradeSse.toggleAutoScroll()"
+          />
+
           <FourEyesApprovalBar
             v-model="opApprovalId"
             :action-kind="ACTION_HOST_PACKAGES_MUTATE"
@@ -508,6 +635,15 @@ defineExpose({ refresh });
           />
 
           <footer class="modal-actions">
+            <button
+              v-if="executing && upgradeSse.isStreaming.value"
+              type="button"
+              class="btn btn-danger"
+              data-testid="pkg-op-abort-stream-btn"
+              @click="upgradeSse.stop()"
+            >
+              Stop Stream
+            </button>
             <button type="button" class="btn btn-secondary" data-testid="pkg-op-cancel-btn" :disabled="executing" @click="closeOpModal">Cancel</button>
             <button type="button" class="btn btn-primary" data-testid="pkg-op-confirm-btn" :disabled="!canConfirmOp" @click="confirmOp">
               <span v-if="executing" class="spinner" aria-hidden="true" />
@@ -538,7 +674,8 @@ defineExpose({ refresh });
 .text-primary-val { color: var(--color-primary); }
 .skeleton-box { display: flex; flex-direction: column; gap: 8px; padding: 16px; }
 .meta-foot, .sub-copy { font-size: 11px; color: var(--text-muted); }
-.pkg-modal { width: min(600px, 95vw); max-height: 90vh; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; }
+.pkg-modal { width: min(640px, 95vw); max-height: 90vh; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; }
+.phase-pill-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .modal-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .modal-title { font-size: var(--text-title-sm); font-weight: 600; }
 </style>

@@ -8,18 +8,42 @@ export type DeployBuildKind = (typeof DEPLOY_BUILD_KIND)[keyof typeof DEPLOY_BUI
 
 export const DEPLOY_APP_STATUS = {
   IDLE: 'idle', QUEUED: 'queued', BUILDING: 'building', DEPLOYING: 'deploying',
-  SUCCEEDED: 'succeeded', FAILED: 'failed', ROLLED_BACK: 'rolled_back',
+  SUCCEEDED: 'succeeded', FAILED: 'failed', ROLLED_BACK: 'rolled_back', CANCELLED: 'cancelled',
 } as const;
 export type DeployAppLastStatus = (typeof DEPLOY_APP_STATUS)[keyof typeof DEPLOY_APP_STATUS];
 
 export const DEPLOY_RELEASE_STATUS = {
   QUEUED: 'queued', BUILDING: 'building', DEPLOYING: 'deploying',
-  SUCCEEDED: 'succeeded', FAILED: 'failed', ROLLED_BACK: 'rolled_back',
+  SUCCEEDED: 'succeeded', FAILED: 'failed', ROLLED_BACK: 'rolled_back', CANCELLED: 'cancelled',
 } as const;
 export type DeployReleaseStatus = (typeof DEPLOY_RELEASE_STATUS)[keyof typeof DEPLOY_RELEASE_STATUS];
 
 export const DEPLOY_TRIGGER_KIND = { MANUAL: 'manual', WEBHOOK: 'webhook', ROLLBACK: 'rollback' } as const;
 export type DeployTriggerKind = (typeof DEPLOY_TRIGGER_KIND)[keyof typeof DEPLOY_TRIGGER_KIND];
+
+export const DEPLOY_HEALTHCHECK_KIND = {
+  HTTP: 'http',
+  TCP: 'tcp',
+  CONTAINER: 'container',
+} as const;
+export type HealthcheckKind = (typeof DEPLOY_HEALTHCHECK_KIND)[keyof typeof DEPLOY_HEALTHCHECK_KIND];
+
+export const DEPLOY_SLOT = {
+  BLUE: 'blue',
+  GREEN: 'green',
+} as const;
+export type DeploySlot = (typeof DEPLOY_SLOT)[keyof typeof DEPLOY_SLOT];
+
+export const DEPLOY_STREAM_PHASE = {
+  CLONE: 'clone',
+  BUILD: 'build',
+  HEALTHCHECK: 'healthcheck',
+  PROXY_CUTOVER: 'proxy_cutover',
+  SWAP: 'swap',
+  DRAIN: 'drain',
+  DONE: 'done',
+} as const;
+export type DeployStreamPhase = (typeof DEPLOY_STREAM_PHASE)[keyof typeof DEPLOY_STREAM_PHASE];
 
 export const ACTION_DEPLOY_APP_MUTATE = 'deploy.app.mutate';
 export const ACTION_DEPLOY_APP_DELETE = 'deploy.app.delete';
@@ -31,9 +55,60 @@ export const DEFAULT_DEPLOY_BRANCH = 'main';
 export const DEFAULT_DEPLOY_CONTEXT_DIR = '.';
 export const DEFAULT_DOCKERFILE_PATH = 'Dockerfile';
 export const DEFAULT_COMPOSE_PATH = 'docker-compose.yml';
+export const DEFAULT_DEPLOY_HEALTHCHECK_PATH = '/healthz';
+export const DEFAULT_DEPLOY_HEALTHCHECK_TIMEOUT_SECS = 15;
+export const MIN_DEPLOY_HEALTHCHECK_TIMEOUT_SECS = 1;
+export const MAX_DEPLOY_HEALTHCHECK_TIMEOUT_SECS = 120;
+export const MIN_DEPLOY_MEMORY_MB = 64;
+export const MAX_DEPLOY_MEMORY_MB = 65_536;
+export const MIN_DEPLOY_CPU_MILLICORES = 100;
+export const MAX_DEPLOY_CPU_MILLICORES = 64_000;
+export const MAX_DEPLOY_VOLUME_BINDINGS = 32;
 export const KUBE_SYSTEM_NS = 'kube-system';
 export const MAX_DEPLOY_SLUG_LEN = 48;
 export const MAX_DEPLOY_ENV_VARS = 128;
+
+export interface DeployVolumeBinding {
+  source: string;
+  target: string;
+  read_only: boolean;
+}
+
+export interface DeployRuntimeContainerDto {
+  id: string;
+  names: string[];
+  image: string;
+  state: string;
+  status: string;
+  ports: string[];
+  created_at?: number | null;
+  labels?: Record<string, string>;
+}
+
+export interface DeployAppRuntimeDto {
+  app_id: string;
+  slug: string;
+  node_id?: string | null;
+  build_kind?: DeployBuildKind;
+  active_slot?: DeploySlot | null;
+  active_upstream_port?: number | null;
+  nginx_vhost_filename?: string | null;
+  public_domain?: string | null;
+  containers: DeployRuntimeContainerDto[];
+  checked_at?: string | null;
+}
+
+export interface GitDeployTeardownResultDto {
+  removed_containers: number;
+  removed_nginx_vhost: boolean;
+  warnings: string[];
+}
+
+export interface DeleteDeployAppResponse {
+  deleted: boolean;
+  id: string;
+  teardown?: GitDeployTeardownResultDto | null;
+}
 
 export interface DeployCallOptions { approvalRequestId?: string; signal?: AbortSignal }
 
@@ -49,6 +124,21 @@ export interface DeployAppDto {
   last_status: DeployAppLastStatus; last_commit_sha: string | null; last_deployed_at: string | null;
   last_webhook_at: string | null; created_by: string | null; created_at: string; updated_at: string;
   webhook_secret?: string | null;
+  healthcheck_kind?: HealthcheckKind;
+  healthcheck_path?: string;
+  healthcheck_timeout_secs?: number;
+  nginx_auto_proxy?: boolean;
+  active_slot?: DeploySlot | null;
+  active_upstream_port?: number | null;
+  nginx_vhost_filename?: string | null;
+  memory_mb?: number | null;
+  clear_memory_mb?: boolean;
+  cpu_millicores?: number | null;
+  clear_cpu_millicores?: boolean;
+  docker_network?: string | null;
+  clear_docker_network?: boolean;
+  volume_bindings?: DeployVolumeBinding[];
+  allow_existing_volumes?: boolean;
 }
 
 export interface CreateDeployAppRequest {
@@ -58,6 +148,18 @@ export interface CreateDeployAppRequest {
   dockerfile_path?: string | null; compose_path?: string | null; manifest_path?: string | null;
   build_context_dir?: string | null; target_port?: number | null; host_port?: number | null;
   public_domain?: string | null; allow_bind_mounts?: boolean; auto_deploy?: boolean; require_approval?: boolean;
+  healthcheck_kind?: HealthcheckKind;
+  healthcheck_path?: string;
+  healthcheck_timeout_secs?: number;
+  nginx_auto_proxy?: boolean;
+  memory_mb?: number | null;
+  clear_memory_mb?: boolean;
+  cpu_millicores?: number | null;
+  clear_cpu_millicores?: boolean;
+  docker_network?: string | null;
+  clear_docker_network?: boolean;
+  volume_bindings?: DeployVolumeBinding[];
+  allow_existing_volumes?: boolean;
 }
 
 export interface UpdateDeployAppRequest {
@@ -67,6 +169,18 @@ export interface UpdateDeployAppRequest {
   manifest_path?: string; build_context_dir?: string; target_port?: number | null; clear_ports?: boolean;
   host_port?: number | null; public_domain?: string; clear_public_domain?: boolean;
   allow_bind_mounts?: boolean; auto_deploy?: boolean; require_approval?: boolean;
+  healthcheck_kind?: HealthcheckKind;
+  healthcheck_path?: string;
+  healthcheck_timeout_secs?: number;
+  nginx_auto_proxy?: boolean;
+  memory_mb?: number | null;
+  clear_memory_mb?: boolean;
+  cpu_millicores?: number | null;
+  clear_cpu_millicores?: boolean;
+  docker_network?: string | null;
+  clear_docker_network?: boolean;
+  volume_bindings?: DeployVolumeBinding[];
+  allow_existing_volumes?: boolean;
 }
 
 export interface DeployEnvVarDto {
@@ -98,7 +212,9 @@ export interface DeployAppSpecInput {
   node_id?: string | null; cluster_id?: string | null; k8s_namespace?: string | null;
   repo_url: string; branch?: string | null; dockerfile_path?: string | null;
   compose_path?: string | null; manifest_path?: string | null; build_context_dir?: string | null;
-  allow_bind_mounts?: boolean; auto_deploy?: boolean; require_approval?: boolean;
+  allow_bind_mounts?: boolean; allow_existing_volumes?: boolean; nginx_auto_proxy?: boolean;
+  public_domain?: string | null; volume_bindings?: DeployVolumeBinding[];
+  auto_deploy?: boolean; require_approval?: boolean;
   target_port?: number | null; host_port?: number | null;
 }
 
@@ -114,8 +230,18 @@ export const isActiveDeployReleaseStatus = (status: DeployReleaseStatus | Deploy
 export const isKubeSystemNs = (ns: string | null | undefined): boolean =>
   (ns ?? '').trim().toLowerCase() === KUBE_SYSTEM_NS;
 
-export const isPrivilegedDeployConfig = (spec: { allow_bind_mounts?: boolean; k8s_namespace?: string | null }): boolean =>
-  Boolean(spec.allow_bind_mounts) || isKubeSystemNs(spec.k8s_namespace);
+export const isPrivilegedDeployConfig = (spec: {
+  allow_bind_mounts?: boolean;
+  allow_existing_volumes?: boolean;
+  nginx_auto_proxy?: boolean;
+  host_port?: number | null;
+  k8s_namespace?: string | null;
+}): boolean =>
+  Boolean(spec.allow_bind_mounts) ||
+  Boolean(spec.allow_existing_volumes) ||
+  Boolean(spec.nginx_auto_proxy) ||
+  (typeof spec.host_port === 'number' && Number.isFinite(spec.host_port) && spec.host_port > 0 && spec.host_port < 1024) ||
+  isKubeSystemNs(spec.k8s_namespace);
 
 export function canRollbackDeployRelease(
   app: Pick<DeployAppDto, 'build_kind'>,
@@ -149,11 +275,36 @@ export function deployStatusBadgeClass(status: DeployAppLastStatus | DeployRelea
   }
 }
 
+function insertStage6ApprovalFields(
+  obj: Record<string, unknown>,
+  spec: {
+    allow_existing_volumes?: boolean;
+    nginx_auto_proxy?: boolean;
+    public_domain?: string | null;
+    volume_bindings?: readonly DeployVolumeBinding[];
+  },
+): void {
+  if (spec.allow_existing_volumes) {
+    obj.allow_existing_volumes = true;
+  }
+  if (spec.nginx_auto_proxy) {
+    obj.nginx_auto_proxy = true;
+    obj.public_domain = spec.public_domain?.trim() || null;
+  }
+  if (spec.volume_bindings && spec.volume_bindings.length > 0) {
+    obj.volume_bindings = spec.volume_bindings.map((v) => ({
+      source: v.source.trim(),
+      target: v.target.trim(),
+      read_only: Boolean(v.read_only),
+    }));
+  }
+}
+
 function normalizeSpecFields(input: DeployAppSpecInput): Record<string, unknown> {
   const isDf = input.build_kind === DEPLOY_BUILD_KIND.DOCKERFILE;
   const isCmp = input.build_kind === DEPLOY_BUILD_KIND.COMPOSE;
   const isK8s = input.build_kind === DEPLOY_BUILD_KIND.K8S_MANIFEST;
-  return {
+  const obj: Record<string, unknown> = {
     slug: input.slug.trim(),
     build_kind: input.build_kind,
     node_id: input.node_id?.trim() || null,
@@ -171,6 +322,15 @@ function normalizeSpecFields(input: DeployAppSpecInput): Record<string, unknown>
     target_port: input.target_port ?? null,
     host_port: input.host_port ?? null,
   };
+  if (!isK8s) {
+    insertStage6ApprovalFields(obj, {
+      allow_existing_volumes: input.allow_existing_volumes,
+      nginx_auto_proxy: input.nginx_auto_proxy,
+      public_domain: input.public_domain,
+      volume_bindings: isDf ? input.volume_bindings : undefined,
+    });
+  }
+  return obj;
 }
 
 /** 1:1 parity with `crates/control-plane/src/deploy/spec.rs:582-686` & `apps.rs:571,645`. */
@@ -182,7 +342,77 @@ export const buildDeployAppUpdateApprovalPayload = (appId: string, input: Deploy
   ...normalizeSpecFields(input),
 });
 
-export const buildDeployAppDeleteApprovalPayload = (appId: string): Record<string, unknown> => ({ app_id: appId.trim() });
+export function isDeployVolumeBindMount(source: string): boolean {
+  const s = source.trim();
+  return s.startsWith('/') || s.startsWith('.') || s.startsWith('~') || s.includes('/') || s.includes('\\');
+}
+
+export function validateDeployHealthcheckPathClient(path: string): string | null {
+  const t = path.trim();
+  if (!t || t.length > 256 || !t.startsWith('/') || t.includes('..') || t.includes('\\') || /[\s#\x00-\x1f\x7f]/.test(t)) {
+    return 'Healthcheck path must start with / and contain no whitespace, "..", or "#".';
+  }
+  return null;
+}
+
+export function validateDeployDockerNetworkClient(raw: string): string | null {
+  const t = raw.trim();
+  if (!t) return null;
+  if (t.length > 128 || /[\s\x00-\x1f\x7f]/.test(t)) {
+    return 'Docker network must be 1-128 chars with no whitespace.';
+  }
+  const lower = t.toLowerCase();
+  if (
+    lower === 'host' ||
+    lower.startsWith('host:') ||
+    lower.startsWith('container:') ||
+    lower.startsWith('ns:') ||
+    lower.startsWith('service:')
+  ) {
+    return `Docker network "${t}" is forbidden for security isolation.`;
+  }
+  if (lower !== 'bridge' && lower !== 'none' && !/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$/.test(t)) {
+    return 'Docker network name must match ^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$.';
+  }
+  return null;
+}
+
+export function validateDeployVolumeBindingClient(
+  binding: DeployVolumeBinding,
+  allowBindMounts: boolean,
+): string | null {
+  const src = binding.source.trim();
+  const tgt = binding.target.trim();
+  if (!src) return 'Volume source is required.';
+  if (!tgt || !tgt.startsWith('/') || tgt.includes('..') || /[\s\x00-\x1f\x7f]/.test(tgt)) {
+    return 'Volume target must be an absolute container path starting with /.';
+  }
+  if (isDeployVolumeBindMount(src)) {
+    if (!allowBindMounts) {
+      return `Host bind mount "${src}" requires "Allow Host Bind Mounts" (Admin-Only).`;
+    }
+    if (!src.startsWith('/') || src.includes('..') || /[\s\x00-\x1f\x7f]/.test(src)) {
+      return 'Host bind mount source must be a normalized absolute path without "..".';
+    }
+  } else if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$/.test(src)) {
+    return `Named volume "${src}" must match ^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$.`;
+  }
+  return null;
+}
+
+export const buildDeployAppDeleteApprovalPayload = (
+  appId: string,
+  opts?: { teardownRuntime?: boolean; removeNginxVhost?: boolean },
+): Record<string, unknown> => {
+  if (opts?.teardownRuntime || opts?.removeNginxVhost) {
+    return {
+      app_id: appId.trim(),
+      teardown_runtime: Boolean(opts.teardownRuntime),
+      remove_nginx_vhost: Boolean(opts.removeNginxVhost),
+    };
+  }
+  return { app_id: appId.trim() };
+};
 
 export const buildDeployAppRotateWebhookApprovalPayload = (appId: string): Record<string, unknown> => ({
   app_id: appId.trim(),
@@ -207,25 +437,31 @@ export function buildDeployTriggerApprovalPayload(
 ): Record<string, unknown> {
   const sortedRegs = [...registryIds].map((r) => r.trim()).filter(Boolean)
     .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-  return {
+  const payload: Record<string, unknown> = {
     app_id: app.id, repo_url: app.repo_url, branch: branch?.trim() || app.branch,
     commit_sha: commitSha?.trim() || null, build_kind: app.build_kind, node_id: app.node_id,
     cluster_id: app.cluster_id, k8s_namespace: app.k8s_namespace, dockerfile_path: app.dockerfile_path,
     compose_path: app.compose_path, manifest_path: app.manifest_path,
     build_context_dir: app.build_context_dir, allow_bind_mounts: app.allow_bind_mounts, registry_ids: sortedRegs,
   };
+  insertStage6ApprovalFields(payload, app);
+  return payload;
 }
 
-export const buildDeployRollbackApprovalPayload = (
+export function buildDeployRollbackApprovalPayload(
   app: DeployAppDto,
   release: Pick<DeployReleaseDto, 'id' | 'commit_sha' | 'image_tag'>,
-): Record<string, unknown> => ({
-  app_id: app.id, release_id: release.id, commit_sha: release.commit_sha ?? null,
-  image_tag: release.image_tag ?? null, repo_url: app.repo_url, build_kind: app.build_kind,
-  node_id: app.node_id, cluster_id: app.cluster_id, k8s_namespace: app.k8s_namespace,
-  dockerfile_path: app.dockerfile_path, compose_path: app.compose_path, manifest_path: app.manifest_path,
-  build_context_dir: app.build_context_dir, allow_bind_mounts: app.allow_bind_mounts,
-});
+): Record<string, unknown> {
+  const payload: Record<string, unknown> = {
+    app_id: app.id, release_id: release.id, commit_sha: release.commit_sha ?? null,
+    image_tag: release.image_tag ?? null, repo_url: app.repo_url, build_kind: app.build_kind,
+    node_id: app.node_id, cluster_id: app.cluster_id, k8s_namespace: app.k8s_namespace,
+    dockerfile_path: app.dockerfile_path, compose_path: app.compose_path, manifest_path: app.manifest_path,
+    build_context_dir: app.build_context_dir, allow_bind_mounts: app.allow_bind_mounts,
+  };
+  insertStage6ApprovalFields(payload, app);
+  return payload;
+}
 
 function govOpts(
   method: string,
@@ -286,13 +522,23 @@ export function updateDeployApp(
 }
 
 export function deleteDeployApp(
-  appId: string, stepUpToken?: string, opts: DeployCallOptions = {},
-): Promise<ApiEnvelope<{ deleted: boolean; id: string }>> {
+  appId: string,
+  stepUpToken?: string,
+  opts: DeployCallOptions & { teardownRuntime?: boolean; removeNginxVhost?: boolean } = {},
+): Promise<ApiEnvelope<DeleteDeployAppResponse>> {
   const id = appId.trim();
-  return apiClient.request<{ deleted: boolean; id: string }>(`/api/v1/deploy/apps/${enc(id)}`, govOpts('DELETE', {
-    stepUpToken, callOpts: opts,
-    stepUpMeta: { action: ACTION_DEPLOY_APP_DELETE, targetId: id, summary: `Delete Deploy App (${id.slice(0, 8)})` },
-  }));
+  const qs = new URLSearchParams();
+  if (opts.teardownRuntime) qs.set('teardown_runtime', 'true');
+  if (opts.removeNginxVhost) qs.set('remove_nginx_vhost', 'true');
+  const query = qs.toString();
+  return apiClient.request<DeleteDeployAppResponse>(
+    `/api/v1/deploy/apps/${enc(id)}${query ? `?${query}` : ''}`,
+    govOpts('DELETE', {
+      stepUpToken,
+      callOpts: opts,
+      stepUpMeta: { action: ACTION_DEPLOY_APP_DELETE, targetId: id, summary: `Delete Deploy App (${id.slice(0, 8)})` },
+    }),
+  );
 }
 
 export function rotateDeployWebhookSecret(
@@ -372,5 +618,28 @@ export const getDeployReleaseLog = (
 ): Promise<ApiEnvelope<DeployReleaseLogDto>> =>
   apiClient.request<DeployReleaseLogDto>(
     `/api/v1/deploy/apps/${enc(appId.trim())}/releases/${enc(releaseId.trim())}/log`,
+    { method: 'GET', signal },
+  );
+
+export const buildDeployReleaseStreamUrl = (appId: string, releaseId: string): string =>
+  `/api/v1/deploy/apps/${enc(appId.trim())}/releases/${enc(releaseId.trim())}/stream`;
+
+export function cancelDeployRelease(
+  appId: string,
+  releaseId: string,
+  opts: { signal?: AbortSignal } = {},
+): Promise<ApiEnvelope<DeployReleaseDto | { cancelled: boolean }>> {
+  return apiClient.request<DeployReleaseDto | { cancelled: boolean }>(
+    `/api/v1/deploy/apps/${enc(appId.trim())}/releases/${enc(releaseId.trim())}/cancel`,
+    { method: 'POST', signal: opts.signal },
+  );
+}
+
+export const getDeployAppRuntime = (
+  appId: string,
+  signal?: AbortSignal,
+): Promise<ApiEnvelope<DeployAppRuntimeDto>> =>
+  apiClient.request<DeployAppRuntimeDto>(
+    `/api/v1/deploy/apps/${enc(appId.trim())}/runtime`,
     { method: 'GET', signal },
   );

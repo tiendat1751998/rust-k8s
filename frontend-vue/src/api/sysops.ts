@@ -6,6 +6,14 @@ export const ACTION_HOST_PACKAGES_MUTATE = 'host.packages_mutate';
 export const ACTION_HOST_CRON_MUTATE = 'host.cron_mutate';
 export const ACTION_HOST_NGINX_MUTATE = 'host.nginx_mutate';
 
+export const DEFAULT_NGINX_CLIENT_MAX_BODY_SIZE_MB = 64;
+export const MIN_NGINX_CLIENT_MAX_BODY_SIZE_MB = 1;
+export const MAX_NGINX_CLIENT_MAX_BODY_SIZE_MB = 1024;
+export const MAX_NGINX_SERVER_NAMES = 16;
+export const MIN_NGINX_RATE_LIMIT_RPS = 1;
+export const MAX_NGINX_RATE_LIMIT_RPS = 100_000;
+export const AGENT_ALLOW_CERTBOT_ENV = 'AGENT_ALLOW_CERTBOT';
+
 export const MAX_APT_UPGRADE_PACKAGES = 50;
 export const MAX_NGINX_VHOST_BYTES = 256 * 1024;
 export const PROTECTED_FIREWALL_TCP_PORTS = [22, 443, 8080, 8443] as const;
@@ -400,6 +408,43 @@ export interface NginxConfigTestFailedDetails {
   nginx_test_stderr: string;
   rolled_back: boolean;
   restore_error: string | null;
+}
+
+export interface NginxReverseProxySpec {
+  vhost_filename: string;
+  server_names: string[];
+  upstream_url: string;
+  enable_websocket: boolean;
+  client_max_body_size_mb: number;
+  force_https_redirect: boolean;
+  enable_tls: boolean;
+  ssl_cert_path?: string | null;
+  ssl_key_path?: string | null;
+  extra_security_headers: boolean;
+  rate_limit_rps?: number | null;
+}
+
+export interface NginxWizardPreviewResponse {
+  vhost_filename: string;
+  rendered_config?: string;
+  content?: string;
+  sha256?: string;
+}
+
+export type NginxWizardApplyRequest = NginxReverseProxySpec;
+
+export interface IssueNginxTlsCertRequest {
+  domain: string;
+  email: string;
+  staging: boolean;
+}
+
+export interface IssueNginxTlsCertResult {
+  domain: string;
+  cert_path: string;
+  key_path: string;
+  output: string;
+  renewed: boolean;
 }
 
 export interface SysOpsMutationOptions {
@@ -1212,6 +1257,232 @@ export async function rollbackHostNginxRevision(
       stepUpAction: ACTION_HOST_NGINX_MUTATE,
       stepUpTargetId: nodeId,
       stepUpSummary: `Rollback Nginx Revision (${revisionId.slice(0, 8)})`,
+    },
+  );
+}
+
+const RESERVED_LOCAL_TLDS = new Set([
+  'localhost',
+  'localdomain',
+  'local',
+  'internal',
+  'arpa',
+  'invalid',
+  'test',
+]);
+
+export function validateRfcFqdnClient(raw: string): string | null {
+  const val = raw.trim();
+  if (
+    !val ||
+    val.length > 253 ||
+    val.startsWith('-') ||
+    val.endsWith('-') ||
+    val.startsWith('.') ||
+    val.endsWith('.') ||
+    !val.includes('.') ||
+    /[\s\x00-\x1f\x7f]/.test(val) ||
+    IPV4_RE.test(val) ||
+    val.includes(':')
+  ) {
+    return `Invalid public FQDN "${raw}".`;
+  }
+  const labels = val.split('.');
+  for (const label of labels) {
+    if (
+      !label ||
+      label.length > 63 ||
+      !/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/.test(label) ||
+      label.toLowerCase().startsWith('xn--')
+    ) {
+      return `Invalid DNS label "${label}" in "${raw}".`;
+    }
+  }
+  const tld = labels[labels.length - 1]?.toLowerCase() ?? '';
+  if (tld.length < 2 || /^\d+$/.test(tld) || RESERVED_LOCAL_TLDS.has(tld)) {
+    return `Invalid or reserved top-level domain ".${tld}" in "${raw}".`;
+  }
+  return null;
+}
+
+export function validateNginxServerNameClient(raw: string): string | null {
+  const val = raw.trim();
+  if (val.startsWith('*.')) {
+    return validateRfcFqdnClient(val.slice(2));
+  }
+  return validateRfcFqdnClient(val);
+}
+
+export function validateNginxUpstreamUrlClient(raw: string): string | null {
+  const val = raw.trim();
+  if (!val) return 'Upstream URL is required.';
+  if (/[\s;{}#'"\x00-\x1f\x7f]/.test(val)) {
+    return 'Upstream URL contains forbidden characters.';
+  }
+  if (!/^https?:\/\/[^/\s]+/i.test(val)) {
+    return 'Upstream URL must start with http:// or https://.';
+  }
+  try {
+    const parsed = new URL(val);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return 'Upstream URL must use http:// or https://.';
+    }
+    if (!parsed.hostname) return 'Upstream URL requires a host.';
+  } catch {
+    return 'Upstream URL is not a valid URL.';
+  }
+  return null;
+}
+
+export function validateCertbotEmailClient(raw: string): string | null {
+  const val = raw.trim();
+  if (val.length < 3 || val.length > 254 || val.startsWith('-') || /[\s\x00-\x1f\x7f]/.test(val)) {
+    return 'Enter a valid contact email address.';
+  }
+  const parts = val.split('@');
+  if (parts.length !== 2) return 'Contact email must contain exactly one "@".';
+  const [local, domain] = parts;
+  if (
+    !local ||
+    local.length > 64 ||
+    local.startsWith('.') ||
+    local.startsWith('-') ||
+    local.endsWith('.') ||
+    local.includes('..') ||
+    !/^[A-Za-z0-9._+-]+$/.test(local)
+  ) {
+    return 'Contact email local part contains invalid characters.';
+  }
+  return validateRfcFqdnClient(domain);
+}
+
+export function isCertbotDisabledError(err: unknown): boolean {
+  if (!(err instanceof ApiError)) return false;
+  if (err.status !== 403 && err.code !== 'FORBIDDEN') return false;
+  const msg = err.message.toLowerCase();
+  return msg.includes('agent_allow_certbot') || msg.includes('certbot');
+}
+
+export function buildNginxWizardApplyApprovalPayload(
+  nodeId: string,
+  spec: NginxReverseProxySpec,
+  contentSha256: string,
+): Record<string, unknown> {
+  return {
+    op: 'wizard_apply',
+    node_id: nodeId,
+    name: spec.vhost_filename.trim(),
+    server_names: spec.server_names.map((s) => s.trim()).filter(Boolean),
+    upstream_url: spec.upstream_url.trim(),
+    enable_tls: Boolean(spec.enable_tls),
+    content_sha256: contentSha256.trim(),
+  };
+}
+
+export function buildNginxCertbotApprovalPayload(
+  nodeId: string,
+  req: IssueNginxTlsCertRequest,
+): Record<string, unknown> {
+  return {
+    op: 'certbot_issue',
+    node_id: nodeId,
+    domain: req.domain.trim().toLowerCase(),
+    email: req.email.trim(),
+    staging: Boolean(req.staging),
+  };
+}
+
+export function buildHostPackagesUpgradeStreamUrl(nodeId: string): string {
+  return `/api/v1/hosts/${encodeURIComponent(nodeId)}/packages/upgrade/stream`;
+}
+
+export async function previewHostNginxWizard(
+  nodeId: string,
+  spec: NginxReverseProxySpec,
+  signal?: AbortSignal,
+): Promise<ApiEnvelope<NginxWizardPreviewResponse>> {
+  const body: NginxReverseProxySpec = {
+    vhost_filename: spec.vhost_filename.trim(),
+    server_names: spec.server_names.map((s) => s.trim()).filter(Boolean),
+    upstream_url: spec.upstream_url.trim(),
+    enable_websocket: Boolean(spec.enable_websocket),
+    client_max_body_size_mb: Math.trunc(spec.client_max_body_size_mb),
+    force_https_redirect: Boolean(spec.enable_tls && spec.force_https_redirect),
+    enable_tls: Boolean(spec.enable_tls),
+    ...(spec.ssl_cert_path?.trim() ? { ssl_cert_path: spec.ssl_cert_path.trim() } : {}),
+    ...(spec.ssl_key_path?.trim() ? { ssl_key_path: spec.ssl_key_path.trim() } : {}),
+    extra_security_headers: Boolean(spec.extra_security_headers),
+    ...(spec.rate_limit_rps !== undefined && spec.rate_limit_rps !== null
+      ? { rate_limit_rps: Math.trunc(spec.rate_limit_rps) }
+      : {}),
+  };
+  return apiClient.request<NginxWizardPreviewResponse>(
+    `/api/v1/hosts/${encodeURIComponent(nodeId)}/nginx/wizard/preview`,
+    {
+      method: 'POST',
+      body: JSON.stringify(body),
+      signal,
+    },
+  );
+}
+
+export async function applyHostNginxWizard(
+  nodeId: string,
+  req: NginxReverseProxySpec,
+  opts?: SysOpsMutationOptions,
+): Promise<ApiEnvelope<NginxVhostApplyResponse>> {
+  const body: NginxReverseProxySpec = {
+    vhost_filename: req.vhost_filename.trim(),
+    server_names: req.server_names.map((s) => s.trim()).filter(Boolean),
+    upstream_url: req.upstream_url.trim(),
+    enable_websocket: Boolean(req.enable_websocket),
+    client_max_body_size_mb: Math.trunc(req.client_max_body_size_mb),
+    force_https_redirect: Boolean(req.enable_tls && req.force_https_redirect),
+    enable_tls: Boolean(req.enable_tls),
+    ...(req.ssl_cert_path?.trim() ? { ssl_cert_path: req.ssl_cert_path.trim() } : {}),
+    ...(req.ssl_key_path?.trim() ? { ssl_key_path: req.ssl_key_path.trim() } : {}),
+    extra_security_headers: Boolean(req.extra_security_headers),
+    ...(req.rate_limit_rps !== undefined && req.rate_limit_rps !== null
+      ? { rate_limit_rps: Math.trunc(req.rate_limit_rps) }
+      : {}),
+  };
+  return apiClient.request<NginxVhostApplyResponse>(
+    `/api/v1/hosts/${encodeURIComponent(nodeId)}/nginx/wizard/apply`,
+    {
+      method: 'POST',
+      body: JSON.stringify(body),
+      signal: opts?.signal,
+      stepUpToken: opts?.stepUpToken,
+      approvalRequestId: opts?.approvalRequestId?.trim() || undefined,
+      stepUpAction: ACTION_HOST_NGINX_MUTATE,
+      stepUpTargetId: nodeId,
+      stepUpSummary: `Apply Nginx Proxy Wizard (${body.vhost_filename})`,
+    },
+  );
+}
+
+export async function issueHostNginxCertbot(
+  nodeId: string,
+  req: IssueNginxTlsCertRequest,
+  opts?: SysOpsMutationOptions,
+): Promise<ApiEnvelope<IssueNginxTlsCertResult>> {
+  const domain = req.domain.trim().toLowerCase();
+  const body: IssueNginxTlsCertRequest = {
+    domain,
+    email: req.email.trim(),
+    staging: Boolean(req.staging),
+  };
+  return apiClient.request<IssueNginxTlsCertResult>(
+    `/api/v1/hosts/${encodeURIComponent(nodeId)}/nginx/certbot`,
+    {
+      method: 'POST',
+      body: JSON.stringify(body),
+      signal: opts?.signal,
+      stepUpToken: opts?.stepUpToken,
+      approvalRequestId: opts?.approvalRequestId?.trim() || undefined,
+      stepUpAction: ACTION_HOST_NGINX_MUTATE,
+      stepUpTargetId: nodeId,
+      stepUpSummary: `Issue TLS Certificate via Certbot (${domain})`,
     },
   );
 }

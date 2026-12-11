@@ -358,3 +358,7 @@ export async function cancelScriptRun(
     { method: 'POST' },
   );
 }
+
+export function buildHostScriptStreamUrl(nodeId: string, runId: string): string {
+  return `/api/v1/hosts/${encodeURIComponent(nodeId.trim())}/scripts/${encodeURIComponent(runId.trim())}/stream`;
+}

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, useId, watch } from 'vue';
 import {
-  buildApprovalHelper, deleteDockerImage, listDockerImages, pruneDockerImages, pullDockerImage,
+  buildApprovalHelper, deleteDockerImage, listDockerImages, pruneDockerImages,
   validateOptionalApprovalUuid, type DockerImageDto,
 } from '@/api/workloads';
 import {
@@ -18,12 +18,11 @@ import StatusDot from '@/components/common/StatusDot.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import CopyButton from '@/components/common/CopyButton.vue';
 import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
+import DockerImagePullModal from '@/components/workloads/DockerImagePullModal.vue';
 import { formatBytes, formatRelativeTime, isAbortError, truncateDigest } from '@/utils/format';
-import { MODAL_SELECT_UI, PAGE_SELECT_UI } from '@/utils/selectUi';
+import { PAGE_SELECT_UI } from '@/utils/selectUi';
 
-const modalSelectUi = { ...MODAL_SELECT_UI };
 const pageSelectUi = { ...PAGE_SELECT_UI };
-const PUBLIC_REG_SENTINEL = '__public__';
 const IMG_ACTION_KIND = { REMOVE: 'remove_image', PRUNE: 'prune_images' } as const;
 
 export type ImagesSubMode = 'registries' | 'images';
@@ -52,9 +51,6 @@ const regSecId = `reg-sec-${uid}`;
 const regTlsId = `reg-tls-${uid}`;
 const regClrId = `reg-clr-${uid}`;
 const regDelTitleId = `reg-del-t-${uid}`;
-const pullTitleId = `pull-t-${uid}`;
-const pullImgId = `pull-img-${uid}`;
-const pullRegId = `pull-reg-${uid}`;
 const imgConfTitleId = `img-cf-t-${uid}`;
 const imgForceId = `img-frc-${uid}`;
 const imgDangId = `img-dng-${uid}`;
@@ -87,10 +83,6 @@ const regDeleteSubmitting = ref(false);
 const regDeleteError = ref<string | null>(null);
 
 const pullModalOpen = ref(false);
-const pullImageRef = ref('');
-const pullRegistryId = ref(PUBLIC_REG_SENTINEL);
-const pullSubmitting = ref(false);
-const pullError = ref<string | null>(null);
 
 const pendingImageAction = ref<ImageDestructiveAction | null>(null);
 const imgForce = ref(false);
@@ -190,13 +182,6 @@ const regFormErr = computed(
 
 const regDelAprErr = computed(() => validateOptionalApprovalUuid(regDeleteApprovalId.value));
 const imgAprErr = computed(() => validateOptionalApprovalUuid(imgApprovalId.value));
-
-const pullImageErr = computed(() => {
-  const trimmed = pullImageRef.value.trim();
-  if (!trimmed) return 'Image reference is required (e.g. nginx:1.27-alpine).';
-  if (trimmed.length > 512) return 'Image reference must be <= 512 characters.';
-  return null;
-});
 
 const regApprovalTargetId = computed(() =>
   editingRegistry.value ? editingRegistry.value.id : regName.value.trim(),
@@ -330,11 +315,12 @@ function closeDeleteRegistry(): void {
 }
 function openPullImage(): void {
   if (!props.isOperatorOrHigher || !selectedNodeId.value) return;
-  pullImageRef.value = ''; pullRegistryId.value = PUBLIC_REG_SENTINEL; pullError.value = null; pullModalOpen.value = true;
+  pullModalOpen.value = true;
 }
-function closePullImage(): void {
-  if (pullSubmitting.value) return;
-  pullModalOpen.value = false; pullError.value = null;
+function handleImagePulled(imageLabel: string): void {
+  pullModalOpen.value = false;
+  emit('notice', `Pulled image "${imageLabel}".`);
+  void loadImages();
 }
 function openImageConfirm(act: ImageDestructiveAction): void {
   pendingImageAction.value = act; imgForce.value = false; imgDanglingOnly.value = true; imgApprovalId.value = ''; imgModalError.value = null;
@@ -454,26 +440,6 @@ async function submitDeleteRegistry(): Promise<void> {
   }
 }
 
-async function submitPullImage(): Promise<void> {
-  if (!selectedNodeId.value || pullImageErr.value || pullSubmitting.value) return;
-  pullSubmitting.value = true;
-  pullError.value = null;
-  try {
-    const res = await pullDockerImage({
-      node_id: selectedNodeId.value,
-      image: pullImageRef.value.trim(),
-      registry_id: pullRegistryId.value === PUBLIC_REG_SENTINEL ? null : pullRegistryId.value || null,
-    });
-    pullModalOpen.value = false;
-    emit('notice', `Pulled image "${res.data.repo_tags[0] ?? pullImageRef.value.trim()}".`);
-    await loadImages();
-  } catch (err) {
-    pullError.value = err instanceof Error ? err.message : 'Failed to pull Docker image.';
-  } finally {
-    pullSubmitting.value = false;
-  }
-}
-
 async function submitImageConfirm(): Promise<void> {
   const act = pendingImageAction.value;
   if (!act || !selectedNodeId.value || !props.isAdmin || imgAprErr.value || imgSubmitting.value) {
@@ -543,7 +509,6 @@ function onKeydown(event: KeyboardEvent): void {
   if (event.key !== 'Escape' || app.stepUpPrompt) return;
   if (regModalOpen.value && !regSubmitting.value) { event.preventDefault(); closeRegModal(); }
   else if (deletingRegistry.value && !regDeleteSubmitting.value) { event.preventDefault(); closeDeleteRegistry(); }
-  else if (pullModalOpen.value && !pullSubmitting.value) { event.preventDefault(); closePullImage(); }
   else if (pendingImageAction.value && !imgSubmitting.value) { event.preventDefault(); closeImageConfirm(); }
 }
 
@@ -567,7 +532,7 @@ watch(
   },
 );
 watch(
-  () => Boolean(regModalOpen.value || deletingRegistry.value || pullModalOpen.value || pendingImageAction.value),
+  () => Boolean(regModalOpen.value || deletingRegistry.value || pendingImageAction.value),
   (hasModal) => { if (hasModal) window.addEventListener('keydown', onKeydown); else window.removeEventListener('keydown', onKeydown); },
 );
 onMounted(() => { if (selectedNodeId.value) void loadImages(); });
@@ -954,44 +919,14 @@ defineExpose({ subMode, selectedNodeId, openPrimaryAction, openCreateRegistry, o
       </div>
     </Teleport>
 
-    <!-- Pull Image Modal -->
-    <Teleport to="body">
-      <div v-if="pullModalOpen" class="modal-backdrop" @click.self="closePullImage">
-        <section class="modal-dialog confirm-dialog" role="dialog" aria-modal="true" :aria-labelledby="pullTitleId">
-          <header class="modal-head">
-            <h2 :id="pullTitleId" class="modal-title">Pull Docker Image</h2>
-            <button type="button" class="btn btn-ghost icon-btn" aria-label="Close modal" :disabled="pullSubmitting" @click="closePullImage">
-              <BaseIcon name="x" :size="16" />
-            </button>
-          </header>
-
-          <div v-if="pullError" class="alert-banner modal-alert" role="alert">
-            <BaseIcon name="alert-circle" :size="16" /><span>{{ pullError }}</span>
-          </div>
-
-          <form class="reg-form" data-testid="pull-image-form" @submit.prevent="submitPullImage">
-            <div class="field-group">
-              <label :for="pullImgId" class="field-label">Image Reference</label>
-              <input :id="pullImgId" v-model="pullImageRef" data-testid="pull-image-ref-input" type="text" class="input font-mono" placeholder="nginx:1.27-alpine" required />
-              <span v-if="pullImageErr" class="field-err">{{ pullImageErr }}</span>
-            </div>
-
-            <div class="field-group">
-              <span class="field-label">Private Registry</span>
-              <USelectMenu :id="pullRegId" v-model="pullRegistryId" :items="[{ value: PUBLIC_REG_SENTINEL, label: 'None (Public Registry)' }, ...registries.map((r) => ({ value: r.id, label: `${r.name} (${r.server_address})` }))]" value-key="value" label-key="label" :search-input="false" size="sm" color="neutral" variant="outline" data-testid="pull-image-registry-select" aria-label="Private Registry" :ui="modalSelectUi" />
-            </div>
-
-            <div class="modal-actions">
-              <button type="button" class="btn btn-secondary" :disabled="pullSubmitting" @click="closePullImage">Cancel</button>
-              <button type="submit" class="btn btn-primary" :disabled="pullSubmitting || Boolean(pullImageErr)">
-                <span v-if="pullSubmitting" class="spinner" aria-hidden="true" />
-                <span>Pull Image</span>
-              </button>
-            </div>
-          </form>
-        </section>
-      </div>
-    </Teleport>
+    <!-- Pull Image Modal (Live Streaming SSE) -->
+    <DockerImagePullModal
+      :open="pullModalOpen"
+      :node-id="selectedNodeId"
+      :registries="registries"
+      @close="pullModalOpen = false"
+      @pulled="handleImagePulled"
+    />
 
     <!-- Remove / Prune Image Modal -->
     <Teleport to="body">

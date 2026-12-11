@@ -9,17 +9,20 @@ import {
 import {
   RESCUE_MODAL_TARGET,
   SYSTEMD_ACTION,
+  buildHostJournalStreamUrl,
   getHostJournal,
   type HostJournalResponse,
   type RescueModalTarget,
   type SystemdAction,
 } from '@/api/k8sRescue';
+import { useSseStream } from '@/composables/useSseStream';
 import { useAuthStore } from '@/stores/authStore';
 import SlideOverDrawer from '@/components/common/SlideOverDrawer.vue';
 import EmptyState from '@/components/common/EmptyState.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import CopyButton from '@/components/common/CopyButton.vue';
+import LiveStreamTerminal from '@/components/common/LiveStreamTerminal.vue';
 import { formatUtcTimestamp, isAbortError, runtimeLabel, splitRedactedSegments } from '@/utils/format';
 
 const UNIT_FILTER = {
@@ -60,11 +63,18 @@ const journalUnit = ref<string | null>(null);
 const journalLoading = ref(false);
 const journalError = ref<string | null>(null);
 const journalData = ref<HostJournalResponse | null>(null);
+const journalFollowing = ref(false);
+const journalSse = useSseStream();
 
 let unitsController: AbortController | null = null;
 let journalController: AbortController | null = null;
 let unitsEpoch = 0;
 let journalEpoch = 0;
+
+function stopJournalFollow(): void {
+  journalFollowing.value = false;
+  journalSse.stop();
+}
 
 function abortAll(): void {
   unitsEpoch += 1;
@@ -73,6 +83,7 @@ function abortAll(): void {
   journalController?.abort();
   unitsController = null;
   journalController = null;
+  stopJournalFollow();
   loading.value = false;
   journalLoading.value = false;
 }
@@ -148,6 +159,8 @@ async function loadUnits(force = false): Promise<void> {
 
 async function openJournal(unitName: string): Promise<void> {
   if (!props.host || !props.host.tunnel_connected) return;
+  stopJournalFollow();
+  journalSse.reset();
   journalUnit.value = unitName;
   journalData.value = null;
   journalError.value = null;
@@ -169,6 +182,32 @@ async function openJournal(unitName: string): Promise<void> {
   } finally {
     if (myEpoch === journalEpoch) journalLoading.value = false;
   }
+}
+
+function toggleJournalFollow(): void {
+  if (!props.host || !props.host.tunnel_connected || !journalUnit.value) return;
+  if (journalFollowing.value) {
+    stopJournalFollow();
+    return;
+  }
+  journalFollowing.value = true;
+  void journalSse
+    .start({
+      url: buildHostJournalStreamUrl(props.host.id, journalUnit.value, JOURNAL_LINES, true),
+    })
+    .finally(() => {
+      if (!journalSse.isStreaming.value) {
+        journalFollowing.value = false;
+      }
+    });
+}
+
+function closeJournal(): void {
+  stopJournalFollow();
+  journalSse.reset();
+  journalUnit.value = null;
+  journalData.value = null;
+  journalError.value = null;
 }
 
 function triggerSystemdAction(u: SystemdUnitSummaryDto, action: SystemdAction): void {
@@ -293,13 +332,40 @@ onUnmounted(() => {
         <div class="journal-head">
           <span class="font-mono font-semibold text-xs">Journald · {{ journalUnit }} (last {{ JOURNAL_LINES }} lines)</span>
           <div class="journal-actions">
-            <CopyButton v-if="journalData?.output" :value="journalData.output" size="xs" label="Copy" />
-            <button type="button" class="btn btn-ghost btn-xs" @click="journalUnit = null; journalData = null">Close</button>
+            <button
+              type="button"
+              class="btn btn-xs"
+              :class="journalFollowing ? 'btn-primary' : 'btn-secondary'"
+              :aria-pressed="journalFollowing"
+              data-testid="systemd-journal-follow-toggle"
+              :disabled="!host?.tunnel_connected"
+              @click="toggleJournalFollow"
+            >
+              <BaseIcon :name="journalFollowing ? 'pause' : 'play'" :size="12" />
+              <span>{{ journalFollowing ? 'Stop Follow' : 'Follow Live' }}</span>
+            </button>
+            <CopyButton v-if="!journalFollowing && journalData?.output" :value="journalData.output" size="xs" label="Copy" />
+            <button type="button" class="btn btn-ghost btn-xs" @click="closeJournal">Close</button>
           </div>
         </div>
-        <div v-if="journalLoading" class="sub-copy">Fetching journald tail...</div>
-        <div v-else-if="journalError" class="alert-banner" role="alert">{{ journalError }}</div>
-        <pre v-else class="journal-pre font-mono"><template v-for="(seg, idx) in splitRedactedSegments(journalData?.output || 'No recent journal entries')" :key="idx"><span v-if="seg.redacted" class="redacted-chip">[REDACTED]</span><template v-else>{{ seg.text }}</template></template></pre>
+        <LiveStreamTerminal
+          v-if="journalFollowing || journalSse.lines.value.length > 0 || Boolean(journalSse.errorMessage.value)"
+          :title="`Live Follow · ${journalUnit}`"
+          :state="journalSse.state.value"
+          :lines="journalSse.lines.value"
+          :evicted-lines="journalSse.evictedLines.value"
+          :auto-scroll="journalSse.autoScroll.value"
+          :error-message="journalSse.errorMessage.value"
+          empty-text="Streaming journald entries..."
+          max-height-class="sm"
+          test-id="systemd-journal-live-terminal"
+          @toggle-auto-scroll="journalSse.toggleAutoScroll()"
+        />
+        <template v-else>
+          <div v-if="journalLoading" class="sub-copy">Fetching journald tail...</div>
+          <div v-else-if="journalError" class="alert-banner" role="alert">{{ journalError }}</div>
+          <pre v-else class="journal-pre font-mono"><template v-for="(seg, idx) in splitRedactedSegments(journalData?.output || 'No recent journal entries')" :key="idx"><span v-if="seg.redacted" class="redacted-chip">[REDACTED]</span><template v-else>{{ seg.text }}</template></template></pre>
+        </template>
       </div>
 
       <div v-if="loading && !snapshot" class="sys-skeleton" aria-busy="true">

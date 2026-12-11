@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { reactive, watch } from 'vue';
 import {
+  SCRIPT_TARGET_STATUS,
   isTerminalScriptRunStatus,
   scriptRunStatusLabel,
   scriptRunStatusTone,
@@ -12,6 +13,7 @@ import {
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import CopyButton from '@/components/common/CopyButton.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
+import ScriptTargetLiveStream from '@/components/automation/ScriptTargetLiveStream.vue';
 import { formatRelativeTime, splitRedactedSegments } from '@/utils/format';
 
 const STREAM_TAB = {
@@ -29,6 +31,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   cancel: [];
+  'refresh-run': [];
 }>();
 
 const expandedMap = reactive<Record<string, boolean>>({});
@@ -79,6 +82,14 @@ function streamText(t: ScriptRunTargetDto): string {
 
 function isStreamTruncated(t: ScriptRunTargetDto): boolean {
   return activeStream(t.id) === STREAM_TAB.STDERR ? t.stderr_truncated : t.stdout_truncated;
+}
+
+function isTargetStreamActive(t: ScriptRunTargetDto): boolean {
+  return (
+    Boolean(t.node_id) &&
+    !isTerminalScriptRunStatus(props.run.status) &&
+    (t.status === SCRIPT_TARGET_STATUS.PENDING || t.status === SCRIPT_TARGET_STATUS.RUNNING)
+  );
 }
 </script>
 
@@ -210,6 +221,16 @@ function isStreamTruncated(t: ScriptRunTargetDto): boolean {
             <BaseIcon name="alert-triangle" :size="13" />
             <span>Output was truncated at the 256 KiB per-stream agent capture limit.</span>
           </div>
+
+          <ScriptTargetLiveStream
+            v-if="t.node_id && isTargetStreamActive(t)"
+            :run-id="run.id"
+            :node-id="t.node_id"
+            :hostname="t.hostname"
+            :active="isTargetStreamActive(t)"
+            :fd-filter="activeStream(t.id)"
+            @done="emit('refresh-run')"
+          />
 
           <pre class="stream-pre font-mono"><template v-if="streamText(t)"><template v-for="(seg, sIdx) in splitRedactedSegments(streamText(t))" :key="sIdx"><span v-if="seg.redacted" class="redacted-chip">[REDACTED]</span><template v-else>{{ seg.text }}</template></template></template><template v-else><span class="empty-out">(no {{ activeStream(t.id) }} output)</span></template></pre>
         </div>

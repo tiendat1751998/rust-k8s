@@ -10,6 +10,7 @@ import {
   K8S_RESCUE_SYSTEMD_STOP_UNITS,
   RESCUE_MODAL_TARGET,
   SYSTEMD_ACTION,
+  buildHostJournalStreamUrl,
   doesK8sRemediationRequireFourEyes,
   formatK8sRemediationLabel,
   getHostJournal,
@@ -27,12 +28,14 @@ import {
   type RescueModalTarget,
 } from '@/api/k8sRescue';
 import type { HostSummaryDto } from '@/api/hosts';
+import { useSseStream } from '@/composables/useSseStream';
 import SlideOverDrawer from '@/components/common/SlideOverDrawer.vue';
 import EmptyState from '@/components/common/EmptyState.vue';
 import MetricBar from '@/components/common/MetricBar.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
 import CopyButton from '@/components/common/CopyButton.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
+import LiveStreamTerminal from '@/components/common/LiveStreamTerminal.vue';
 import {
   formatBytes,
   formatCertDaysRemaining,
@@ -174,6 +177,8 @@ const selectedLines = ref<number>(K8S_RESCUE_DEFAULT_JOURNAL_LINES);
 const journalLoading = ref(false);
 const journalError = ref<string | null>(null);
 const journalResult = ref<HostJournalResponse | null>(null);
+const journalFollowing = ref(false);
+const journalSse = useSseStream();
 const systemdCheckingUnit = ref<string | null>(null);
 const systemdStatusResult = ref<HostSystemdOpResponse | null>(null);
 const systemdStatusError = ref<string | null>(null);
@@ -187,6 +192,11 @@ let inspectEpoch = 0;
 let journalEpoch = 0;
 let systemdEpoch = 0;
 
+function stopJournalFollow(): void {
+  journalFollowing.value = false;
+  journalSse.stop();
+}
+
 function abortInFlight(): void {
   inspectEpoch += 1;
   journalEpoch += 1;
@@ -197,6 +207,7 @@ function abortInFlight(): void {
   inspectController = null;
   journalController = null;
   systemdController = null;
+  stopJournalFollow();
   inspecting.value = false;
   journalLoading.value = false;
   systemdCheckingUnit.value = null;
@@ -362,13 +373,40 @@ async function handleCheckSystemdStatus(unit: string): Promise<void> {
 }
 
 function jumpToJournal(unit: string): void {
+  stopJournalFollow();
+  journalSse.reset();
   selectedUnit.value = unit;
   activeTab.value = EVIDENCE_TAB.JOURNALD;
   if (tunnelConnected.value) void fetchJournal();
 }
 
 function handleJournalControlChange(): void {
+  if (journalFollowing.value && props.host && tunnelConnected.value) {
+    void startJournalFollow();
+    return;
+  }
+  journalSse.reset();
   if (props.open && activeTab.value === EVIDENCE_TAB.JOURNALD && tunnelConnected.value) void fetchJournal();
+}
+
+async function startJournalFollow(): Promise<void> {
+  if (!props.host || !tunnelConnected.value) return;
+  journalFollowing.value = true;
+  await journalSse.start({
+    url: buildHostJournalStreamUrl(props.host.id, selectedUnit.value, selectedLines.value, true),
+  });
+  if (!journalSse.isStreaming.value) {
+    journalFollowing.value = false;
+  }
+}
+
+function toggleJournalFollow(): void {
+  if (!props.host || !tunnelConnected.value) return;
+  if (journalFollowing.value) {
+    stopJournalFollow();
+    return;
+  }
+  void startJournalFollow();
 }
 
 function openRemediationModal(action: K8sRemediationAction, description: string): void {
@@ -404,6 +442,7 @@ watch(
   [() => props.open, () => props.host?.id ?? null],
   ([isOpen, hostId]) => {
     abortInFlight();
+    journalSse.reset();
     snapshot.value = null;
     inspectError.value = null;
     journalResult.value = null;
@@ -424,6 +463,12 @@ watch(
   },
   { immediate: true },
 );
+
+watch(activeTab, (tab) => {
+  if (tab !== EVIDENCE_TAB.JOURNALD) {
+    stopJournalFollow();
+  }
+});
 
 onUnmounted(() => abortInFlight());
 defineExpose({ inspectHealth });
@@ -636,14 +681,41 @@ defineExpose({ inspectHealth });
           <div class="journal-toolbar">
             <USelectMenu v-model="selectedUnit" :items="UNIT_ITEMS" value-key="value" label-key="label" :search-input="false" size="sm" color="neutral" variant="outline" aria-label="Journald unit" data-testid="journal-unit-select" :ui="SELECT_UI" @update:model-value="handleJournalControlChange" />
             <USelectMenu v-model="selectedLines" :items="LINE_ITEMS" value-key="value" label-key="label" :search-input="false" size="sm" color="neutral" variant="outline" aria-label="Journald tail lines" data-testid="journal-lines-select" :ui="SELECT_UI" @update:model-value="handleJournalControlChange" />
-            <button type="button" class="btn btn-secondary btn-sm" data-testid="journal-refresh-btn" :disabled="!tunnelConnected || journalLoading" @click="fetchJournal">
+            <button type="button" class="btn btn-secondary btn-sm" data-testid="journal-refresh-btn" :disabled="!tunnelConnected || journalLoading || journalFollowing" @click="fetchJournal">
               <span v-if="journalLoading" class="spinner" aria-hidden="true" /><BaseIcon v-else name="lucide:refresh-cw" :size="13" /><span>Refresh</span>
             </button>
-            <CopyButton :value="journalOutputText" size="md" label="Copy Logs" aria-label="Copy journal logs" />
+            <button
+              type="button"
+              class="btn btn-sm"
+              :class="journalFollowing ? 'btn-primary' : 'btn-secondary'"
+              :aria-pressed="journalFollowing"
+              data-testid="rescue-journal-follow-toggle"
+              :disabled="!tunnelConnected"
+              @click="toggleJournalFollow"
+            >
+              <BaseIcon :name="journalFollowing ? 'pause' : 'play'" :size="13" />
+              <span>{{ journalFollowing ? 'Stop Follow' : 'Follow Live' }}</span>
+            </button>
+            <CopyButton v-if="!journalFollowing" :value="journalOutputText" size="md" label="Copy Logs" aria-label="Copy journal logs" />
           </div>
-          <UAlert v-if="journalError" color="error" variant="soft" icon="lucide:alert-circle" title="Journald query failed" :description="journalError" />
-          <div v-if="journalLoading && journalLines.length === 0" class="space-y-2" aria-busy="true"><USkeleton class="h-4 w-full" /><USkeleton class="h-4 w-5/6" /></div>
-          <pre v-else class="terminal-pre journal-terminal font-mono" data-testid="journal-terminal-pre"><template v-if="journalLines.length === 0">No journal lines returned for {{ selectedUnit }}.</template><template v-for="(line, lIdx) in journalLines" v-else :key="lIdx"><span class="journal-line"><template v-for="(seg, sIdx) in splitRedactedSegments(line)" :key="sIdx"><span v-if="seg.redacted" class="redacted-chip">[REDACTED]</span><template v-else>{{ seg.text }}</template></template></span>{{ '\n' }}</template></pre>
+          <LiveStreamTerminal
+            v-if="journalFollowing || journalSse.lines.value.length > 0 || Boolean(journalSse.errorMessage.value)"
+            :title="`Live Follow · ${selectedUnit}`"
+            :state="journalSse.state.value"
+            :lines="journalSse.lines.value"
+            :evicted-lines="journalSse.evictedLines.value"
+            :auto-scroll="journalSse.autoScroll.value"
+            :error-message="journalSse.errorMessage.value"
+            empty-text="Streaming journald entries..."
+            max-height-class="md"
+            test-id="rescue-journal-live-terminal"
+            @toggle-auto-scroll="journalSse.toggleAutoScroll()"
+          />
+          <template v-else>
+            <UAlert v-if="journalError" color="error" variant="soft" icon="lucide:alert-circle" title="Journald query failed" :description="journalError" />
+            <div v-if="journalLoading && journalLines.length === 0" class="space-y-2" aria-busy="true"><USkeleton class="h-4 w-full" /><USkeleton class="h-4 w-5/6" /></div>
+            <pre v-else class="terminal-pre journal-terminal font-mono" data-testid="journal-terminal-pre"><template v-if="journalLines.length === 0">No journal lines returned for {{ selectedUnit }}.</template><template v-for="(line, lIdx) in journalLines" v-else :key="lIdx"><span class="journal-line"><template v-for="(seg, sIdx) in splitRedactedSegments(line)" :key="sIdx"><span v-if="seg.redacted" class="redacted-chip">[REDACTED]</span><template v-else>{{ seg.text }}</template></template></span>{{ '\n' }}</template></pre>
+          </template>
         </div>
       </section>
 

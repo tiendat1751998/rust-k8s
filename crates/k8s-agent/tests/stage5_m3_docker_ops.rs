@@ -969,7 +969,7 @@ async fn class1_recreate_container_happy_path_preserves_multi_net_strips_self_id
                 stop_timeout_secs: 10,
                 allow_bind_mounts: false,
                 allow_existing_volumes: false,
-                registry: None,
+                ..Default::default()
             }),
             tx,
             &streams,
@@ -1066,7 +1066,7 @@ async fn class2_recreate_container_auto_rolls_back_on_start_500_liveness_crash_a
                     stop_timeout_secs: 10,
                     allow_bind_mounts: false,
                     allow_existing_volumes: false,
-                    registry: None,
+                    ..Default::default()
                 }),
                 tx,
                 &streams,
@@ -1110,7 +1110,7 @@ async fn class2_recreate_container_auto_rolls_back_on_start_500_liveness_crash_a
                     stop_timeout_secs: 5,
                     allow_bind_mounts: false,
                     allow_existing_volumes: false,
-                    registry: None,
+                    ..Default::default()
                 }),
                 tx,
                 &streams,
@@ -1174,7 +1174,7 @@ async fn class2_recreate_container_auto_rolls_back_on_start_500_liveness_crash_a
                     stop_timeout_secs: 5,
                     allow_bind_mounts: false,
                     allow_existing_volumes: false,
-                    registry: None,
+                    ..Default::default()
                 }),
                 tx,
                 &streams,
@@ -1227,7 +1227,7 @@ async fn class2_recreate_container_auto_rolls_back_on_start_500_liveness_crash_a
                     stop_timeout_secs: 5,
                     allow_bind_mounts: false,
                     allow_existing_volumes: false,
-                    registry: None,
+                    ..Default::default()
                 }),
                 tx,
                 &streams,
@@ -1274,6 +1274,7 @@ async fn class1_exec_container_auto_fallbacks_from_bash_to_sh_on_alpine_containe
                 cols: 100,
                 rows: 30,
                 fallback_to_sh: true,
+                user: None,
             },
             out_tx,
             &streams,
@@ -1323,6 +1324,7 @@ async fn class1_exec_container_auto_fallbacks_from_bash_to_sh_on_alpine_containe
                 cols: 100,
                 rows: 30,
                 fallback_to_sh: true,
+                user: None,
             },
             out_tx2,
             &streams,
@@ -1925,7 +1927,7 @@ async fn review_regressions_recreate_default_bridge_multi_net_and_host_escape_bl
                     stop_timeout_secs: 5,
                     allow_bind_mounts: false,
                     allow_existing_volumes: false,
-                    registry: None,
+                    ..Default::default()
                 }),
                 tx,
                 &streams,
@@ -1990,7 +1992,7 @@ async fn review_regressions_recreate_default_bridge_multi_net_and_host_escape_bl
                     stop_timeout_secs: 5,
                     allow_bind_mounts: false,
                     allow_existing_volumes: false,
-                    registry: None,
+                    ..Default::default()
                 }),
                 tx,
                 &streams,
@@ -2049,7 +2051,7 @@ async fn review_regressions_recreate_default_bridge_multi_net_and_host_escape_bl
                     stop_timeout_secs: 5,
                     allow_bind_mounts: false,
                     allow_existing_volumes: false,
-                    registry: None,
+                    ..Default::default()
                 }),
                 tx,
                 &streams,
@@ -2114,7 +2116,7 @@ async fn class2_recreate_bind_mount_fails_closed_without_allow_bind_mounts() {
                 stop_timeout_secs: 5,
                 allow_bind_mounts: false,
                 allow_existing_volumes: false,
-                registry: None,
+                ..Default::default()
             }),
             tx.clone(),
             &streams,
@@ -2149,7 +2151,7 @@ async fn class2_recreate_bind_mount_fails_closed_without_allow_bind_mounts() {
                     stop_timeout_secs: 5,
                     allow_bind_mounts: true,
                     allow_existing_volumes: false,
-                    registry: None,
+                    ..Default::default()
                 }),
                 tx,
                 &streams,
@@ -2202,7 +2204,7 @@ async fn run_recreate_case(
                 stop_timeout_secs: 5,
                 allow_bind_mounts,
                 allow_existing_volumes,
-                registry: None,
+                ..Default::default()
             }),
             tx,
             &streams,

@@ -15,9 +15,9 @@ pub(crate) use dtos::valid_docker_ident;
 pub use dtos::{
     BackupDestKind, BackupManifestInfo, DockerContainerInspect, DockerContainerSummary,
     HostDiskInfo, HostInspectInfo, HostProcessInfo, LogBatchItem, LogHistogramBucket, LogLevel,
-    LogStreamChunk, MetricsBatch, NodeMetricsSample, SecretRefName, SwarmNodeSummary,
-    SwarmServiceInspect, SwarmServiceSummary, SystemdAction, TerminalStreamFrame, TunnelHeartbeat,
-    ValidatedUnitName,
+    LogStreamChunk, MAX_HEALTH_SUMMARY_ITEM_BYTES, MAX_HEALTH_SUMMARY_ITEMS, MetricsBatch,
+    NodeHealthSummary, NodeMetricsSample, SecretRefName, SwarmNodeSummary, SwarmServiceInspect,
+    SwarmServiceSummary, SystemdAction, TerminalStreamFrame, TunnelHeartbeat, ValidatedUnitName,
 };
 pub use framing::{
     FrameKind, MAX_TERMINAL_STDIN_B64_LEN, MAX_TUNNEL_FRAME_BYTES, RpcRequest, RpcResponse,

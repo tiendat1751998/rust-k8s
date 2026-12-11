@@ -461,6 +461,20 @@ impl HostFileJail {
         self.check_canonical_denylist(&norm, true)
     }
 
+    /// Checks whether a candidate child path inside a traversal, copy, search, or archive hits any denylist.
+    pub(crate) fn check_child_allowed_for_read(&self, child: &Path) -> Result<(), HostFileError> {
+        if let Some(name) = child.file_name().and_then(|n| n.to_str())
+            && is_denied_filename(name)
+        {
+            return Err(HostFileError::Forbidden(format!(
+                "path `{}` matches permanently denied secret file pattern",
+                child.display()
+            )));
+        }
+        let norm = normalize_for_compare(child);
+        self.check_canonical_denylist(&norm, false)
+    }
+
     fn check_lexical_denylist(&self, raw: &str, for_delete: bool) -> Result<(), HostFileError> {
         let norm = normalize_slash_str(raw);
         if norm.is_empty() || norm == "/" {
@@ -855,7 +869,7 @@ fn slash_path_matches_glob_prefix(candidate: &str, prefix: &str) -> bool {
     }
 }
 
-fn paths_equal(a: &Path, b: &Path) -> bool {
+pub(crate) fn paths_equal(a: &Path, b: &Path) -> bool {
     let sa = normalize_slash_str(&a.to_string_lossy());
     let sb = normalize_slash_str(&b.to_string_lossy());
     #[cfg(windows)]

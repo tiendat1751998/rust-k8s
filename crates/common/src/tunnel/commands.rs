@@ -11,6 +11,11 @@ use crate::backup_contracts::{BackupDriver, BackupDriverOptions};
 use crate::db_ops::{
     DbDumpPrepareRequest, DbDumpReadChunkRequest, DbInspectRequest, DbQueryRequest,
 };
+use crate::db_ops_ext::{
+    DbInspectTableRequest, DbListActivityRequest, DbListTablesRequest, DbRestoreAbortRequest,
+    DbRestoreBeginRequest, DbRestoreChunkRequest, DbRestoreCommitRequest, DbSignalSessionRequest,
+    RedisBrowseKeysRequest, RedisGetKeyRequest, RedisMutateKeyRequest,
+};
 use crate::devsecops::{CaptureHostBaselineRequest, RotateAgentTokenRequest};
 use crate::docker_ops_contracts::{
     ComposeStackActionRequest, CreateContainerRequest, PullDockerImageRequest,
@@ -28,6 +33,10 @@ use crate::host_files::{
     AbortHostFileWriteRequest, AppendHostFileChunkRequest, BeginHostFileWriteRequest,
     CommitHostFileWriteRequest, CreateHostDirRequest, DeleteHostPathRequest, ListHostDirRequest,
     ReadHostFileChunkRequest, WriteHostFileRequest,
+};
+use crate::host_files_ext::{
+    ChmodHostPathRequest, CompressHostPathsRequest, CopyHostPathRequest, ExtractHostArchiveRequest,
+    MoveHostPathRequest, SearchHostFilesRequest,
 };
 use crate::host_telemetry::InspectHostDeepTelemetryRequest;
 use crate::ids::{BackupRunId, PolicyId};
@@ -108,6 +117,8 @@ pub enum AgentCommand {
         rows: u16,
         #[serde(default)]
         fallback_to_sh: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user: Option<String>,
     },
     RunBackup {
         run_id: BackupRunId,
@@ -327,6 +338,38 @@ pub enum AgentCommand {
         follow: bool,
     },
     StreamAptUpgrade(UpgradeHostPackagesRequest),
+    MoveHostPath(MoveHostPathRequest),
+    CopyHostPath(CopyHostPathRequest),
+    ChmodHostPath(ChmodHostPathRequest),
+    SearchHostFiles(SearchHostFilesRequest),
+    CompressHostPaths(CompressHostPathsRequest),
+    ExtractHostArchive(ExtractHostArchiveRequest),
+    PauseContainer {
+        container_id: String,
+    },
+    UnpauseContainer {
+        container_id: String,
+    },
+    InspectContainerLiveStats {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        container_id: Option<String>,
+    },
+    InspectDockerVolumeUsage,
+    InspectDockerNetworkDetail {
+        id_or_name: String,
+    },
+    DbListTables(Box<DbListTablesRequest>),
+    DbInspectTable(Box<DbInspectTableRequest>),
+    DbListActivity(Box<DbListActivityRequest>),
+    DbSignalSession(Box<DbSignalSessionRequest>),
+    StreamDbDump(Box<DbDumpPrepareRequest>),
+    DbRestoreBegin(Box<DbRestoreBeginRequest>),
+    DbRestoreChunk(DbRestoreChunkRequest),
+    DbRestoreCommit(DbRestoreCommitRequest),
+    DbRestoreAbort(DbRestoreAbortRequest),
+    RedisBrowseKeys(Box<RedisBrowseKeysRequest>),
+    RedisGetKey(Box<RedisGetKeyRequest>),
+    RedisMutateKey(Box<RedisMutateKeyRequest>),
 }
 
 const fn default_stream_docker_log_tail() -> u32 {
@@ -399,6 +442,8 @@ enum AgentCommandDef {
         rows: u16,
         #[serde(default)]
         fallback_to_sh: bool,
+        #[serde(default)]
+        user: Option<String>,
     },
     RunBackup {
         run_id: BackupRunId,
@@ -613,6 +658,38 @@ enum AgentCommandDef {
         follow: bool,
     },
     StreamAptUpgrade(UpgradeHostPackagesRequest),
+    MoveHostPath(MoveHostPathRequest),
+    CopyHostPath(CopyHostPathRequest),
+    ChmodHostPath(ChmodHostPathRequest),
+    SearchHostFiles(SearchHostFilesRequest),
+    CompressHostPaths(CompressHostPathsRequest),
+    ExtractHostArchive(ExtractHostArchiveRequest),
+    PauseContainer {
+        container_id: String,
+    },
+    UnpauseContainer {
+        container_id: String,
+    },
+    InspectContainerLiveStats {
+        #[serde(default)]
+        container_id: Option<String>,
+    },
+    InspectDockerVolumeUsage,
+    InspectDockerNetworkDetail {
+        id_or_name: String,
+    },
+    DbListTables(Box<DbListTablesRequest>),
+    DbInspectTable(Box<DbInspectTableRequest>),
+    DbListActivity(Box<DbListActivityRequest>),
+    DbSignalSession(Box<DbSignalSessionRequest>),
+    StreamDbDump(Box<DbDumpPrepareRequest>),
+    DbRestoreBegin(Box<DbRestoreBeginRequest>),
+    DbRestoreChunk(DbRestoreChunkRequest),
+    DbRestoreCommit(DbRestoreCommitRequest),
+    DbRestoreAbort(DbRestoreAbortRequest),
+    RedisBrowseKeys(Box<RedisBrowseKeysRequest>),
+    RedisGetKey(Box<RedisGetKeyRequest>),
+    RedisMutateKey(Box<RedisMutateKeyRequest>),
 }
 
 impl<'de> Deserialize<'de> for AgentCommand {

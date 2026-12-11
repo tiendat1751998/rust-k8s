@@ -10,9 +10,12 @@ use std::time::Duration;
 #[cfg(any(unix, test))]
 use std::time::Instant;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
 use common::{
     AgentResponse, ErrorCode, InStreamRedactor, MAX_STREAM_LABEL_LEN, MAX_STREAM_MESSAGE_LEN,
-    MAX_STREAM_PHASE_LEN, STREAM_TEXT_CHUNK_MAX_BYTES, StreamFd, StreamOutputChunk,
+    MAX_STREAM_PHASE_LEN, STREAM_BINARY_CHUNK_MAX_BYTES, STREAM_TEXT_CHUNK_MAX_BYTES, StreamFd,
+    StreamOutputChunk,
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
@@ -565,6 +568,22 @@ impl StreamEmitter {
             label: clean_label,
         })
         .await
+    }
+
+    /// Emits raw binary bytes as one or more base64-encoded `StreamOutputChunk::Binary` frames
+    /// (`<= STREAM_BINARY_CHUNK_MAX_BYTES = 256 KiB` decoded bytes per frame).
+    pub async fn emit_binary(&self, raw: &[u8]) -> Result<(), StreamEmitError> {
+        if raw.is_empty() {
+            return Ok(());
+        }
+        for slice in raw.chunks(STREAM_BINARY_CHUNK_MAX_BYTES) {
+            self.emit_chunk(StreamOutputChunk::Binary {
+                seq: self.next_seq(),
+                data_b64: B64.encode(slice),
+            })
+            .await?;
+        }
+        Ok(())
     }
 
     pub async fn emit_done(

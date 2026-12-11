@@ -5,6 +5,7 @@
 pub mod backup_contracts;
 pub mod compose_guard;
 pub mod db_ops;
+pub mod db_ops_ext;
 pub mod devsecops;
 pub mod docker_ops_contracts;
 pub mod docker_stacks;
@@ -12,6 +13,7 @@ pub mod error;
 pub mod git_deploy;
 pub mod governance;
 pub mod host_files;
+pub mod host_files_ext;
 pub mod host_telemetry;
 pub mod ids;
 pub mod k8s_discovery;
@@ -44,13 +46,19 @@ pub use docker_ops_contracts::{
     ComposeStackActionRequest, ComposeStackActionResult, ContainerEnvSecret, ContainerMountSpec,
     ContainerPortBinding, ContainerShellPreset, CreateContainerRequest, CreateContainerResult,
     DEFAULT_COMPOSE_LOG_TAIL_LINES, DOCKER_COMPOSE_PROJECT_DIR_MODE,
-    DOCKER_COMPOSE_SECRET_FILE_MODE, DOCKER_RECREATE_BACKUP_SUFFIX, DockerPortProtocol,
-    DockerPullPolicy, DockerRestartPolicy, DockerStackKind, EXEC_SHELL_PROBE_TIMEOUT_SECS,
+    DOCKER_COMPOSE_SECRET_FILE_MODE, DOCKER_RECREATE_BACKUP_SUFFIX,
+    DockerContainerLiveStatsSnapshot, DockerNetworkDetailDto, DockerNetworkEndpointDto,
+    DockerNetworkIpamPoolDto, DockerPortProtocol, DockerPullPolicy, DockerRestartPolicy,
+    DockerStackKind, DockerVolumeUsageItem, DockerVolumeUsageReport, EXEC_SHELL_PROBE_TIMEOUT_SECS,
     MAX_COMPOSE_DEPLOY_LOG_BYTES, MAX_COMPOSE_ENV_BYTES, MAX_COMPOSE_LOG_TAIL_LINES,
-    MAX_COMPOSE_SERVICES, MAX_CONTAINER_CMD_ARGS, MAX_CONTAINER_ENV_VARS, MAX_CONTAINER_LABELS,
+    MAX_COMPOSE_SERVICE_NAME_LEN, MAX_COMPOSE_SERVICES, MAX_CONTAINER_CMD_ARGS,
+    MAX_CONTAINER_ENV_VARS, MAX_CONTAINER_EXEC_USER_LEN, MAX_CONTAINER_LABELS,
     MAX_CONTAINER_MOUNTS, MAX_CONTAINER_PORTS, MAX_CONTAINER_RETRIES_ON_FAILURE,
-    MAX_DOCKER_OPS_RESPONSE_FRAME_BYTES, PullDockerImageRequest, RecreateContainerRequest,
-    RecreateContainerResult,
+    MAX_DOCKER_NETWORK_ENDPOINTS, MAX_DOCKER_NETWORK_IPAM_POOLS,
+    MAX_DOCKER_OPS_RESPONSE_FRAME_BYTES, MAX_DOCKER_VOLUME_USAGE_ITEMS,
+    MAX_RECREATE_CPU_MILLICORES, MAX_RECREATE_MEMORY_MB, MIN_RECREATE_CPU_MILLICORES,
+    MIN_RECREATE_MEMORY_MB, PullDockerImageRequest, RecreateContainerRequest,
+    RecreateContainerResult, is_valid_container_exec_user,
 };
 pub use docker_stacks::{
     DEFAULT_CONTAINER_LOG_TAIL_LINES, DEFAULT_CONTAINER_STOP_TIMEOUT_SECS, DockerImageDto,
@@ -123,6 +131,23 @@ pub use db_ops::{
     RedisKeyPreviewDto, RedisReadOnlyCommand, ValidatedPgReadOnlySql, validate_pg_readonly_sql,
     validate_redis_readonly_command,
 };
+pub use db_ops_ext::{
+    DB_RESTORE_CHUNK_BYTES, DB_RESTORE_EXEC_TIMEOUT_SECS, DB_RESTORE_SESSION_TTL_SECS,
+    DEFAULT_DB_TABLE_PREVIEW_ROWS, DEFAULT_REDIS_BROWSE_COUNT, DbActivityListResult,
+    DbInspectTableRequest, DbListActivityRequest, DbListTablesRequest, DbRestoreAbortRequest,
+    DbRestoreBeginRequest, DbRestoreChunkRequest, DbRestoreCommitRequest, DbRestoreCommittedResult,
+    DbRestoreStagedResult, DbSignalSessionRequest, DbSignalSessionResult, DbTableDetailResult,
+    DbTablesListResult, MAX_DB_ACTIVITY_ROWS, MAX_DB_LIST_TABLES, MAX_DB_RESTORE_BYTES,
+    MAX_DB_RESTORE_CHUNK_B64_LEN, MAX_DB_RESTORE_OUTPUT_BYTES, MAX_DB_RESTORE_SESSIONS,
+    MAX_DB_TABLE_PREVIEW_ROWS, MAX_PG_IDENTIFIER_LEN, MAX_REDIS_BROWSE_COUNT, MAX_REDIS_GET_ITEMS,
+    MAX_REDIS_GET_VALUE_BYTES, MAX_REDIS_KEY_BYTES, MAX_REDIS_MUTATE_VALUE_BYTES,
+    MAX_REDIS_TTL_SECS, MAX_STREAM_DB_DUMP_BYTES, MIN_DB_RESTORE_EXEC_TIMEOUT_SECS,
+    PgSessionActivityDto, PgSessionSignalKind, PgTableColumnDto, PgTableIndexDto,
+    PgTableListEntryDto, RedisBrowseKeysRequest, RedisBrowseKeysResult, RedisGetKeyRequest,
+    RedisGetKeyResult, RedisKeyType, RedisMutateAction, RedisMutateKeyRequest,
+    RedisMutateKeyResult, RedisScoredMemberDto, quote_pg_identifier, validate_pg_identifier,
+    validate_redis_key, validate_redis_match_pattern,
+};
 pub use devsecops::{
     AgentTokenRotatedAck, CaptureHostBaselineRequest, HostBaselineSnapshot,
     MAX_HOST_BASELINE_SYSCTL_KEYS, MAX_HOST_BASELINE_SYSTEMD_UNITS, MAX_TOKEN_GRACE_SECS,
@@ -153,9 +178,23 @@ pub use host_files::{
     HostDirListing, HostFileChunk, HostFileEntryDto, HostFileEntryKind, HostFileWriteResult,
     HostFileWriteStaged, ListHostDirRequest, MAX_CONCURRENT_FILE_SESSIONS, MAX_HOST_DIR_ENTRIES,
     MAX_HOST_FILE_CHUNK_B64_LEN, MAX_HOST_FILE_EDIT_BYTES, MAX_HOST_FILE_PATH_LEN,
-    MAX_HOST_FILE_TRANSFER_BYTES, ReadHostFileChunkRequest, STAGED_FILE_TTL_SECS,
-    WriteHostFileRequest, validate_base64_chunk, validate_host_file_mode, validate_host_file_path,
-    validate_sha256_hex,
+    MAX_HOST_FILE_TAIL_OFFSET_BYTES, MAX_HOST_FILE_TRANSFER_BYTES, ReadHostFileChunkRequest,
+    STAGED_FILE_TTL_SECS, WriteHostFileRequest, validate_base64_chunk, validate_host_file_mode,
+    validate_host_file_path, validate_sha256_hex,
+};
+pub use host_files_ext::{
+    ChmodHostPathRequest, ChmodHostPathResult, CompressHostPathsRequest, CopyHostPathRequest,
+    CopyHostPathResult, DEFAULT_HOST_SEARCH_DEPTH, DEFAULT_HOST_SEARCH_RESULTS,
+    ExtractHostArchiveRequest, HOST_ARCHIVE_MODE_MASK, HOST_CHMOD_FORBIDDEN_MASK,
+    HOST_CHMOD_MAX_MODE, HOST_CHMOD_MIN_MODE, HOST_SEARCH_DEADLINE_SECS,
+    HostArchiveExtractedResult, HostArchiveResult, HostFileSearchHit, HostFileSearchResult,
+    MAX_HOST_ARCHIVE_ENTRIES, MAX_HOST_ARCHIVE_MEMBER_PATH_LEN, MAX_HOST_ARCHIVE_SINGLE_FILE_BYTES,
+    MAX_HOST_ARCHIVE_SOURCE_PATHS, MAX_HOST_ARCHIVE_TOTAL_BYTES, MAX_HOST_COPY_BYTES,
+    MAX_HOST_COPY_ENTRIES, MAX_HOST_FILES_EXT_RESPONSE_FRAME_BYTES,
+    MAX_HOST_SEARCH_CONTENT_FILE_BYTES, MAX_HOST_SEARCH_DEPTH, MAX_HOST_SEARCH_QUERY_LEN,
+    MAX_HOST_SEARCH_RESULTS, MAX_HOST_SEARCH_SNIPPET_BYTES, MAX_HOST_SEARCH_VISITED,
+    MoveHostPathRequest, MoveHostPathResult, SearchHostFilesRequest,
+    validate_archive_member_rel_path, validate_chmod_host_mode,
 };
 pub use ids::{
     BackupRunId, ClusterId, IncidentId, NodeId, PlaybookId, PolicyId, RuleId, UserId, WorkspaceId,
@@ -226,11 +265,13 @@ pub use tunnel::{
     AgentCommand, AgentResponse, BackupDestKind, BackupManifestInfo,
     DEFAULT_STREAM_STALL_TIMEOUT_SECS, DockerContainerInspect, DockerContainerSummary, FrameKind,
     HostDiskInfo, HostInspectInfo, HostProcessInfo, LogBatchItem, LogHistogramBucket, LogLevel,
-    LogStreamChunk, MAX_STREAM_BINARY_CHUNK_B64_LEN, MAX_STREAM_LABEL_LEN, MAX_STREAM_MESSAGE_LEN,
+    LogStreamChunk, MAX_HEALTH_SUMMARY_ITEM_BYTES, MAX_HEALTH_SUMMARY_ITEMS,
+    MAX_STREAM_BINARY_CHUNK_B64_LEN, MAX_STREAM_LABEL_LEN, MAX_STREAM_MESSAGE_LEN,
     MAX_STREAM_PHASE_LEN, MAX_STREAM_STALL_TIMEOUT_SECS, MAX_TERMINAL_STDIN_B64_LEN,
-    MAX_TUNNEL_FRAME_BYTES, MIN_STREAM_STALL_TIMEOUT_SECS, MetricsBatch, NodeMetricsSample,
-    RpcRequest, RpcResponse, STREAM_BINARY_CHUNK_MAX_BYTES, STREAM_OUTPUT_CHANNEL_CAP,
-    STREAM_TEXT_CHUNK_MAX_BYTES, SecretRefName, StreamFd, StreamOutputChunk, SwarmNodeSummary,
-    SwarmServiceInspect, SwarmServiceSummary, SystemdAction, TUNNEL_PROTOCOL_VERSION,
-    TerminalStreamFrame, TunnelFrame, TunnelHeartbeat, ValidatedUnitName, is_valid_docker_ident,
+    MAX_TUNNEL_FRAME_BYTES, MIN_STREAM_STALL_TIMEOUT_SECS, MetricsBatch, NodeHealthSummary,
+    NodeMetricsSample, RpcRequest, RpcResponse, STREAM_BINARY_CHUNK_MAX_BYTES,
+    STREAM_OUTPUT_CHANNEL_CAP, STREAM_TEXT_CHUNK_MAX_BYTES, SecretRefName, StreamFd,
+    StreamOutputChunk, SwarmNodeSummary, SwarmServiceInspect, SwarmServiceSummary, SystemdAction,
+    TUNNEL_PROTOCOL_VERSION, TerminalStreamFrame, TunnelFrame, TunnelHeartbeat, ValidatedUnitName,
+    is_valid_docker_ident,
 };

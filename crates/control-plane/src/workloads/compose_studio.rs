@@ -656,6 +656,19 @@ pub async fn run_compose_stack_action(
             tail_lines: None,
             registries: Vec::new(),
         },
+        ComposeActionKind::Restart => ComposeStackActionRequest {
+            stack_name: name.clone(),
+            action,
+            compose_yaml: Some(compose_yaml),
+            clear_env: decrypted_dotenv.is_none(),
+            env_dotenv: decrypted_dotenv,
+            remove_volumes: false,
+            remove_files: false,
+            allow_existing_volumes: false,
+            service: req.service,
+            tail_lines: None,
+            registries: Vec::new(),
+        },
     };
     wire_req.validate()?;
 

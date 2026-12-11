@@ -98,6 +98,7 @@ async fn heartbeat_staleness_preserves_last_heartbeat_at_across_degraded_and_off
                 script_runner_enabled: false,
                 file_manager_enabled: false,
                 sysops_enabled: false,
+                health_summary: None,
             };
             let wire = TunnelFrame::encode_heartbeat(&hb)
                 .unwrap()

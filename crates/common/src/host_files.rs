@@ -17,6 +17,8 @@ use crate::tunnel::MAX_TUNNEL_FRAME_BYTES;
 pub const MAX_HOST_FILE_EDIT_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum file download/staged upload size (`16 MiB`).
 pub const MAX_HOST_FILE_TRANSFER_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum file size/offset supported for tail paging via `ReadHostFileChunkRequest::from_end` (`50 GiB`).
+pub const MAX_HOST_FILE_TAIL_OFFSET_BYTES: u64 = 50 * 1024 * 1024 * 1024;
 /// Maximum raw bytes transferred per single RPC chunk (`512 KiB`, fits within `1 MiB` tunnel frame).
 pub const HOST_FILE_CHUNK_BYTES: usize = 512 * 1024;
 /// Maximum standard base64 encoded length for a `512 KiB` raw chunk.
@@ -330,10 +332,16 @@ impl HostFileChunk {
                 "bytes_read does not match decoded base64 chunk length".to_owned(),
             ));
         }
-        if self.total_size > MAX_HOST_FILE_TRANSFER_BYTES as u64 {
+        if self.total_size > MAX_HOST_FILE_TAIL_OFFSET_BYTES {
             return Err(DomainError::InvalidInput(format!(
-                "file size {} exceeds maximum {MAX_HOST_FILE_TRANSFER_BYTES} bytes",
+                "file size {} exceeds maximum {MAX_HOST_FILE_TAIL_OFFSET_BYTES} bytes",
                 self.total_size
+            )));
+        }
+        if self.offset > self.total_size {
+            return Err(DomainError::InvalidInput(format!(
+                "chunk offset {} exceeds file size {}",
+                self.offset, self.total_size
             )));
         }
         if self.mode_octal.is_empty() || self.mode_octal.len() > MAX_MODE_OCTAL_BYTES {
@@ -423,6 +431,8 @@ pub struct ReadHostFileChunkRequest {
     pub offset: u64,
     #[serde(default = "default_read_chunk_length")]
     pub length: u32,
+    #[serde(default)]
+    pub from_end: bool,
 }
 
 impl ReadHostFileChunkRequest {
@@ -433,9 +443,14 @@ impl ReadHostFileChunkRequest {
                 "length must be between 1 and {HOST_FILE_CHUNK_BYTES} bytes"
             )));
         }
-        if self.offset > MAX_HOST_FILE_TRANSFER_BYTES as u64 {
+        let max_offset = if self.from_end {
+            MAX_HOST_FILE_TAIL_OFFSET_BYTES
+        } else {
+            MAX_HOST_FILE_TRANSFER_BYTES as u64
+        };
+        if self.offset > max_offset {
             return Err(DomainError::InvalidInput(format!(
-                "offset {} exceeds maximum {MAX_HOST_FILE_TRANSFER_BYTES} bytes",
+                "offset {} exceeds maximum {max_offset} bytes",
                 self.offset
             )));
         }
@@ -684,6 +699,7 @@ mod tests {
                 path: "/tmp/a.txt".into(),
                 offset: 0,
                 length: 0,
+                from_end: false,
             }
             .validate()
             .is_err()
@@ -693,6 +709,7 @@ mod tests {
                 path: "/tmp/a.txt".into(),
                 offset: 0,
                 length: (HOST_FILE_CHUNK_BYTES as u32) + 1,
+                from_end: false,
             }
             .validate()
             .is_err()

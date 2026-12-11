@@ -22,3 +22,7 @@ pub const MAX_FDS_PER_PROC: usize = 256;
 pub const NETWORK_MOUNT_PROBE_CONCURRENCY: usize = 4;
 /// Maximum distinct inflight network mountpoints tracked by [`crate::host_telemetry::NetMountProbeLimiter`].
 pub const MAX_INFLIGHT_NET_MOUNTS: usize = 64;
+/// Sampling interval for periodic non-blocking heartbeat [`common::NodeHealthSummary`] updates (`30s`).
+pub const HEALTH_SUMMARY_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
+/// Per-probe wall-clock timeout when collecting Docker/systemd items for [`common::NodeHealthSummary`] (`2s`).
+pub const HEALTH_SUMMARY_PROBE_TIMEOUT: Duration = Duration::from_secs(2);

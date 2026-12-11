@@ -8,12 +8,19 @@ use crate::backup_contracts::{
     BackupDriver, BackupDriverOptions, BackupProgressFrame, validate_backup_exec_params,
 };
 use crate::db_ops::{
-    serialize_wire_db_dump_prepare, serialize_wire_db_inspect, serialize_wire_db_query,
+    DbDumpDestination, DbEngine, serialize_wire_db_dump_prepare, serialize_wire_db_inspect,
+    serialize_wire_db_query,
+};
+use crate::db_ops_ext::{
+    serialize_wire_db_inspect_table, serialize_wire_db_list_activity,
+    serialize_wire_db_list_tables, serialize_wire_db_restore_begin,
+    serialize_wire_db_signal_session, serialize_wire_redis_browse_keys,
+    serialize_wire_redis_get_key, serialize_wire_redis_mutate_key, serialize_wire_stream_db_dump,
 };
 use crate::docker_ops_contracts::{
-    serialize_wire_compose_stack_action, serialize_wire_create_container,
-    serialize_wire_recreate_container, serialize_wire_stream_compose_stack_action,
-    serialize_wire_stream_docker_pull,
+    is_valid_container_exec_user, serialize_wire_compose_stack_action,
+    serialize_wire_create_container, serialize_wire_recreate_container,
+    serialize_wire_stream_compose_stack_action, serialize_wire_stream_docker_pull,
 };
 use crate::docker_stacks::{
     MAX_CONTAINER_LOG_TAIL_LINES, MAX_CONTAINER_STOP_TIMEOUT_SECS, is_reserved_network_name,
@@ -217,6 +224,15 @@ impl serde::Serialize for WireCmd<'_> {
             AgentCommand::DbInspect(req) => serialize_wire_db_inspect(req, serializer),
             AgentCommand::DbQuery(req) => serialize_wire_db_query(req, serializer),
             AgentCommand::DbDumpPrepare(req) => serialize_wire_db_dump_prepare(req, serializer),
+            AgentCommand::DbListTables(req) => serialize_wire_db_list_tables(req, serializer),
+            AgentCommand::DbInspectTable(req) => serialize_wire_db_inspect_table(req, serializer),
+            AgentCommand::DbListActivity(req) => serialize_wire_db_list_activity(req, serializer),
+            AgentCommand::DbSignalSession(req) => serialize_wire_db_signal_session(req, serializer),
+            AgentCommand::StreamDbDump(req) => serialize_wire_stream_db_dump(req, serializer),
+            AgentCommand::DbRestoreBegin(req) => serialize_wire_db_restore_begin(req, serializer),
+            AgentCommand::RedisBrowseKeys(req) => serialize_wire_redis_browse_keys(req, serializer),
+            AgentCommand::RedisGetKey(req) => serialize_wire_redis_get_key(req, serializer),
+            AgentCommand::RedisMutateKey(req) => serialize_wire_redis_mutate_key(req, serializer),
             other => other.serialize(serializer),
         }
     }
@@ -337,6 +353,9 @@ impl TunnelFrame {
 
     /// Encodes a [`TunnelHeartbeat`] payload into a `Heartbeat` tunnel frame.
     pub fn encode_heartbeat(hb: &TunnelHeartbeat) -> Result<Self, DomainError> {
+        if let Some(ref summary) = hb.health_summary {
+            summary.validate()?;
+        }
         Self::encode_json(FrameKind::Heartbeat, hb)
     }
 
@@ -346,9 +365,12 @@ impl TunnelFrame {
         if payload.is_empty() {
             return Ok(None);
         }
-        serde_json::from_slice(payload)
-            .map(Some)
-            .map_err(|err| DomainError::InvalidFrame(err.to_string()))
+        let hb: TunnelHeartbeat = serde_json::from_slice(payload)
+            .map_err(|err| DomainError::InvalidFrame(err.to_string()))?;
+        if let Some(ref summary) = hb.health_summary {
+            summary.validate()?;
+        }
+        Ok(Some(hb))
     }
 
     /// Encodes a [`MetricsBatch`] payload into a `MetricsBatch` tunnel frame within `MAX_TUNNEL_FRAME_BYTES`.
@@ -466,9 +488,19 @@ pub(super) fn validate_agent_command(cmd: &AgentCommand) -> Result<(), DomainErr
         AgentCommand::RestartContainer { container_id: id }
         | AgentCommand::InspectContainer { container_id: id }
         | AgentCommand::StartContainer { container_id: id }
+        | AgentCommand::PauseContainer { container_id: id }
+        | AgentCommand::UnpauseContainer { container_id: id }
         | AgentCommand::RemoveContainer {
             container_id: id, ..
         } if !valid_docker_ident(id) => "invalid container_id",
+        AgentCommand::InspectContainerLiveStats {
+            container_id: Some(id),
+        } if !valid_docker_ident(id) => "invalid container_id",
+        AgentCommand::InspectDockerNetworkDetail { id_or_name }
+            if !valid_docker_ident(id_or_name) =>
+        {
+            "invalid docker network id_or_name"
+        }
         AgentCommand::StopContainer {
             container_id: id,
             timeout_secs: t,
@@ -496,8 +528,15 @@ pub(super) fn validate_agent_command(cmd: &AgentCommand) -> Result<(), DomainErr
             cmd,
             cols: c,
             rows: r,
+            user,
             ..
-        } if !valid_docker_ident(id) || !valid_exec_cmd(cmd) || !valid_pty(*c, *r) => {
+        } if !valid_docker_ident(id)
+            || !valid_exec_cmd(cmd)
+            || !valid_pty(*c, *r)
+            || user
+                .as_deref()
+                .is_some_and(|u| !is_valid_container_exec_user(u)) =>
+        {
             "bad exec params"
         }
         AgentCommand::RunBackup {
@@ -657,6 +696,33 @@ pub(super) fn validate_agent_command(cmd: &AgentCommand) -> Result<(), DomainErr
             "invalid stream_host_journal lines (0..=1000)"
         }
         AgentCommand::StreamAptUpgrade(r) => return r.validate(),
+        AgentCommand::MoveHostPath(r) => return r.validate(),
+        AgentCommand::CopyHostPath(r) => return r.validate(),
+        AgentCommand::ChmodHostPath(r) => return r.validate(),
+        AgentCommand::SearchHostFiles(r) => return r.validate(),
+        AgentCommand::CompressHostPaths(r) => return r.validate(),
+        AgentCommand::ExtractHostArchive(r) => return r.validate(),
+        AgentCommand::DbListTables(r) => return r.validate(),
+        AgentCommand::DbInspectTable(r) => return r.validate(),
+        AgentCommand::DbListActivity(r) => return r.validate(),
+        AgentCommand::DbSignalSession(r) => return r.validate(),
+        AgentCommand::StreamDbDump(r) => {
+            r.validate()?;
+            if r.target.engine != DbEngine::Postgres {
+                return Err(bad_in("StreamDbDump requires postgres engine"));
+            }
+            if r.destination != DbDumpDestination::Download {
+                return Err(bad_in("StreamDbDump requires download destination"));
+            }
+            return Ok(());
+        }
+        AgentCommand::DbRestoreBegin(r) => return r.validate(),
+        AgentCommand::DbRestoreChunk(r) => return r.validate(),
+        AgentCommand::DbRestoreCommit(r) => return r.validate(),
+        AgentCommand::DbRestoreAbort(r) => return r.validate(),
+        AgentCommand::RedisBrowseKeys(r) => return r.validate(),
+        AgentCommand::RedisGetKey(r) => return r.validate(),
+        AgentCommand::RedisMutateKey(r) => return r.validate(),
         AgentCommand::ShipLogArchives { s3_uri } => {
             crate::s3::parse_s3_uri_parts(s3_uri, false).map_err(bad_in)?;
             return Ok(());

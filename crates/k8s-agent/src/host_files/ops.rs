@@ -319,6 +319,60 @@ fn read_chunk_blocking(
         (path, file, meta.len(), DEFAULT_HOST_FILE_MODE)
     };
 
+    if req.from_end {
+        if total_size > common::MAX_HOST_FILE_TAIL_OFFSET_BYTES {
+            return Err(HostFileError::InvalidInput(format!(
+                "file `{}` size ({total_size} bytes) exceeds maximum tail read limit {} bytes",
+                canon_path.display(),
+                common::MAX_HOST_FILE_TAIL_OFFSET_BYTES
+            )));
+        }
+        if req.offset > total_size {
+            return Err(HostFileError::InvalidInput(format!(
+                "tail offset {} exceeds file size {total_size}",
+                req.offset
+            )));
+        }
+        let to_read = usize::try_from(req.length)
+            .unwrap_or(HOST_FILE_CHUNK_BYTES)
+            .min(HOST_FILE_CHUNK_BYTES);
+        let window_end = total_size.saturating_sub(req.offset);
+        let start_offset = window_end.saturating_sub(to_read as u64);
+        let read_len = usize::try_from(window_end.saturating_sub(start_offset))
+            .unwrap_or(HOST_FILE_CHUNK_BYTES)
+            .min(HOST_FILE_CHUNK_BYTES);
+
+        file.seek(SeekFrom::Start(start_offset))?;
+        let mut chunk_buf = Vec::with_capacity(read_len);
+        (&mut file)
+            .take(read_len as u64)
+            .read_to_end(&mut chunk_buf)?;
+
+        let (sha256, is_binary) = if total_size <= MAX_HOST_FILE_TRANSFER_BYTES as u64 {
+            file.seek(SeekFrom::Start(0))?;
+            hash_and_detect_binary(&mut file)?
+        } else {
+            let probe = &chunk_buf[..chunk_buf.len().min(8 * 1024)];
+            (hex::encode(Sha256::digest(&chunk_buf)), probe.contains(&0))
+        };
+
+        let bytes_read = u32::try_from(chunk_buf.len()).unwrap_or(HOST_FILE_CHUNK_BYTES as u32);
+        let eof = start_offset.saturating_add(u64::from(bytes_read)) >= total_size;
+
+        return Ok(HostFileChunk {
+            path: canon_path.to_string_lossy().into_owned(),
+            offset: start_offset,
+            data_b64: B64.encode(&chunk_buf),
+            bytes_read,
+            total_size,
+            sha256,
+            is_binary,
+            eof,
+            mode,
+            mode_octal: format!("{mode:04o}"),
+        });
+    }
+
     if total_size > MAX_HOST_FILE_TRANSFER_BYTES as u64 {
         return Err(HostFileError::InvalidInput(format!(
             "file `{}` size ({total_size} bytes) exceeds maximum {MAX_HOST_FILE_TRANSFER_BYTES} bytes",

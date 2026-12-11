@@ -3,9 +3,15 @@
 use serde::{Deserialize, Serialize};
 
 use crate::db_ops::{DbDumpChunkResult, DbDumpPreparedResult, DbInspectSnapshot, DbQueryOutput};
+use crate::db_ops_ext::{
+    DbActivityListResult, DbRestoreCommittedResult, DbRestoreStagedResult, DbSignalSessionResult,
+    DbTableDetailResult, DbTablesListResult, RedisBrowseKeysResult, RedisGetKeyResult,
+    RedisMutateKeyResult,
+};
 use crate::devsecops::{AgentTokenRotatedAck, HostBaselineSnapshot};
 use crate::docker_ops_contracts::{
-    ComposeStackActionResult, CreateContainerResult, RecreateContainerResult,
+    ComposeStackActionResult, CreateContainerResult, DockerContainerLiveStatsSnapshot,
+    DockerNetworkDetailDto, DockerVolumeUsageReport, RecreateContainerResult,
 };
 use crate::docker_stacks::{
     DockerImageDto, DockerNetworkDto, DockerPruneReport, DockerStackInspectReport, DockerVolumeDto,
@@ -14,6 +20,10 @@ use crate::docker_stacks::{
 use crate::error::{DomainError, ErrorCode};
 use crate::git_deploy::{GitDeployOutcome, GitDeployTeardownResult, GitManifestFetchedResult};
 use crate::host_files::{HostDirListing, HostFileChunk, HostFileWriteResult, HostFileWriteStaged};
+use crate::host_files_ext::{
+    ChmodHostPathResult, CopyHostPathResult, HostArchiveExtractedResult, HostArchiveResult,
+    HostFileSearchResult, MoveHostPathResult,
+};
 use crate::host_telemetry::HostDeepTelemetrySnapshot;
 use crate::k8s_discovery::K8sClusterDiscoverySnapshot;
 use crate::k8s_relay::K8sApiProxyResponse;
@@ -168,6 +178,24 @@ pub enum AgentResponse {
     DbDumpChunk(DbDumpChunkResult),
     GitDeployTeardown(GitDeployTeardownResult),
     IssueNginxTlsCert(IssueNginxTlsCertResult),
+    HostPathMoved(MoveHostPathResult),
+    HostPathCopied(CopyHostPathResult),
+    HostPathChmodded(ChmodHostPathResult),
+    HostFilesSearched(HostFileSearchResult),
+    HostArchiveCreated(HostArchiveResult),
+    HostArchiveExtracted(HostArchiveExtractedResult),
+    ContainerLiveStats(DockerContainerLiveStatsSnapshot),
+    DockerVolumeUsage(DockerVolumeUsageReport),
+    DockerNetworkDetail(DockerNetworkDetailDto),
+    DbTablesList(DbTablesListResult),
+    DbTableDetail(Box<DbTableDetailResult>),
+    DbActivityList(DbActivityListResult),
+    DbSessionSignaled(DbSignalSessionResult),
+    DbRestoreStaged(DbRestoreStagedResult),
+    DbRestoreCommitted(DbRestoreCommittedResult),
+    RedisKeysBrowsed(RedisBrowseKeysResult),
+    RedisKeyValue(Box<RedisGetKeyResult>),
+    RedisKeyMutated(RedisMutateKeyResult),
     Error {
         code: ErrorCode,
         message: String,
@@ -218,6 +246,24 @@ pub(super) fn validate_rpc_response(resp: &AgentResponse) -> Result<(), DomainEr
         AgentResponse::DbDumpChunk(res) => res.validate(),
         AgentResponse::GitDeployTeardown(res) => res.validate(),
         AgentResponse::IssueNginxTlsCert(res) => res.validate(),
+        AgentResponse::HostPathMoved(res) => res.validate(),
+        AgentResponse::HostPathCopied(res) => res.validate(),
+        AgentResponse::HostPathChmodded(res) => res.validate(),
+        AgentResponse::HostFilesSearched(res) => res.validate(),
+        AgentResponse::HostArchiveCreated(res) => res.validate(),
+        AgentResponse::HostArchiveExtracted(res) => res.validate(),
+        AgentResponse::ContainerLiveStats(res) => res.validate(),
+        AgentResponse::DockerVolumeUsage(res) => res.validate(),
+        AgentResponse::DockerNetworkDetail(res) => res.validate(),
+        AgentResponse::DbTablesList(res) => res.validate(),
+        AgentResponse::DbTableDetail(res) => res.validate(),
+        AgentResponse::DbActivityList(res) => res.validate(),
+        AgentResponse::DbSessionSignaled(res) => res.validate(),
+        AgentResponse::DbRestoreStaged(res) => res.validate(),
+        AgentResponse::DbRestoreCommitted(res) => res.validate(),
+        AgentResponse::RedisKeysBrowsed(res) => res.validate(),
+        AgentResponse::RedisKeyValue(res) => res.validate(),
+        AgentResponse::RedisKeyMutated(res) => res.validate(),
         _ => Ok(()),
     }
 }

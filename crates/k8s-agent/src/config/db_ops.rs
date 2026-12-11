@@ -7,12 +7,15 @@ use std::time::Duration;
 #[cfg(any(test, feature = "test-support"))]
 use anyhow::ensure;
 use anyhow::{Context, bail};
-use common::{DB_DUMP_STAGED_TTL_SECS, IpCidr};
+use common::{
+    DB_DUMP_STAGED_TTL_SECS, DB_RESTORE_EXEC_TIMEOUT_SECS, DB_RESTORE_SESSION_TTL_SECS, IpCidr,
+};
 
 use super::docker_compose::validate_jailed_agent_dir;
 use super::k8s::parse_cidr_allowlist;
 
 pub const DEFAULT_ENABLE_DB_OPS: bool = false;
+pub const DEFAULT_ALLOW_DB_MUTATIONS: bool = false;
 pub const DEFAULT_DB_OPS_DUMP_DIR: &str = "/var/lib/k8s-agent/db-dumps";
 pub const DEFAULT_DB_OPS_MAX_CONCURRENCY: usize = 2;
 pub const MIN_DB_OPS_MAX_CONCURRENCY: usize = 1;
@@ -39,6 +42,11 @@ pub const DB_OPS_DNS_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DB_OPS_KILL_GRACE: Duration = Duration::from_secs(3);
 pub const DB_OPS_PGID_POLL_INTERVAL: Duration = Duration::from_millis(50);
 pub const DB_DUMP_STAGED_TTL: Duration = Duration::from_secs(DB_DUMP_STAGED_TTL_SECS);
+pub const DB_RESTORE_SESSION_TTL: Duration = Duration::from_secs(DB_RESTORE_SESSION_TTL_SECS);
+pub const DB_RESTORE_EXEC_TIMEOUT: Duration =
+    Duration::from_secs(DB_RESTORE_EXEC_TIMEOUT_SECS as u64);
+pub const DB_STREAM_DUMP_DEFAULT_TIMEOUT: Duration =
+    Duration::from_secs(DEFAULT_DB_OPS_DUMP_TIMEOUT_SECS);
 
 #[cfg(windows)]
 const DEFAULT_WINDOWS_SYSTEM_ROOT: &str = r"C:\Windows";
@@ -47,6 +55,7 @@ const DEFAULT_WINDOWS_SYSTEM_ROOT: &str = r"C:\Windows";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DbOpsConfig {
     pub enabled: bool,
+    pub allow_mutations: bool,
     pub allow_cidrs: Vec<IpCidr>,
     pub dump_dir: PathBuf,
     pub max_concurrency: usize,
@@ -68,6 +77,11 @@ pub(crate) fn parse_db_ops_config(
         map.remove("AGENT_ENABLE_DB_OPS"),
         DEFAULT_ENABLE_DB_OPS,
         "AGENT_ENABLE_DB_OPS",
+    )?;
+    let allow_mutations = parse_bool_default(
+        map.remove("AGENT_ALLOW_DB_MUTATIONS"),
+        DEFAULT_ALLOW_DB_MUTATIONS,
+        "AGENT_ALLOW_DB_MUTATIONS",
     )?;
     let allow_cidrs = parse_cidr_allowlist(
         map.remove("AGENT_DB_OPS_ALLOW_CIDRS"),
@@ -108,6 +122,7 @@ pub(crate) fn parse_db_ops_config(
 
     Ok(DbOpsConfig {
         enabled,
+        allow_mutations,
         allow_cidrs,
         dump_dir,
         max_concurrency,
@@ -183,6 +198,7 @@ mod tests {
         let mut empty = HashMap::new();
         let def = parse_db_ops_config(&mut empty).unwrap();
         assert!(!def.enabled);
+        assert!(!def.allow_mutations);
         assert!(def.allow_cidrs.is_empty());
         assert_eq!(def.dump_dir, PathBuf::from(DEFAULT_DB_OPS_DUMP_DIR));
         assert_eq!(def.max_concurrency, 2);
@@ -196,6 +212,7 @@ mod tests {
 
         let mut ok_rfc = HashMap::from([
             ("AGENT_ENABLE_DB_OPS".to_owned(), "true".to_owned()),
+            ("AGENT_ALLOW_DB_MUTATIONS".to_owned(), "true".to_owned()),
             (
                 "AGENT_DB_OPS_ALLOW_CIDRS".to_owned(),
                 "10.20.0.0/16".to_owned(),
@@ -205,6 +222,7 @@ mod tests {
         ]);
         let parsed = parse_db_ops_config(&mut ok_rfc).unwrap();
         assert!(parsed.enabled);
+        assert!(parsed.allow_mutations);
         assert_eq!(parsed.max_concurrency, 4);
         assert_eq!(parsed.dump_timeout, Duration::from_secs(15));
     }

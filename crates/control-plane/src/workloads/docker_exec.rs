@@ -178,6 +178,7 @@ async fn exec_container_ws_with_timeout(
         cols,
         rows,
         fallback_to_sh,
+        user: None,
     };
     cmd.validate()?;
 

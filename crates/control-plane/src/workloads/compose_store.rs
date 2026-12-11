@@ -134,6 +134,7 @@ pub(crate) const fn compose_action_str(action: ComposeActionKind) -> &'static st
         ComposeActionKind::Up => "up",
         ComposeActionKind::Pull => "pull",
         ComposeActionKind::Down => "down",
+        ComposeActionKind::Restart => "restart",
         ComposeActionKind::Logs => "logs",
         ComposeActionKind::Ps => "ps",
     }

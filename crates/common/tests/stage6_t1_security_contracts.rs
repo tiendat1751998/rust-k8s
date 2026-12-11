@@ -608,6 +608,12 @@ volumes:
         stop_timeout_secs: 10,
         allow_bind_mounts: false,
         allow_existing_volumes: true,
+        env_overrides: Vec::new(),
+        port_bindings: None,
+        allow_privileged_ports: false,
+        restart_policy: None,
+        memory_mb: None,
+        cpu_millicores: None,
         registry: None,
     });
     let f2 = TunnelFrame::encode_rpc_request(&RpcRequest {

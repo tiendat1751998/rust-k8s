@@ -224,24 +224,16 @@ impl DbTargetSpec {
                 }
             }
         }
-        if let Some(ref host) = self.host {
-            let t = host.trim();
-            if t.is_empty()
-                || t.len() > 255
-                || t.starts_with('-')
-                || t.chars().any(|c| c.is_control() || c.is_whitespace())
-            {
-                return Err(bad_in("invalid database host"));
-            }
+        if let Some(ref host) = self.host
+            && (host.is_empty() || host.len() > 255 || has_forbidden_db_ident_chars(host))
+        {
+            return Err(bad_in("invalid database host"));
         }
         if self.port == Some(0) {
             return Err(bad_in("database port must be 1..=65535"));
         }
         if let Some(ref db) = self.database
-            && (db.is_empty()
-                || db.len() > 128
-                || db.starts_with('-')
-                || db.chars().any(|c| c.is_control() || c.is_whitespace()))
+            && (db.is_empty() || db.len() > 128 || has_forbidden_db_ident_chars(db))
         {
             return Err(bad_in("invalid database name"));
         }
@@ -269,10 +261,7 @@ pub struct DbConnectionCredentials {
 impl DbConnectionCredentials {
     pub fn validate(&self) -> Result<(), DomainError> {
         if let Some(ref u) = self.username
-            && (u.is_empty()
-                || u.len() > 128
-                || u.starts_with('-')
-                || u.chars().any(|c| c.is_control() || c.is_whitespace()))
+            && (u.is_empty() || u.len() > 128 || has_forbidden_db_ident_chars(u))
         {
             return Err(bad_in("invalid database username"));
         }
@@ -581,4 +570,18 @@ impl DbDumpChunkResult {
         }
         check_response_frame_bound(self)
     }
+}
+
+/// Rejects CLI flag prefixes, libpq conninfo / URI delimiters, SQL comment /
+/// quote / dollar-quote / statement-separator metacharacters, and control or
+/// whitespace characters in database host, database name, and username fields.
+fn has_forbidden_db_ident_chars(s: &str) -> bool {
+    s.starts_with('-')
+        || s.contains("--")
+        || s.contains("://")
+        || s.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '\'' | '"' | '\\' | '=' | '$' | '/' | '*' | ';')
+        })
 }

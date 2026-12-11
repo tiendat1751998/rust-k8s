@@ -13,6 +13,8 @@ pub const DEFAULT_ALLOWED_FILE_ROOTS: [&str; 7] = [
 
 /// Idle TTL before an uncommitted staged file upload session is evicted and unlinked.
 pub const STAGED_FILE_TTL: Duration = Duration::from_secs(common::STAGED_FILE_TTL_SECS);
+/// Hard wall-clock deadline for bounded recursive host file searches (`5s`).
+pub const HOST_SEARCH_DEADLINE: Duration = Duration::from_secs(common::HOST_SEARCH_DEADLINE_SECS);
 
 /// Default permission mode applied when creating a new host file without an explicit mode.
 pub const DEFAULT_HOST_FILE_MODE: u32 = 0o644;

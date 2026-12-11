@@ -284,6 +284,7 @@ async fn pg16_proxy_headers_anti_spoof_and_reenroll_crl() {
                 script_runner_enabled: false,
                 file_manager_enabled: false,
                 sysops_enabled: false,
+                health_summary: None,
             })
             .unwrap()
             .encode()

@@ -169,6 +169,7 @@ fn run_restore_redacts_default_serialize_and_roundtrips_over_tunnel_wire() {
         script_runner_enabled: false,
         file_manager_enabled: true,
         sysops_enabled: false,
+        health_summary: None,
     };
     let hb_wire = TunnelFrame::encode_heartbeat(&hb)
         .unwrap()
@@ -1910,6 +1911,7 @@ fn stage5_m1_wire_contracts_roundtrip_and_preserve_legacy_heartbeat() {
             path: "/etc/nginx/nginx.conf".into(),
             offset: 0,
             length: 4096,
+            from_end: false,
         }),
         AgentCommand::WriteHostFile(WriteHostFileRequest {
             path: "/tmp/test.conf".into(),

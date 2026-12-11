@@ -59,7 +59,7 @@ const SCHEMAS_SQL: &str = "SELECT schema_name FROM information_schema.schemata W
 const TABLES_SQL: &str = "SELECT schemaname, relname, COALESCE(n_live_tup, 0), pg_total_relation_size(relid) FROM pg_stat_user_tables ORDER BY pg_total_relation_size(relid) DESC LIMIT 200";
 const QUERIES_SQL: &str = "SELECT pid, COALESCE(usename, ''), COALESCE(state, ''), COALESCE(GREATEST(EXTRACT(EPOCH FROM (now() - query_start))::bigint * 1000, 0), 0), left(regexp_replace(COALESCE(query, ''), E'[\\r\\n\\t]+', ' ', 'g'), 256) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() ORDER BY query_start ASC NULLS LAST LIMIT 25";
 
-fn psql_bin<'a>(ctx: &'a DbExecCtx<'_>) -> &'a str {
+pub(super) fn psql_bin<'a>(ctx: &'a DbExecCtx<'_>) -> &'a str {
     #[cfg(any(test, feature = "test-support"))]
     if let Some(ref b) = ctx.cfg.psql_bin_override {
         return b.as_str();
@@ -69,7 +69,7 @@ fn psql_bin<'a>(ctx: &'a DbExecCtx<'_>) -> &'a str {
     DEFAULT_PSQL_BIN
 }
 
-fn pg_dump_bin<'a>(ctx: &'a DbExecCtx<'_>) -> &'a str {
+pub(super) fn pg_dump_bin<'a>(ctx: &'a DbExecCtx<'_>) -> &'a str {
     #[cfg(any(test, feature = "test-support"))]
     if let Some(ref b) = ctx.cfg.pg_dump_bin_override {
         return b.as_str();
@@ -79,7 +79,7 @@ fn pg_dump_bin<'a>(ctx: &'a DbExecCtx<'_>) -> &'a str {
     DEFAULT_PG_DUMP_BIN
 }
 
-fn build_pg_env(
+pub(super) fn build_pg_env(
     ctx: &DbExecCtx<'_>,
     include_readonly_pgoptions: bool,
 ) -> Vec<(String, Zeroizing<String>)> {
@@ -147,7 +147,7 @@ fn build_pg_env(
     env
 }
 
-fn psql_pipe_args(sql: &str) -> Vec<String> {
+pub(super) fn psql_pipe_args(sql: &str) -> Vec<String> {
     [
         "-X",
         "-A",

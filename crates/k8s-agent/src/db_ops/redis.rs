@@ -23,7 +23,7 @@ use crate::docker_ops::truncate_utf8_bytes;
 use super::staging::{
     DumpSlotGuard, FinalizeDumpOpts, finalize_dump_file, spawn_gzip_sink, unlink_quietly,
 };
-use super::transport::run_db_command_captured;
+use super::transport::{run_db_command_captured, run_db_command_captured_with_stdin};
 use super::{DbExecCtx, elapsed_ms, enforce_query_output_frame_cap, internal_box};
 
 const INSPECT_SCAN_COUNT: &str = "50";
@@ -39,7 +39,11 @@ fn redis_program<'a>(ctx: &'a DbExecCtx<'_>) -> (&'a str, bool) {
     (DEFAULT_REDIS_CLI_BIN, true)
 }
 
-fn build_redis_args(ctx: &DbExecCtx<'_>, cmd_tokens: &[String]) -> Vec<String> {
+fn build_redis_args_with_opts(
+    ctx: &DbExecCtx<'_>,
+    read_last_arg_stdin: bool,
+    cmd_tokens: &[String],
+) -> Vec<String> {
     let port = ctx.target.port.unwrap_or(DEFAULT_REDIS_PORT);
     let db = ctx.target.redis_db.unwrap_or(0);
     let connect_host = if ctx.target.access_mode == DbAccessMode::HostTcp
@@ -72,6 +76,9 @@ fn build_redis_args(ctx: &DbExecCtx<'_>, cmd_tokens: &[String]) -> Vec<String> {
         args.push("--user".to_owned());
         args.push(user.clone());
     }
+    if read_last_arg_stdin {
+        args.push("-x".to_owned());
+    }
     args.extend(cmd_tokens.iter().cloned());
     args
 }
@@ -89,13 +96,13 @@ fn build_redis_env(ctx: &DbExecCtx<'_>) -> Vec<(String, Zeroizing<String>)> {
     env
 }
 
-async fn run_redis_cmd(
+pub(super) async fn run_redis_cmd(
     ctx: &DbExecCtx<'_>,
     cmd_tokens: &[String],
     timeout: Duration,
     max_bytes: usize,
 ) -> Result<(String, bool), Box<AgentResponse>> {
-    let args = build_redis_args(ctx, cmd_tokens);
+    let args = build_redis_args_with_opts(ctx, false, cmd_tokens);
     let env = build_redis_env(ctx);
     let (primary_bin, allow_valkey_fallback) = redis_program(ctx);
     match run_db_command_captured(ctx, primary_bin, &args, &env, timeout, max_bytes).await {
@@ -115,6 +122,55 @@ async fn run_redis_cmd(
                 FALLBACK_VALKEY_CLI_BIN,
                 &args,
                 &env,
+                timeout,
+                max_bytes,
+            )
+            .await?;
+            Ok((out.stdout, out.truncated))
+        }
+        Err(resp) => Err(resp),
+    }
+}
+
+/// Runs `redis-cli -x <cmd_tokens...>` piping the final argument strictly over stdin (zero `argv` secret leak).
+pub(super) async fn run_redis_cmd_with_stdin(
+    ctx: &DbExecCtx<'_>,
+    cmd_tokens: &[String],
+    stdin_bytes: &[u8],
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<(String, bool), Box<AgentResponse>> {
+    let args = build_redis_args_with_opts(ctx, true, cmd_tokens);
+    let env = build_redis_env(ctx);
+    let (primary_bin, allow_valkey_fallback) = redis_program(ctx);
+    match run_db_command_captured_with_stdin(
+        ctx,
+        primary_bin,
+        &args,
+        &env,
+        Some(stdin_bytes),
+        timeout,
+        max_bytes,
+    )
+    .await
+    {
+        Ok(out) => Ok((out.stdout, out.truncated)),
+        Err(resp)
+            if allow_valkey_fallback
+                && matches!(
+                    *resp,
+                    AgentResponse::Error {
+                        code: ErrorCode::AgentUnreachable,
+                        ..
+                    }
+                ) =>
+        {
+            let out = run_db_command_captured_with_stdin(
+                ctx,
+                FALLBACK_VALKEY_CLI_BIN,
+                &args,
+                &env,
+                Some(stdin_bytes),
                 timeout,
                 max_bytes,
             )

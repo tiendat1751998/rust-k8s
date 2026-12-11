@@ -10,8 +10,10 @@ use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
 use k8s_agent::config::AgentConfig;
+use k8s_agent::config::host_telemetry::HEALTH_SUMMARY_SAMPLE_INTERVAL;
 use k8s_agent::docker_ops::DockerOps;
 use k8s_agent::health::{AgentTelemetryState, bind_health_server};
+use k8s_agent::health_summary::spawn_health_summary_sampler;
 use k8s_agent::mtls;
 use k8s_agent::telemetry_proc::spawn_proc_collector;
 use k8s_agent::token_rotation::LiveAgentToken;
@@ -65,6 +67,13 @@ async fn main() -> anyhow::Result<()> {
         config.root_mount.clone(),
         telemetry.clone(),
         config.metrics_interval,
+        shutdown.child_token(),
+    );
+
+    let health_summary_handle = spawn_health_summary_sampler(
+        docker.clone(),
+        telemetry.clone(),
+        HEALTH_SUMMARY_SAMPLE_INTERVAL,
         shutdown.child_token(),
     );
 
@@ -124,6 +133,9 @@ async fn main() -> anyhow::Result<()> {
     }
     if let Err(err) = collector_handle.await {
         tracing::warn!(error = %err, "proc telemetry collector task join failed");
+    }
+    if let Err(err) = health_summary_handle.await {
+        tracing::warn!(error = %err, "health summary sampler task join failed");
     }
     if let Err(err) = tunnel_handle.await {
         tracing::warn!(error = %err, "tunnel client task join failed");

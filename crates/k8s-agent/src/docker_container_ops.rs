@@ -630,6 +630,71 @@ fn build_recreate_snapshot(
         new_cfg.hostname = None;
     }
 
+    // Apply Stage 6 Track 3B validated additive recreate overrides before re-verifying all security invariants.
+    if !req.env_overrides.is_empty() {
+        let mut merged_env = new_cfg.env.take().unwrap_or_default();
+        for ov in &req.env_overrides {
+            let prefix = format!("{}=", ov.key);
+            merged_env.retain(|entry| !entry.starts_with(&prefix) && entry != &ov.key);
+            merged_env.push(format!("{}={}", ov.key, ov.value.expose_secret()));
+        }
+        new_cfg.env = Some(merged_env);
+    }
+    if let Some(ref ports) = req.port_bindings {
+        let port_map = build_port_map(ports);
+        let exposed: HashMap<String, HashMap<(), ()>> = ports
+            .iter()
+            .map(|p| {
+                (
+                    format!("{}/{}", p.container_port, p.protocol.as_docker_str()),
+                    HashMap::new(),
+                )
+            })
+            .collect();
+        host_config.port_bindings = (!port_map.is_empty()).then_some(port_map);
+        new_cfg.exposed_ports = (!exposed.is_empty()).then_some(exposed);
+    }
+    if let Some(rp) = req.restart_policy {
+        host_config.restart_policy = Some(match rp {
+            DockerRestartPolicy::No => RestartPolicy {
+                name: Some(RestartPolicyNameEnum::NO),
+                maximum_retry_count: None,
+            },
+            DockerRestartPolicy::Always => RestartPolicy {
+                name: Some(RestartPolicyNameEnum::ALWAYS),
+                maximum_retry_count: None,
+            },
+            DockerRestartPolicy::UnlessStopped => RestartPolicy {
+                name: Some(RestartPolicyNameEnum::UNLESS_STOPPED),
+                maximum_retry_count: None,
+            },
+            DockerRestartPolicy::OnFailure => RestartPolicy {
+                name: Some(RestartPolicyNameEnum::ON_FAILURE),
+                maximum_retry_count: host_config
+                    .restart_policy
+                    .as_ref()
+                    .and_then(|old| old.maximum_retry_count),
+            },
+        });
+    }
+    if let Some(mb) = req.memory_mb {
+        let new_mem = i64::from(mb) * 1024 * 1024;
+        host_config.memory = Some(new_mem);
+        if let Some(swap) = host_config.memory_swap
+            && swap > 0
+            && swap < new_mem
+        {
+            host_config.memory_swap = None;
+        }
+    }
+    if let Some(cpu_milli) = req.cpu_millicores {
+        host_config.nano_cpus = Some(i64::from(cpu_milli) * 1_000_000);
+    }
+
+    // Re-verify all host config security invariants after applying overrides (never weakened!).
+    verify_host_config_invariants(&orig_name, &host_config)?;
+    verify_extended_host_config_security(&orig_name, &host_config)?;
+
     // Collect and sanitize multi-network endpoints, stripping old container's 12-char self-ID from aliases.
     let mut nets: Vec<(String, EndpointSettings)> = inspected
         .network_settings

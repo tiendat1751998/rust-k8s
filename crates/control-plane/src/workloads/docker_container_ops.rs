@@ -586,6 +586,12 @@ pub async fn recreate_docker_container(
         stop_timeout_secs: req.stop_timeout_secs,
         allow_bind_mounts: req.allow_bind_mounts,
         allow_existing_volumes: req.allow_existing_volumes,
+        env_overrides: Vec::new(),
+        port_bindings: None,
+        allow_privileged_ports: false,
+        restart_policy: None,
+        memory_mb: None,
+        cpu_millicores: None,
         registry,
     };
     wire_req.validate()?;

@@ -40,6 +40,7 @@ pub struct ExecContainerOpts<'a> {
     pub cols: u16,
     pub rows: u16,
     pub fallback_to_sh: bool,
+    pub user: Option<&'a str>,
 }
 
 /// Default bare-metal / Docker Swarm status flags safe to share across tasks.
@@ -73,6 +74,7 @@ pub struct DockerOps {
     sock_path: PathBuf,
     exec_idle_timeout: Duration,
     custom_exec_idle_timeout: bool,
+    allow_root_container_exec: bool,
     flags: Arc<DockerRuntimeFlags>,
     #[cfg(any(unix, test, feature = "test-support"))]
     op_sem: Arc<Semaphore>,
@@ -98,6 +100,7 @@ impl DockerOps {
             sock_path: PathBuf::new(),
             exec_idle_timeout: DEFAULT_EXEC_IDLE_TIMEOUT,
             custom_exec_idle_timeout: false,
+            allow_root_container_exec: false,
             flags: Arc::new(DockerRuntimeFlags::default()),
             #[cfg(any(unix, test, feature = "test-support"))]
             op_sem: Arc::new(Semaphore::new(2)),
@@ -117,6 +120,7 @@ impl DockerOps {
             sock_path,
             exec_idle_timeout,
             custom_exec_idle_timeout,
+            allow_root_container_exec: false,
             flags,
             op_sem: Arc::new(Semaphore::new(2)),
         }
@@ -174,6 +178,7 @@ impl DockerOps {
             sock_path: PathBuf::new(),
             exec_idle_timeout,
             custom_exec_idle_timeout: true,
+            allow_root_container_exec: false,
             flags,
             op_sem: Arc::new(Semaphore::new(2)),
         })
@@ -183,6 +188,10 @@ impl DockerOps {
         if !self.custom_exec_idle_timeout {
             self.exec_idle_timeout = exec_idle_timeout;
         }
+    }
+
+    pub(crate) fn apply_allow_root_container_exec(&mut self, allow: bool) {
+        self.allow_root_container_exec = allow;
     }
 
     #[cfg(any(unix, test, feature = "test-support"))]
@@ -237,6 +246,46 @@ impl DockerOps {
         }
         let _unused = container_id;
         runtime_unavailable()
+    }
+
+    pub async fn pause_container(&self, container_id: &str) -> AgentResponse {
+        #[cfg(any(unix, test, feature = "test-support"))]
+        if let Some(docker) = &self.client {
+            return unix::pause_container(docker, container_id).await;
+        }
+        let _unused = container_id;
+        runtime_unavailable()
+    }
+
+    pub async fn unpause_container(&self, container_id: &str) -> AgentResponse {
+        #[cfg(any(unix, test, feature = "test-support"))]
+        if let Some(docker) = &self.client {
+            return unix::unpause_container(docker, container_id).await;
+        }
+        let _unused = container_id;
+        runtime_unavailable()
+    }
+
+    pub async fn inspect_container_live_stats(&self, container_id: Option<&str>) -> AgentResponse {
+        #[cfg(any(unix, test, feature = "test-support"))]
+        if let Some(docker) = &self.client {
+            return unix::inspect_container_live_stats(docker, container_id).await;
+        }
+        let _unused = container_id;
+        runtime_unavailable()
+    }
+
+    /// Best-effort bounded sampler returning `(stopped_containers, oom_killed_containers)` for heartbeat health summaries.
+    pub async fn sample_unhealthy_containers(
+        &self,
+        timeout: Duration,
+    ) -> (Vec<String>, Vec<String>) {
+        #[cfg(any(unix, test, feature = "test-support"))]
+        if let Some(docker) = &self.client {
+            return unix::sample_unhealthy_containers(docker, timeout).await;
+        }
+        let _unused = timeout;
+        (Vec::new(), Vec::new())
     }
 
     pub async fn start_container(&self, container_id: &str) -> AgentResponse {
@@ -448,6 +497,14 @@ impl DockerOps {
         outbound: mpsc::Sender<TunnelFrame>,
         streams: &StreamRegistry,
     ) -> AgentResponse {
+        if let Some(u) = opts.user
+            && let Err(msg) = validate_exec_user_policy(u, self.allow_root_container_exec)
+        {
+            return AgentResponse::Error {
+                code: ErrorCode::Forbidden,
+                message: msg,
+            };
+        }
         #[cfg(any(unix, test, feature = "test-support"))]
         if let Some(docker) = &self.client {
             return unix::exec_container(
@@ -455,6 +512,7 @@ impl DockerOps {
                 stream_id,
                 opts,
                 self.exec_idle_timeout,
+                self.allow_root_container_exec,
                 outbound,
                 streams,
             )
@@ -563,6 +621,24 @@ impl DockerOps {
         if let Some(docker) = &self.client {
             return crate::docker_resources::prune_docker_volumes(docker).await;
         }
+        runtime_unavailable()
+    }
+
+    pub async fn inspect_docker_volume_usage(&self) -> AgentResponse {
+        #[cfg(any(unix, test, feature = "test-support"))]
+        if let Some(docker) = &self.client {
+            return crate::docker_resources::inspect_docker_volume_usage(docker).await;
+        }
+        runtime_unavailable()
+    }
+
+    pub async fn inspect_docker_network_detail(&self, id_or_name: &str) -> AgentResponse {
+        #[cfg(any(unix, test, feature = "test-support"))]
+        if let Some(docker) = &self.client {
+            return crate::docker_resources::inspect_docker_network_detail(docker, id_or_name)
+                .await;
+        }
+        let _unused = id_or_name;
         runtime_unavailable()
     }
 
@@ -688,6 +764,39 @@ fn clean_docker_meta_field(raw: Option<&str>) -> Option<String> {
     } else {
         Some(trimmed.chars().take(128).collect())
     }
+}
+
+/// Fail-closed guard rejecting `root` / UID 0 / GID 0 container exec overrides unless explicitly enabled.
+pub(crate) fn validate_exec_user_policy(user: &str, allow_root: bool) -> Result<(), String> {
+    if allow_root {
+        return Ok(());
+    }
+    let (u_part, g_part) = match user.split_once(':') {
+        Some((u, g)) => (u, Some(g)),
+        None => (user, None),
+    };
+    if is_root_or_zero_ident(u_part) || g_part.is_some_and(is_root_or_zero_ident) {
+        return Err(format!(
+            "container exec as root/UID 0/GID 0 ('{user}') is forbidden (AGENT_ALLOW_ROOT_CONTAINER_EXEC is false)"
+        ));
+    }
+    Ok(())
+}
+
+fn is_root_or_zero_ident(part: &str) -> bool {
+    let trimmed = part.trim();
+    if trimmed.eq_ignore_ascii_case("root") {
+        return true;
+    }
+    if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        if trimmed.bytes().all(|b| b == b'0') {
+            return true;
+        }
+        if trimmed.parse::<u64>().ok() == Some(0) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Extracts the registry `host[:port]` from an image reference, handling IPv6 brackets and rejecting malformed/SSRF forms.

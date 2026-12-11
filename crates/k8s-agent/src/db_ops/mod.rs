@@ -1,11 +1,18 @@
 //! Stage 5 M5 Pillar B — Quick PostgreSQL & Redis DB Ops service facade and SSRF/CIDR target guard.
 
+pub mod dump_stream;
+pub mod pg_inspector;
 pub mod pg_parse;
 pub mod postgres;
 pub mod redis;
+pub mod redis_browser;
+pub mod restore;
+pub mod sql_guard;
 pub mod staging;
 pub mod transport;
 
+#[cfg(any(test, feature = "test-support"))]
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -13,34 +20,47 @@ use std::time::{Duration, Instant};
 
 use common::{
     AgentResponse, DbAccessMode, DbConnectionCredentials, DbDumpDestination, DbDumpPrepareRequest,
-    DbDumpReadChunkRequest, DbEngine, DbInspectRequest, DbQueryOutput, DbQueryRequest,
-    DbTargetSpec, ErrorCode, InStreamRedactor, IpCidr, MAX_DB_OPS_RESPONSE_FRAME_BYTES,
+    DbDumpReadChunkRequest, DbEngine, DbInspectRequest, DbInspectTableRequest,
+    DbListActivityRequest, DbListTablesRequest, DbQueryOutput, DbQueryRequest,
+    DbRestoreAbortRequest, DbRestoreBeginRequest, DbRestoreChunkRequest, DbRestoreCommitRequest,
+    DbSignalSessionRequest, DbTargetSpec, ErrorCode, InStreamRedactor, IpCidr,
+    MAX_DB_OPS_RESPONSE_FRAME_BYTES, RedisBrowseKeysRequest, RedisGetKeyRequest,
+    RedisMutateKeyRequest, SecretRefName,
 };
-use secrecy::ExposeSecret;
+use secrecy::{ExposeSecret, SecretString};
 use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::backup::aws_creds::AwsCredentialProvider;
+use crate::backup::resolve_agent_secret;
 use crate::backup::s3_writer::{S3WriteOnlyClient, S3WriterConfig};
 use crate::config::AgentConfig;
 use crate::config::db_ops::{
     DB_DUMP_STAGED_TTL, DB_OPS_DNS_TIMEOUT, DEFAULT_PG_PORT, DEFAULT_REDIS_PORT, DbOpsConfig,
 };
 use crate::docker_ops::{DockerOps, truncate_utf8_bytes};
+use crate::process_guard::StreamEmitter;
 
+use restore::StagedRestoreManager;
 use staging::StagedDumpManager;
 
 const MIN_SCRUB_LEN: usize = 4;
 
-/// Bounded, fail-closed PostgreSQL & Redis quick inspection, read-only query, and streaming dump engine.
+/// Bounded, fail-closed PostgreSQL & Redis quick inspection, read-only query, workbench, and streaming dump/restore engine.
+#[derive(Clone)]
 pub struct DbOpsService {
     pub(crate) cfg: DbOpsConfig,
     pub(crate) docker: DockerOps,
     pub(crate) docker_sock_path: PathBuf,
+    secrets_env_path: Option<PathBuf>,
+    #[cfg(any(test, feature = "test-support"))]
+    secret_overrides: Option<Arc<HashMap<String, SecretString>>>,
     s3_writer: Option<S3WriterConfig>,
     aws_creds: Option<Arc<AwsCredentialProvider>>,
-    db_ops_sem: Arc<Semaphore>,
+    pub(crate) db_ops_sem: Arc<Semaphore>,
     staged: Arc<StagedDumpManager>,
+    pub(crate) restores: Arc<StagedRestoreManager>,
 }
 
 impl DbOpsService {
@@ -54,10 +74,14 @@ impl DbOpsService {
             cfg: config.db_ops.clone(),
             docker,
             docker_sock_path: config.docker_sock_path.clone(),
+            secrets_env_path: config.secrets_env_path.clone(),
+            #[cfg(any(test, feature = "test-support"))]
+            secret_overrides: None,
             s3_writer: config.s3_writer.clone(),
             aws_creds,
             db_ops_sem: Arc::new(Semaphore::new(max_conc)),
             staged: Arc::new(StagedDumpManager::new(DB_DUMP_STAGED_TTL)),
+            restores: Arc::new(StagedRestoreManager::default_ttl()),
         }
     }
 
@@ -65,9 +89,66 @@ impl DbOpsService {
         self.cfg.enabled
     }
 
-    /// Unlinks every active staged `.gz` dump immediately (invoked on tunnel disconnect).
+    pub fn mutations_allowed(&self) -> bool {
+        self.cfg.enabled && self.cfg.allow_mutations
+    }
+
+    pub(crate) fn require_mutations_enabled(&self) -> Result<(), Box<AgentResponse>> {
+        if !self.cfg.enabled {
+            return Err(Box::new(disabled_error()));
+        }
+        if !self.cfg.allow_mutations {
+            return Err(Box::new(AgentResponse::Error {
+                code: ErrorCode::Forbidden,
+                message: "database mutations are disabled (AGENT_ALLOW_DB_MUTATIONS is false)"
+                    .to_owned(),
+            }));
+        }
+        Ok(())
+    }
+
+    /// Resolves `env:<KEY>` password references strictly in agent memory (checking `secrets.env` `0600`),
+    /// passing direct passwords through untouched.
+    pub(crate) fn resolve_credentials(
+        &self,
+        raw: &DbConnectionCredentials,
+    ) -> Result<DbConnectionCredentials, Box<AgentResponse>> {
+        let Some(ref pw) = raw.password else {
+            return Ok(raw.clone());
+        };
+        let pw_str = pw.expose_secret();
+        if !pw_str.starts_with("env:") {
+            return Ok(raw.clone());
+        }
+        let secret_ref = SecretRefName::parse(pw_str).map_err(|err| {
+            Box::new(AgentResponse::Error {
+                code: err.error_code(),
+                message: err.to_string(),
+            })
+        })?;
+        #[cfg(any(test, feature = "test-support"))]
+        let overrides = self.secret_overrides.as_deref();
+        #[cfg(not(any(test, feature = "test-support")))]
+        let overrides = None;
+
+        let resolved =
+            resolve_agent_secret(&secret_ref, self.secrets_env_path.as_deref(), overrides)
+                .map_err(|err| {
+                    Box::new(AgentResponse::Error {
+                        code: err.error_code(),
+                        message: err.to_string(),
+                    })
+                })?;
+        Ok(DbConnectionCredentials {
+            username: raw.username.clone(),
+            password: Some(SecretString::from(resolved.as_str().to_owned())),
+        })
+    }
+
+    /// Unlinks every active staged `.gz` dump & restore file immediately (invoked on tunnel disconnect).
     pub fn abort_all_staged_dumps(&self) {
         self.staged.abort_all();
+        self.restores.abort_all();
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -80,6 +161,26 @@ impl DbOpsService {
         self.cfg.psql_bin_override = psql;
         self.cfg.pg_dump_bin_override = pg_dump;
         self.cfg.redis_bin_override = redis;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_allow_mutations_for_tests(&mut self, allow: bool) {
+        self.cfg.allow_mutations = allow;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_secret_overrides_for_tests(&mut self, overrides: HashMap<String, SecretString>) {
+        self.secret_overrides = Some(Arc::new(overrides));
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_restore_ttl_for_tests(&mut self, ttl: Duration) {
+        self.restores = Arc::new(StagedRestoreManager::new(ttl));
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn evict_expired_restores(&self) {
+        self.restores.evict_expired();
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -114,7 +215,11 @@ impl DbOpsService {
         let Ok(_permit) = Arc::clone(&self.db_ops_sem).acquire_owned().await else {
             return internal_resp("db ops semaphore closed");
         };
-        let ctx = DbExecCtx::new(self, &req.target, &req.credentials, host, resolved_ip);
+        let resolved_creds = match self.resolve_credentials(&req.credentials) {
+            Ok(c) => c,
+            Err(resp) => return *resp,
+        };
+        let ctx = DbExecCtx::new(self, &req.target, &resolved_creds, host, resolved_ip);
         match req.target.engine {
             DbEngine::Postgres => postgres::inspect_postgres(&ctx).await,
             DbEngine::Redis => redis::inspect_redis(&ctx).await,
@@ -138,7 +243,11 @@ impl DbOpsService {
         let Ok(_permit) = Arc::clone(&self.db_ops_sem).acquire_owned().await else {
             return internal_resp("db ops semaphore closed");
         };
-        let ctx = DbExecCtx::new(self, &req.target, &req.credentials, host, resolved_ip);
+        let resolved_creds = match self.resolve_credentials(&req.credentials) {
+            Ok(c) => c,
+            Err(resp) => return *resp,
+        };
+        let ctx = DbExecCtx::new(self, &req.target, &resolved_creds, host, resolved_ip);
         match req.target.engine {
             DbEngine::Postgres => {
                 postgres::query_postgres(&ctx, req.sql.as_deref().unwrap_or("")).await
@@ -187,11 +296,218 @@ impl DbOpsService {
             Some(s) => Duration::from_secs(u64::from(s)).min(self.cfg.dump_timeout),
             None => self.cfg.dump_timeout,
         };
-        let ctx = DbExecCtx::new(self, &req.target, &req.credentials, host, resolved_ip);
+        let resolved_creds = match self.resolve_credentials(&req.credentials) {
+            Ok(c) => c,
+            Err(resp) => return *resp,
+        };
+        let ctx = DbExecCtx::new(self, &req.target, &resolved_creds, host, resolved_ip);
         match req.target.engine {
             DbEngine::Postgres => postgres::dump_postgres(&ctx, &req, timeout, slot).await,
             DbEngine::Redis => redis::dump_redis(&ctx, &req, timeout, slot).await,
         }
+    }
+
+    pub async fn list_tables(&self, req: DbListTablesRequest) -> AgentResponse {
+        if !self.cfg.enabled {
+            return disabled_error();
+        }
+        if let Err(err) = req.validate() {
+            return AgentResponse::Error {
+                code: err.error_code(),
+                message: err.to_string(),
+            };
+        }
+        let (host, resolved_ip) = match validate_db_target_network(&self.cfg, &req.target).await {
+            Ok(pair) => pair,
+            Err(resp) => return *resp,
+        };
+        let resolved_creds = match self.resolve_credentials(&req.credentials) {
+            Ok(c) => c,
+            Err(resp) => return *resp,
+        };
+        let Ok(_permit) = Arc::clone(&self.db_ops_sem).acquire_owned().await else {
+            return internal_resp("db ops semaphore closed");
+        };
+        let ctx = DbExecCtx::new(self, &req.target, &resolved_creds, host, resolved_ip);
+        pg_inspector::list_tables(&ctx, &req).await
+    }
+
+    pub async fn inspect_table(&self, req: DbInspectTableRequest) -> AgentResponse {
+        if !self.cfg.enabled {
+            return disabled_error();
+        }
+        if let Err(err) = req.validate() {
+            return AgentResponse::Error {
+                code: err.error_code(),
+                message: err.to_string(),
+            };
+        }
+        let (host, resolved_ip) = match validate_db_target_network(&self.cfg, &req.target).await {
+            Ok(pair) => pair,
+            Err(resp) => return *resp,
+        };
+        let resolved_creds = match self.resolve_credentials(&req.credentials) {
+            Ok(c) => c,
+            Err(resp) => return *resp,
+        };
+        let Ok(_permit) = Arc::clone(&self.db_ops_sem).acquire_owned().await else {
+            return internal_resp("db ops semaphore closed");
+        };
+        let ctx = DbExecCtx::new(self, &req.target, &resolved_creds, host, resolved_ip);
+        pg_inspector::inspect_table(&ctx, &req).await
+    }
+
+    pub async fn list_activity(&self, req: DbListActivityRequest) -> AgentResponse {
+        if !self.cfg.enabled {
+            return disabled_error();
+        }
+        if let Err(err) = req.validate() {
+            return AgentResponse::Error {
+                code: err.error_code(),
+                message: err.to_string(),
+            };
+        }
+        let (host, resolved_ip) = match validate_db_target_network(&self.cfg, &req.target).await {
+            Ok(pair) => pair,
+            Err(resp) => return *resp,
+        };
+        let resolved_creds = match self.resolve_credentials(&req.credentials) {
+            Ok(c) => c,
+            Err(resp) => return *resp,
+        };
+        let Ok(_permit) = Arc::clone(&self.db_ops_sem).acquire_owned().await else {
+            return internal_resp("db ops semaphore closed");
+        };
+        let ctx = DbExecCtx::new(self, &req.target, &resolved_creds, host, resolved_ip);
+        pg_inspector::list_activity(&ctx, &req).await
+    }
+
+    pub async fn signal_session(&self, req: DbSignalSessionRequest) -> AgentResponse {
+        if let Err(resp) = self.require_mutations_enabled() {
+            return *resp;
+        }
+        if let Err(err) = req.validate() {
+            return AgentResponse::Error {
+                code: err.error_code(),
+                message: err.to_string(),
+            };
+        }
+        let (host, resolved_ip) = match validate_db_target_network(&self.cfg, &req.target).await {
+            Ok(pair) => pair,
+            Err(resp) => return *resp,
+        };
+        let resolved_creds = match self.resolve_credentials(&req.credentials) {
+            Ok(c) => c,
+            Err(resp) => return *resp,
+        };
+        let Ok(_permit) = Arc::clone(&self.db_ops_sem).acquire_owned().await else {
+            return internal_resp("db ops semaphore closed");
+        };
+        let ctx = DbExecCtx::new(self, &req.target, &resolved_creds, host, resolved_ip);
+        pg_inspector::signal_session(&ctx, &req).await
+    }
+
+    pub async fn stream_dump(
+        self,
+        req: DbDumpPrepareRequest,
+        emitter: StreamEmitter,
+        cancel: CancellationToken,
+    ) {
+        dump_stream::stream_pg_dump(self, req, emitter, cancel).await;
+    }
+
+    pub async fn restore_begin(&self, req: DbRestoreBeginRequest) -> AgentResponse {
+        restore::restore_begin(self, req).await
+    }
+
+    pub async fn restore_chunk(&self, req: DbRestoreChunkRequest) -> AgentResponse {
+        restore::restore_chunk(self, req).await
+    }
+
+    pub async fn restore_commit(&self, req: DbRestoreCommitRequest) -> AgentResponse {
+        restore::restore_commit(self, req).await
+    }
+
+    pub fn restore_abort(&self, req: DbRestoreAbortRequest) -> AgentResponse {
+        restore::restore_abort(self, req)
+    }
+
+    pub async fn browse_redis_keys(&self, req: RedisBrowseKeysRequest) -> AgentResponse {
+        if !self.cfg.enabled {
+            return disabled_error();
+        }
+        if let Err(err) = req.validate() {
+            return AgentResponse::Error {
+                code: err.error_code(),
+                message: err.to_string(),
+            };
+        }
+        let (host, resolved_ip) = match validate_db_target_network(&self.cfg, &req.target).await {
+            Ok(pair) => pair,
+            Err(resp) => return *resp,
+        };
+        let resolved_creds = match self.resolve_credentials(&req.credentials) {
+            Ok(c) => c,
+            Err(resp) => return *resp,
+        };
+        let Ok(_permit) = Arc::clone(&self.db_ops_sem).acquire_owned().await else {
+            return internal_resp("db ops semaphore closed");
+        };
+        let ctx = DbExecCtx::new(self, &req.target, &resolved_creds, host, resolved_ip);
+        redis_browser::browse_keys(&ctx, &req).await
+    }
+
+    pub async fn get_redis_key(&self, req: RedisGetKeyRequest) -> AgentResponse {
+        if !self.cfg.enabled {
+            return disabled_error();
+        }
+        if let Err(err) = req.validate() {
+            return AgentResponse::Error {
+                code: err.error_code(),
+                message: err.to_string(),
+            };
+        }
+        let (host, resolved_ip) = match validate_db_target_network(&self.cfg, &req.target).await {
+            Ok(pair) => pair,
+            Err(resp) => return *resp,
+        };
+        let resolved_creds = match self.resolve_credentials(&req.credentials) {
+            Ok(c) => c,
+            Err(resp) => return *resp,
+        };
+        let Ok(_permit) = Arc::clone(&self.db_ops_sem).acquire_owned().await else {
+            return internal_resp("db ops semaphore closed");
+        };
+        let ctx = DbExecCtx::new(self, &req.target, &resolved_creds, host, resolved_ip);
+        redis_browser::get_key(&ctx, &req).await
+    }
+
+    pub async fn mutate_redis_key(&self, req: RedisMutateKeyRequest) -> AgentResponse {
+        if let Err(resp) = self.require_mutations_enabled() {
+            return *resp;
+        }
+        if let Err(err) = req.validate() {
+            return AgentResponse::Error {
+                code: err.error_code(),
+                message: err.to_string(),
+            };
+        }
+        let (host, resolved_ip) = match validate_db_target_network(&self.cfg, &req.target).await {
+            Ok(pair) => pair,
+            Err(resp) => return *resp,
+        };
+        let resolved_creds = match self.resolve_credentials(&req.credentials) {
+            Ok(c) => c,
+            Err(resp) => return *resp,
+        };
+        let Ok(_permit) = Arc::clone(&self.db_ops_sem).acquire_owned().await else {
+            return internal_resp("db ops semaphore closed");
+        };
+        let mut ctx = DbExecCtx::new(self, &req.target, &resolved_creds, host, resolved_ip);
+        if let Some(ref val) = req.value {
+            ctx.add_extra_scrub(val.expose_secret());
+        }
+        redis_browser::mutate_key(&ctx, &req).await
     }
 
     pub async fn dump_read_chunk(&self, req: DbDumpReadChunkRequest) -> AgentResponse {
@@ -285,10 +601,11 @@ pub(crate) struct DbExecCtx<'a> {
     pub(crate) effective_host: String,
     pub(crate) resolved_ip: Option<IpAddr>,
     password_scrub: Option<String>,
+    extra_scrub: Vec<String>,
 }
 
 impl<'a> DbExecCtx<'a> {
-    fn new(
+    pub(crate) fn new(
         service: &'a DbOpsService,
         target: &'a DbTargetSpec,
         creds: &'a DbConnectionCredentials,
@@ -308,6 +625,13 @@ impl<'a> DbExecCtx<'a> {
             effective_host,
             resolved_ip,
             password_scrub,
+            extra_scrub: Vec::new(),
+        }
+    }
+
+    pub(crate) fn add_extra_scrub(&mut self, secret: &str) {
+        if secret.len() >= MIN_SCRUB_LEN {
+            self.extra_scrub.push(secret.to_owned());
         }
     }
 
@@ -317,6 +641,11 @@ impl<'a> DbExecCtx<'a> {
             && s.contains(pw.as_str())
         {
             s = s.replace(pw.as_str(), "[REDACTED]");
+        }
+        for extra in &self.extra_scrub {
+            if s.contains(extra.as_str()) {
+                s = s.replace(extra.as_str(), "[REDACTED]");
+            }
         }
         s
     }

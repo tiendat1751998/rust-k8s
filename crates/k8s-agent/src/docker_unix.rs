@@ -18,10 +18,11 @@ use bollard::exec::{CreateExecOptions, ResizeExecOptions, StartExecOptions, Star
 use bollard::models::LocalNodeState;
 use chrono::{DateTime, Utc};
 use common::{
-    AgentResponse, ContainerLiveStatsDto, DockerContainerInspect, DockerContainerSummary,
-    EXEC_SHELL_PROBE_TIMEOUT_SECS, ErrorCode, FrameKind, InStreamRedactor,
+    AgentResponse, ContainerLiveStatsDto, DockerContainerInspect, DockerContainerLiveStatsSnapshot,
+    DockerContainerSummary, EXEC_SHELL_PROBE_TIMEOUT_SECS, ErrorCode, FrameKind, InStreamRedactor,
     MAX_CONTAINER_LOG_TAIL_LINES, MAX_CONTAINER_LOGS_BYTES, MAX_CONTAINER_STOP_TIMEOUT_SECS,
-    MAX_TELEMETRY_CONTAINERS, MAX_TERMINAL_STDIN_B64_LEN, TerminalStreamFrame, TunnelFrame,
+    MAX_HEALTH_SUMMARY_ITEM_BYTES, MAX_HEALTH_SUMMARY_ITEMS, MAX_TELEMETRY_CONTAINERS,
+    MAX_TERMINAL_STDIN_B64_LEN, TerminalStreamFrame, TunnelFrame,
 };
 use futures_util::StreamExt;
 use futures_util::future::join_all;
@@ -219,6 +220,167 @@ pub(super) async fn inspect_container(docker: &Docker, container_id: &str) -> Ag
         Ok(Err(err)) => map_bollard_err("inspect_container", err),
         Err(_) => timeout_err("inspect_container"),
     }
+}
+
+pub(super) async fn pause_container(docker: &Docker, container_id: &str) -> AgentResponse {
+    match tokio::time::timeout(DOCKER_TIMEOUT, docker.pause_container(container_id)).await {
+        Ok(Ok(())) => AgentResponse::CommandOk {
+            message: Some(format!("container {container_id} paused")),
+            detail: Some(serde_json::json!({ "container_id": container_id })),
+        },
+        Ok(Err(err)) => map_bollard_err("pause_container", err),
+        Err(_) => timeout_err("pause_container"),
+    }
+}
+
+pub(super) async fn unpause_container(docker: &Docker, container_id: &str) -> AgentResponse {
+    match tokio::time::timeout(DOCKER_TIMEOUT, docker.unpause_container(container_id)).await {
+        Ok(Ok(())) => AgentResponse::CommandOk {
+            message: Some(format!("container {container_id} unpaused")),
+            detail: Some(serde_json::json!({ "container_id": container_id })),
+        },
+        Ok(Err(err)) => map_bollard_err("unpause_container", err),
+        Err(_) => timeout_err("unpause_container"),
+    }
+}
+
+pub(super) async fn inspect_container_live_stats(
+    docker: &Docker,
+    container_id: Option<&str>,
+) -> AgentResponse {
+    let Some(cid) = container_id else {
+        let containers = collect_container_live_stats(docker).await;
+        return AgentResponse::ContainerLiveStats(DockerContainerLiveStatsSnapshot {
+            captured_at: Utc::now(),
+            docker_available: true,
+            containers,
+        });
+    };
+
+    let inspected =
+        match tokio::time::timeout(DOCKER_TIMEOUT, docker.inspect_container(cid, None)).await {
+            Ok(Ok(info)) => info,
+            Ok(Err(err)) => return map_bollard_err("inspect_container_live_stats", err),
+            Err(_) => return timeout_err("inspect_container_live_stats"),
+        };
+
+    let real_id = inspected.id.unwrap_or_else(|| cid.to_owned());
+    let name = inspected
+        .name
+        .as_deref()
+        .unwrap_or("")
+        .trim_start_matches('/')
+        .to_owned();
+    let image = inspected.config.and_then(|c| c.image).unwrap_or_default();
+    let state = inspected
+        .state
+        .and_then(|s| s.status)
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| "unknown".to_owned());
+
+    let stats_fut = async {
+        let mut stream = docker.stats(
+            &real_id,
+            Some(StatsOptions {
+                stream: false,
+                one_shot: true,
+            }),
+        );
+        stream.next().await
+    };
+    let stats = match tokio::time::timeout(CONTAINER_STATS_TIMEOUT, stats_fut).await {
+        Ok(Some(Ok(st))) => st,
+        Ok(Some(Err(err))) => return map_bollard_err("container_stats", err),
+        Ok(None) => {
+            return AgentResponse::Error {
+                code: ErrorCode::NotFound,
+                message: format!("no live stats returned for container {cid}"),
+            };
+        }
+        Err(_) => return timeout_err("container_stats"),
+    };
+
+    let dto = map_bollard_stats_dto(&real_id, &name, &image, &state, &stats);
+    AgentResponse::ContainerLiveStats(DockerContainerLiveStatsSnapshot {
+        captured_at: Utc::now(),
+        docker_available: true,
+        containers: vec![dto],
+    })
+}
+
+/// Best-effort bounded sampler returning `(stopped_containers, oom_killed_containers)` within `timeout`.
+pub(super) async fn sample_unhealthy_containers(
+    docker: &Docker,
+    timeout: Duration,
+) -> (Vec<String>, Vec<String>) {
+    let run_fut = async {
+        let opts = ListContainersOptions::<String> {
+            all: true,
+            limit: Some(200),
+            ..Default::default()
+        };
+        let Ok(list) = docker.list_containers(Some(opts)).await else {
+            return (Vec::new(), Vec::new());
+        };
+        let mut stopped: Vec<String> = Vec::new();
+        let mut oom_candidates: Vec<(String, String)> = Vec::new();
+
+        for c in list {
+            let st_lower = c.state.as_deref().unwrap_or("").to_ascii_lowercase();
+            let is_stopped = matches!(st_lower.as_str(), "exited" | "dead");
+            if !is_stopped {
+                continue;
+            }
+            let display_name = c
+                .names
+                .as_ref()
+                .and_then(|v| v.first())
+                .map(|n| n.trim_start_matches('/').to_owned())
+                .filter(|n| !n.is_empty())
+                .or_else(|| c.id.as_deref().map(|id| id.chars().take(12).collect()))
+                .unwrap_or_default();
+            if display_name.is_empty() {
+                continue;
+            }
+            let scrubbed: String = InStreamRedactor::redact_str(&display_name)
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect();
+            let clean_name =
+                truncate_utf8_str(scrubbed.trim(), MAX_HEALTH_SUMMARY_ITEM_BYTES).to_owned();
+            if clean_name.is_empty() {
+                continue;
+            }
+            if stopped.len() < MAX_HEALTH_SUMMARY_ITEMS {
+                stopped.push(clean_name.clone());
+            }
+            if oom_candidates.len() < 16
+                && let Some(cid) = c.id
+                && !cid.is_empty()
+            {
+                oom_candidates.push((cid, clean_name));
+            }
+        }
+
+        let sem = Arc::new(Semaphore::new(CONTAINER_STATS_CONCURRENCY));
+        let tasks = oom_candidates.into_iter().map(|(cid, name)| {
+            let docker = docker.clone();
+            let sem = Arc::clone(&sem);
+            async move {
+                let _permit = sem.acquire_owned().await.ok()?;
+                let info = docker.inspect_container(&cid, None).await.ok()?;
+                let oom = info.state.and_then(|s| s.oom_killed).unwrap_or(false);
+                oom.then_some(name)
+            }
+        });
+        let mut oom_killed: Vec<String> = join_all(tasks).await.into_iter().flatten().collect();
+        oom_killed.truncate(MAX_HEALTH_SUMMARY_ITEMS);
+        (stopped, oom_killed)
+    };
+
+    tokio::time::timeout(timeout, run_fut)
+        .await
+        .unwrap_or_default()
 }
 
 pub(super) async fn restart_container(docker: &Docker, container_id: &str) -> AgentResponse {
@@ -696,6 +858,7 @@ pub(super) async fn exec_container(
     stream_id: u64,
     opts: crate::docker_ops::ExecContainerOpts<'_>,
     exec_idle_timeout: Duration,
+    allow_root_container_exec: bool,
     outbound: mpsc::Sender<TunnelFrame>,
     streams: &StreamRegistry,
 ) -> AgentResponse {
@@ -705,7 +868,16 @@ pub(super) async fn exec_container(
         cols,
         rows,
         fallback_to_sh,
+        user,
     } = opts;
+    if let Some(u) = user
+        && let Err(msg) = crate::docker_ops::validate_exec_user_policy(u, allow_root_container_exec)
+    {
+        return AgentResponse::Error {
+            code: ErrorCode::Forbidden,
+            message: msg,
+        };
+    }
     if fallback_to_sh
         && cmd.first().is_some_and(|bin| bin == "/bin/bash")
         && !probe_container_bash(&docker, container_id).await
@@ -721,6 +893,7 @@ pub(super) async fn exec_container(
         attach_stdout: Some(true),
         attach_stderr: Some(true),
         tty: Some(true),
+        user: user.map(str::to_owned),
         cmd: Some(cmd),
         ..Default::default()
     };

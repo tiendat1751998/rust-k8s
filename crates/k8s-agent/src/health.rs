@@ -1,12 +1,12 @@
 //! Strictly loopback-only HTTP health and Prometheus metrics server (`127.0.0.1:9100`).
 
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, ensure};
-use common::NodeMetricsSample;
+use common::{NodeHealthSummary, NodeMetricsSample};
 use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -27,6 +27,7 @@ pub struct AgentTelemetryState {
     dropped_logs_total: AtomicU64,
     started_at: Instant,
     metrics_tx: watch::Sender<Option<NodeMetricsSample>>,
+    health_summary: RwLock<Option<NodeHealthSummary>>,
 }
 
 impl AgentTelemetryState {
@@ -40,7 +41,25 @@ impl AgentTelemetryState {
             dropped_logs_total: AtomicU64::new(0),
             started_at: Instant::now(),
             metrics_tx,
+            health_summary: RwLock::new(None),
         }
+    }
+
+    /// Updates the cached best-effort [`NodeHealthSummary`] read non-blockingly by heartbeat framing.
+    pub fn set_health_summary(&self, summary: Option<NodeHealthSummary>) {
+        let mut guard = self
+            .health_summary
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = summary;
+    }
+
+    /// Returns a clone of the latest cached [`NodeHealthSummary`], if available.
+    pub fn health_summary(&self) -> Option<NodeHealthSummary> {
+        self.health_summary
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// Overwrites the single latest `/proc` metrics snapshot without queuing unbounded backlog.

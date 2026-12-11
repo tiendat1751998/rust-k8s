@@ -3,16 +3,21 @@
 use std::collections::{BTreeMap, HashMap};
 
 use bollard::Docker;
+use bollard::container::ListContainersOptions;
 use bollard::network::{
     CreateNetworkOptions, InspectNetworkOptions, ListNetworksOptions, PruneNetworksOptions,
 };
 use bollard::volume::{
     CreateVolumeOptions, ListVolumesOptions, PruneVolumesOptions, RemoveVolumeOptions,
 };
+use chrono::Utc;
 use common::{
-    AgentResponse, DockerNetworkDto, DockerPruneReport, DockerVolumeDto, ErrorCode,
-    MAX_TUNNEL_FRAME_BYTES, is_reserved_network_name, is_valid_docker_name,
-    validate_network_driver, validate_volume_driver,
+    AgentResponse, DockerNetworkDetailDto, DockerNetworkDto, DockerNetworkEndpointDto,
+    DockerNetworkIpamPoolDto, DockerPruneReport, DockerVolumeDto, DockerVolumeUsageItem,
+    DockerVolumeUsageReport, ErrorCode, MAX_DOCKER_NETWORK_ENDPOINTS,
+    MAX_DOCKER_NETWORK_IPAM_POOLS, MAX_DOCKER_VOLUME_USAGE_ITEMS, MAX_TUNNEL_FRAME_BYTES,
+    is_reserved_network_name, is_valid_docker_ident, is_valid_docker_name, validate_network_driver,
+    validate_volume_driver,
 };
 
 use crate::docker_ops::truncate_utf8_bytes;
@@ -325,6 +330,213 @@ pub(crate) async fn prune_docker_networks(docker: &Docker) -> AgentResponse {
         Ok(Err(err)) => map_bollard_err("prune_networks", err),
         Err(_) => timeout_err("prune_networks"),
     }
+}
+
+/// Inspects Docker volume disk usage (`GET /system/df`) joined with container mount references.
+pub(crate) async fn inspect_docker_volume_usage(docker: &Docker) -> AgentResponse {
+    let df_volumes = match tokio::time::timeout(DOCKER_TIMEOUT, docker.df()).await {
+        Ok(Ok(df)) => df.volumes,
+        Ok(Err(err)) => return map_bollard_err("system_df", err),
+        Err(_) => return timeout_err("system_df"),
+    };
+
+    let volumes_raw = match df_volumes {
+        Some(v) => v,
+        None => match tokio::time::timeout(
+            DOCKER_TIMEOUT,
+            docker.list_volumes(None::<ListVolumesOptions<String>>),
+        )
+        .await
+        {
+            Ok(Ok(res)) => res.volumes.unwrap_or_default(),
+            Ok(Err(err)) => return map_bollard_err("list_volumes", err),
+            Err(_) => return timeout_err("list_volumes"),
+        },
+    };
+
+    // Best-effort container mount cross-reference (`all: true`, bounded to 200 containers).
+    let mut vol_consumers: HashMap<String, Vec<String>> = HashMap::new();
+    let list_opts = ListContainersOptions::<String> {
+        all: true,
+        limit: Some(200),
+        ..Default::default()
+    };
+    if let Ok(Ok(containers)) =
+        tokio::time::timeout(DOCKER_TIMEOUT, docker.list_containers(Some(list_opts))).await
+    {
+        for c in containers {
+            let cname = c
+                .names
+                .as_ref()
+                .and_then(|v| v.first())
+                .map(|n| n.trim_start_matches('/').to_owned())
+                .filter(|n| !n.is_empty())
+                .or_else(|| c.id.as_deref().map(|id| id.chars().take(12).collect()))
+                .unwrap_or_default();
+            if cname.is_empty() {
+                continue;
+            }
+            for m in c.mounts.unwrap_or_default() {
+                if let Some(vname) = m.name.filter(|s| !s.is_empty()) {
+                    let list = vol_consumers.entry(vname).or_default();
+                    if list.len() < 32 && !list.contains(&cname) {
+                        list.push(cname.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut items: Vec<DockerVolumeUsageItem> = volumes_raw
+        .into_iter()
+        .map(|vol| {
+            let scope = vol
+                .scope
+                .map(|s| s.to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "local".to_owned());
+            let (size_bytes, ref_count) = match vol.usage_data {
+                Some(u) => (u64::try_from(u.size).ok(), u.ref_count),
+                None => (None, -1),
+            };
+            let mut used_by_containers = vol_consumers.remove(&vol.name).unwrap_or_default();
+            used_by_containers.sort();
+            let effective_refs = if ref_count >= 0 {
+                ref_count
+            } else {
+                i64::try_from(used_by_containers.len()).unwrap_or(0)
+            };
+            DockerVolumeUsageItem {
+                name: truncate_utf8_bytes(&vol.name, 256),
+                driver: truncate_utf8_bytes(&vol.driver, 64),
+                mountpoint: truncate_utf8_bytes(&vol.mountpoint, 512),
+                scope,
+                size_bytes,
+                ref_count: effective_refs,
+                used_by_containers,
+                labels: compact_docker_labels(vol.labels),
+            }
+        })
+        .collect();
+
+    items.sort_by(|a, b| {
+        b.size_bytes
+            .unwrap_or(0)
+            .cmp(&a.size_bytes.unwrap_or(0))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+
+    let total_count = u64::try_from(items.len()).unwrap_or(u64::MAX);
+    let total_size_bytes = items.iter().fold(0_u64, |acc, v| {
+        acc.saturating_add(v.size_bytes.unwrap_or(0))
+    });
+    let capped_by_count = items.len() > MAX_DOCKER_VOLUME_USAGE_ITEMS;
+    items.truncate(MAX_DOCKER_VOLUME_USAGE_ITEMS);
+
+    let captured_at = Utc::now();
+    pack_docker_list_within_frame(items, |volumes, frame_trunc, _| {
+        AgentResponse::DockerVolumeUsage(DockerVolumeUsageReport {
+            captured_at,
+            volumes,
+            total_size_bytes,
+            total_count,
+            truncated: frame_trunc || capped_by_count,
+        })
+    })
+}
+
+/// Inspects a single Docker network in detail (IPAM pools, connected endpoints, driver options, labels).
+pub(crate) async fn inspect_docker_network_detail(
+    docker: &Docker,
+    id_or_name: &str,
+) -> AgentResponse {
+    let trimmed = id_or_name.trim();
+    if !is_valid_docker_ident(trimmed) {
+        return invalid_in("invalid docker network id_or_name");
+    }
+    let opts = InspectNetworkOptions::<String> {
+        verbose: true,
+        scope: String::new(),
+    };
+    let net =
+        match tokio::time::timeout(DOCKER_TIMEOUT, docker.inspect_network(trimmed, Some(opts)))
+            .await
+        {
+            Ok(Ok(n)) => n,
+            Ok(Err(err)) => return map_bollard_err("inspect_network", err),
+            Err(_) => return timeout_err("inspect_network"),
+        };
+
+    let (ipam_driver, ipam_pools) = match net.ipam {
+        Some(ipam) => {
+            let driver = ipam.driver.unwrap_or_default();
+            let pools = ipam
+                .config
+                .unwrap_or_default()
+                .into_iter()
+                .take(MAX_DOCKER_NETWORK_IPAM_POOLS)
+                .map(|cfg| DockerNetworkIpamPoolDto {
+                    subnet: cfg.subnet.filter(|s| !s.is_empty()),
+                    gateway: cfg.gateway.filter(|s| !s.is_empty()),
+                    ip_range: cfg.ip_range.filter(|s| !s.is_empty()),
+                })
+                .collect();
+            (driver, pools)
+        }
+        None => (String::new(), Vec::new()),
+    };
+
+    let mut endpoints: Vec<DockerNetworkEndpointDto> = net
+        .containers
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(cid, ep)| DockerNetworkEndpointDto {
+            container_id: truncate_utf8_bytes(&cid, 128),
+            container_name: truncate_utf8_bytes(
+                ep.name.as_deref().unwrap_or("").trim_start_matches('/'),
+                128,
+            ),
+            ipv4_address: ep.ipv4_address.filter(|s| !s.is_empty()),
+            ipv6_address: ep.ipv6_address.filter(|s| !s.is_empty()),
+            mac_address: ep.mac_address.filter(|s| !s.is_empty()),
+        })
+        .collect();
+    endpoints.sort_by(|a, b| {
+        a.container_name
+            .cmp(&b.container_name)
+            .then_with(|| a.container_id.cmp(&b.container_id))
+    });
+    let mut endpoints_truncated = endpoints.len() > MAX_DOCKER_NETWORK_ENDPOINTS;
+    endpoints.truncate(MAX_DOCKER_NETWORK_ENDPOINTS);
+
+    let mut dto = DockerNetworkDetailDto {
+        id: truncate_utf8_bytes(net.id.as_deref().unwrap_or(trimmed), 128),
+        name: truncate_utf8_bytes(net.name.as_deref().unwrap_or(trimmed), 128),
+        driver: truncate_utf8_bytes(net.driver.as_deref().unwrap_or(""), 64),
+        scope: net.scope.unwrap_or_else(|| "local".to_owned()),
+        internal: net.internal.unwrap_or(false),
+        attachable: net.attachable.unwrap_or(false),
+        enable_ipv6: net.enable_ipv6.unwrap_or(false),
+        created_at: net.created.filter(|s| !s.is_empty()),
+        ipam_driver: truncate_utf8_bytes(&ipam_driver, 64),
+        ipam_pools,
+        endpoints,
+        options: compact_docker_labels(net.options.unwrap_or_default()),
+        labels: compact_docker_labels(net.labels.unwrap_or_default()),
+        endpoints_truncated,
+    };
+
+    // Enforce frame bound by trimming endpoints if needed.
+    while serde_json::to_vec(&dto).is_ok_and(|b| b.len() > MAX_DOCKER_LIST_FRAME_BYTES)
+        && !dto.endpoints.is_empty()
+    {
+        let next = dto.endpoints.len() / 2;
+        dto.endpoints.truncate(next);
+        endpoints_truncated = true;
+        dto.endpoints_truncated = endpoints_truncated;
+    }
+
+    AgentResponse::DockerNetworkDetail(dto)
 }
 
 fn map_volume_dto(vol: bollard::models::Volume) -> DockerVolumeDto {

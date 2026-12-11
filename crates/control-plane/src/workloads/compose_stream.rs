@@ -87,11 +87,14 @@ fn parse_action_path(raw: &str) -> Result<ComposeActionKind, AppError> {
         "up" => Ok(ComposeActionKind::Up),
         "pull" => Ok(ComposeActionKind::Pull),
         "down" => Ok(ComposeActionKind::Down),
+        "restart" => Ok(ComposeActionKind::Restart),
         "logs" => Ok(ComposeActionKind::Logs),
         "ps" => Ok(ComposeActionKind::Ps),
         other => Err(AppError::new(
             ErrorCode::InvalidInput,
-            format!("unsupported compose action '{other}'; expected up, pull, down, logs, or ps"),
+            format!(
+                "unsupported compose action '{other}'; expected up, pull, down, restart, logs, or ps"
+            ),
         )),
     }
 }
@@ -262,19 +265,21 @@ async fn execute_stream_compose_action(
             tail_lines: req.tail_lines,
             registries: Vec::new(),
         },
-        ComposeActionKind::Up | ComposeActionKind::Pull => ComposeStackActionRequest {
-            stack_name: name.clone(),
-            action,
-            compose_yaml: Some(compose_yaml),
-            clear_env: decrypted_dotenv.is_none(),
-            env_dotenv: decrypted_dotenv,
-            remove_volumes: false,
-            remove_files: false,
-            allow_existing_volumes: action == ComposeActionKind::Up && up_has_ext_vols,
-            service: req.service,
-            tail_lines: None,
-            registries,
-        },
+        ComposeActionKind::Up | ComposeActionKind::Pull | ComposeActionKind::Restart => {
+            ComposeStackActionRequest {
+                stack_name: name.clone(),
+                action,
+                compose_yaml: Some(compose_yaml),
+                clear_env: decrypted_dotenv.is_none(),
+                env_dotenv: decrypted_dotenv,
+                remove_volumes: false,
+                remove_files: false,
+                allow_existing_volumes: action == ComposeActionKind::Up && up_has_ext_vols,
+                service: req.service,
+                tail_lines: None,
+                registries,
+            }
+        }
         ComposeActionKind::Down => ComposeStackActionRequest {
             stack_name: name.clone(),
             action,

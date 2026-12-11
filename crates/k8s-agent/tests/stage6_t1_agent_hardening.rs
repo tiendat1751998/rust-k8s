@@ -1253,6 +1253,7 @@ async fn sec_p2_3_host_file_jail_blocks_persistence_paths_and_chained_backup_suf
                 path: ok_file.to_string_lossy().into_owned(),
                 offset: 0,
                 length: 1024,
+                from_end: false,
             }),
             tx.clone(),
         )
@@ -1299,6 +1300,7 @@ async fn sec_p2_3_host_file_jail_blocks_persistence_paths_and_chained_backup_suf
                     path: p.to_string_lossy().into_owned(),
                     offset: 0,
                     length: 1024,
+                    from_end: false,
                 }),
                 tx.clone(),
             )
@@ -1325,6 +1327,7 @@ async fn sec_p2_3_host_file_jail_blocks_persistence_paths_and_chained_backup_suf
                 path: benign_swp.to_string_lossy().into_owned(),
                 offset: 0,
                 length: 64,
+                from_end: false,
             }),
             tx,
         )
@@ -1643,7 +1646,7 @@ fn main() {{
             stop_timeout_secs: 5,
             allow_bind_mounts: false,
             allow_existing_volumes: false,
-            registry: None,
+            ..Default::default()
         })
     };
     for spoof_cid in ["c_spoof_custom", "c_spoof_compose"] {

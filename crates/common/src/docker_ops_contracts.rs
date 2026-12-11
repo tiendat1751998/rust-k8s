@@ -6,6 +6,7 @@ use core::fmt;
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 
+use chrono::{DateTime, Utc};
 use secrecy::{ExposeSecret, SecretString};
 use serde::ser::{SerializeSeq, SerializeStruct};
 use serde::{Deserialize, Serialize, Serializer};
@@ -18,6 +19,8 @@ use crate::docker_stacks::{
     validate_ephemeral_registry_auth, validate_safe_bind_source,
 };
 use crate::error::DomainError;
+use crate::git_deploy::is_blocked_proxy_env_key;
+use crate::host_telemetry::{ContainerLiveStatsDto, MAX_TELEMETRY_CONTAINERS};
 use crate::tunnel::{MAX_TUNNEL_FRAME_BYTES, valid_docker_ident};
 
 /// Maximum size of a `.env` dotenv secret payload (`64 KiB`).
@@ -47,6 +50,24 @@ pub const MAX_COMPOSE_SERVICES: usize = 64;
 pub const MAX_CONTAINER_LABELS: usize = 64;
 pub const MAX_CONTAINER_CMD_ARGS: usize = 128;
 pub const MAX_CONTAINER_RETRIES_ON_FAILURE: u16 = 100;
+/// Minimum container memory override (`64 MiB`) for `RecreateContainerRequest`.
+pub const MIN_RECREATE_MEMORY_MB: u32 = 64;
+/// Maximum container memory override (`64 GiB`) for `RecreateContainerRequest`.
+pub const MAX_RECREATE_MEMORY_MB: u32 = 65_536;
+/// Minimum container CPU override (`100` millicores) for `RecreateContainerRequest`.
+pub const MIN_RECREATE_CPU_MILLICORES: u32 = 100;
+/// Maximum container CPU override (`64` vCPUs) for `RecreateContainerRequest`.
+pub const MAX_RECREATE_CPU_MILLICORES: u32 = 64_000;
+/// Maximum Docker volumes returned in `DockerVolumeUsageReport`.
+pub const MAX_DOCKER_VOLUME_USAGE_ITEMS: usize = 500;
+/// Maximum endpoints returned in `DockerNetworkDetailDto`.
+pub const MAX_DOCKER_NETWORK_ENDPOINTS: usize = 500;
+/// Maximum IPAM pools returned in `DockerNetworkDetailDto`.
+pub const MAX_DOCKER_NETWORK_IPAM_POOLS: usize = 32;
+/// Maximum `ExecContainer.user` length.
+pub const MAX_CONTAINER_EXEC_USER_LEN: usize = 64;
+/// Maximum `ComposeStackActionRequest.service` length.
+pub const MAX_COMPOSE_SERVICE_NAME_LEN: usize = 64;
 
 /// Image pull behavior when creating a container.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -116,6 +137,7 @@ pub enum ComposeActionKind {
     Up,
     Pull,
     Down,
+    Restart,
     Logs,
     Ps,
 }
@@ -239,6 +261,33 @@ fn is_valid_env_key(key: &str) -> bool {
         && bytes[1..]
             .iter()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+/// Validates a Docker exec `user` specifier strictly matching `^[A-Za-z0-9_.-]+(:[A-Za-z0-9_.-]+)?$`
+/// (`<= 64` bytes, no leading `-`, no `..`, no whitespace/control chars).
+pub fn is_valid_container_exec_user(raw: &str) -> bool {
+    if raw.is_empty()
+        || raw.len() > MAX_CONTAINER_EXEC_USER_LEN
+        || raw.starts_with('-')
+        || raw.contains("..")
+    {
+        return false;
+    }
+    let mut parts = raw.split(':');
+    let Some(user) = parts.next() else {
+        return false;
+    };
+    let group = parts.next();
+    if parts.next().is_some() {
+        return false;
+    }
+    let valid_part = |p: &str| {
+        !p.is_empty()
+            && !p.starts_with('-')
+            && p.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    };
+    valid_part(user) && group.is_none_or(valid_part)
 }
 
 fn validate_hostname_rfc1123(host: &str) -> Result<(), DomainError> {
@@ -567,12 +616,44 @@ pub struct RecreateContainerRequest {
     pub allow_bind_mounts: bool,
     #[serde(default)]
     pub allow_existing_volumes: bool,
+    #[serde(default)]
+    pub env_overrides: Vec<ContainerEnvSecret>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port_bindings: Option<Vec<ContainerPortBinding>>,
+    #[serde(default)]
+    pub allow_privileged_ports: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_policy: Option<DockerRestartPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_millicores: Option<u32>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         serialize_with = "serialize_redacted_registry_opt"
     )]
     pub registry: Option<EphemeralRegistryAuth>,
+}
+
+impl Default for RecreateContainerRequest {
+    fn default() -> Self {
+        Self {
+            container_id: String::new(),
+            new_image: None,
+            pull_image: true,
+            stop_timeout_secs: default_stop_timeout_secs(),
+            allow_bind_mounts: false,
+            allow_existing_volumes: false,
+            env_overrides: Vec::new(),
+            port_bindings: None,
+            allow_privileged_ports: false,
+            restart_policy: None,
+            memory_mb: None,
+            cpu_millicores: None,
+            registry: None,
+        }
+    }
 }
 
 impl fmt::Debug for RecreateContainerRequest {
@@ -584,6 +665,12 @@ impl fmt::Debug for RecreateContainerRequest {
             .field("stop_timeout_secs", &self.stop_timeout_secs)
             .field("allow_bind_mounts", &self.allow_bind_mounts)
             .field("allow_existing_volumes", &self.allow_existing_volumes)
+            .field("env_overrides", &self.env_overrides)
+            .field("port_bindings", &self.port_bindings)
+            .field("allow_privileged_ports", &self.allow_privileged_ports)
+            .field("restart_policy", &self.restart_policy)
+            .field("memory_mb", &self.memory_mb)
+            .field("cpu_millicores", &self.cpu_millicores)
             .field("registry", &self.registry)
             .finish()
     }
@@ -600,6 +687,52 @@ impl RecreateContainerRequest {
         if !(1..=MAX_CONTAINER_STOP_TIMEOUT_SECS).contains(&self.stop_timeout_secs) {
             return Err(bad_in(format!(
                 "stop_timeout_secs must be within 1..={MAX_CONTAINER_STOP_TIMEOUT_SECS}"
+            )));
+        }
+        if self.env_overrides.len() > MAX_CONTAINER_ENV_VARS {
+            return Err(bad_in(format!(
+                "env_overrides count {} exceeds maximum {MAX_CONTAINER_ENV_VARS}",
+                self.env_overrides.len()
+            )));
+        }
+        for env_entry in &self.env_overrides {
+            env_entry.validate()?;
+            if is_blocked_proxy_env_key(&env_entry.key) {
+                return Err(DomainError::Forbidden(format!(
+                    "container env override key '{}' is forbidden",
+                    env_entry.key
+                )));
+            }
+        }
+        if let Some(ref ports) = self.port_bindings {
+            if ports.len() > MAX_CONTAINER_PORTS {
+                return Err(bad_in(format!(
+                    "port_bindings count {} exceeds maximum {MAX_CONTAINER_PORTS}",
+                    ports.len()
+                )));
+            }
+            for binding in ports {
+                binding.validate()?;
+                if binding.host_port.is_some_and(|hp| hp < 1024) && !self.allow_privileged_ports {
+                    return Err(DomainError::Forbidden(
+                        "privileged host_port (< 1024) requires allow_privileged_ports=true"
+                            .to_owned(),
+                    ));
+                }
+            }
+        }
+        if let Some(mb) = self.memory_mb
+            && !(MIN_RECREATE_MEMORY_MB..=MAX_RECREATE_MEMORY_MB).contains(&mb)
+        {
+            return Err(bad_in(format!(
+                "memory_mb must be within {MIN_RECREATE_MEMORY_MB}..={MAX_RECREATE_MEMORY_MB}"
+            )));
+        }
+        if let Some(cpu) = self.cpu_millicores
+            && !(MIN_RECREATE_CPU_MILLICORES..=MAX_RECREATE_CPU_MILLICORES).contains(&cpu)
+        {
+            return Err(bad_in(format!(
+                "cpu_millicores must be within {MIN_RECREATE_CPU_MILLICORES}..={MAX_RECREATE_CPU_MILLICORES}"
             )));
         }
         if let Some(ref reg) = self.registry {
@@ -727,10 +860,17 @@ impl ComposeStackActionRequest {
                 )));
             }
         }
-        if let Some(ref svc) = self.service
-            && !is_valid_docker_name(svc)
-        {
-            return Err(bad_in(format!("invalid compose service filter '{svc}'")));
+        if let Some(ref svc) = self.service {
+            if self.action == ComposeActionKind::Down {
+                return Err(bad_in("service filter is not supported for 'down' action"));
+            }
+            if !is_valid_docker_name(svc)
+                || svc.len() > MAX_COMPOSE_SERVICE_NAME_LEN
+                || svc.starts_with('-')
+                || svc.contains("..")
+            {
+                return Err(bad_in(format!("invalid compose service filter '{svc}'")));
+            }
         }
         if let Some(tail) = self.tail_lines
             && !(1..=MAX_COMPOSE_LOG_TAIL_LINES).contains(&tail)
@@ -949,6 +1089,142 @@ impl ComposeStackActionResult {
     }
 }
 
+/// Live container CPU/memory/network/PIDs snapshot returned by `AgentCommand::InspectContainerLiveStats`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DockerContainerLiveStatsSnapshot {
+    pub captured_at: DateTime<Utc>,
+    pub docker_available: bool,
+    #[serde(default)]
+    pub containers: Vec<ContainerLiveStatsDto>,
+}
+
+impl DockerContainerLiveStatsSnapshot {
+    pub fn validate(&self) -> Result<(), DomainError> {
+        if self.containers.len() > MAX_TELEMETRY_CONTAINERS {
+            return Err(bad_in(format!(
+                "live stats containers {} exceeds maximum {MAX_TELEMETRY_CONTAINERS}",
+                self.containers.len()
+            )));
+        }
+        check_response_frame_bound(self)
+    }
+}
+
+/// Per-volume disk usage & container reference summary returned inside [`DockerVolumeUsageReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DockerVolumeUsageItem {
+    pub name: String,
+    pub driver: String,
+    pub mountpoint: String,
+    pub scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+    pub ref_count: i64,
+    #[serde(default)]
+    pub used_by_containers: Vec<String>,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+}
+
+/// Aggregated Docker volume usage report returned by `AgentCommand::InspectDockerVolumeUsage`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DockerVolumeUsageReport {
+    pub captured_at: DateTime<Utc>,
+    #[serde(default)]
+    pub volumes: Vec<DockerVolumeUsageItem>,
+    pub total_size_bytes: u64,
+    pub total_count: u64,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+impl DockerVolumeUsageReport {
+    pub fn validate(&self) -> Result<(), DomainError> {
+        if self.volumes.len() > MAX_DOCKER_VOLUME_USAGE_ITEMS {
+            return Err(bad_in(format!(
+                "docker volume usage items {} exceeds maximum {MAX_DOCKER_VOLUME_USAGE_ITEMS}",
+                self.volumes.len()
+            )));
+        }
+        check_response_frame_bound(self)
+    }
+}
+
+/// IPAM pool block inside [`DockerNetworkDetailDto`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DockerNetworkIpamPoolDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subnet: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip_range: Option<String>,
+}
+
+/// Attached container endpoint inside [`DockerNetworkDetailDto`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DockerNetworkEndpointDto {
+    pub container_id: String,
+    pub container_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv4_address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv6_address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac_address: Option<String>,
+}
+
+/// Detailed Docker network inspection returned by `AgentCommand::InspectDockerNetworkDetail`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DockerNetworkDetailDto {
+    pub id: String,
+    pub name: String,
+    pub driver: String,
+    pub scope: String,
+    pub internal: bool,
+    pub attachable: bool,
+    #[serde(default)]
+    pub enable_ipv6: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub ipam_driver: String,
+    #[serde(default)]
+    pub ipam_pools: Vec<DockerNetworkIpamPoolDto>,
+    #[serde(default)]
+    pub endpoints: Vec<DockerNetworkEndpointDto>,
+    #[serde(default)]
+    pub options: BTreeMap<String, String>,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    #[serde(default)]
+    pub endpoints_truncated: bool,
+}
+
+impl DockerNetworkDetailDto {
+    pub fn validate(&self) -> Result<(), DomainError> {
+        if self.id.is_empty() || self.id.len() > 128 || self.id.contains('\0') {
+            return Err(bad_in("invalid network id in DockerNetworkDetailDto"));
+        }
+        if self.name.is_empty() || self.name.len() > 128 || self.name.contains('\0') {
+            return Err(bad_in("invalid network name in DockerNetworkDetailDto"));
+        }
+        if self.ipam_pools.len() > MAX_DOCKER_NETWORK_IPAM_POOLS {
+            return Err(bad_in("DockerNetworkDetailDto ipam_pools exceeds bound"));
+        }
+        if self.endpoints.len() > MAX_DOCKER_NETWORK_ENDPOINTS {
+            return Err(bad_in("DockerNetworkDetailDto endpoints exceeds bound"));
+        }
+        check_response_frame_bound(self)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Wire-only secret passthrough serializers (strictly for encrypted WSS TunnelFrame)
 // ---------------------------------------------------------------------------
@@ -1046,9 +1322,28 @@ pub(crate) fn serialize_wire_recreate_container<S: Serializer>(
         stop_timeout_secs: u16,
         allow_bind_mounts: bool,
         allow_existing_volumes: bool,
+        env_overrides: Vec<WireContainerEnvSecret<'a>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        port_bindings: Option<&'a [ContainerPortBinding]>,
+        allow_privileged_ports: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        restart_policy: Option<DockerRestartPolicy>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        memory_mb: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cpu_millicores: Option<u32>,
         #[serde(skip_serializing_if = "Option::is_none")]
         registry: Option<&'a EphemeralRegistryAuth>,
     }
+
+    let env_overrides = req
+        .env_overrides
+        .iter()
+        .map(|e| WireContainerEnvSecret {
+            key: &e.key,
+            value: e.value.expose_secret(),
+        })
+        .collect();
 
     WireRecreate {
         kind: "recreate_container",
@@ -1058,6 +1353,12 @@ pub(crate) fn serialize_wire_recreate_container<S: Serializer>(
         stop_timeout_secs: req.stop_timeout_secs,
         allow_bind_mounts: req.allow_bind_mounts,
         allow_existing_volumes: req.allow_existing_volumes,
+        env_overrides,
+        port_bindings: req.port_bindings.as_deref(),
+        allow_privileged_ports: req.allow_privileged_ports,
+        restart_policy: req.restart_policy,
+        memory_mb: req.memory_mb,
+        cpu_millicores: req.cpu_millicores,
         registry: req.registry.as_ref(),
     }
     .serialize(serializer)

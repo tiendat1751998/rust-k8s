@@ -6,8 +6,10 @@ pub mod staging;
 
 use common::{
     AbortHostFileWriteRequest, AgentResponse, AppendHostFileChunkRequest,
-    BeginHostFileWriteRequest, CommitHostFileWriteRequest, CreateHostDirRequest,
-    DeleteHostPathRequest, ListHostDirRequest, ReadHostFileChunkRequest, WriteHostFileRequest,
+    BeginHostFileWriteRequest, ChmodHostPathRequest, CommitHostFileWriteRequest,
+    CompressHostPathsRequest, CopyHostPathRequest, CreateHostDirRequest, DeleteHostPathRequest,
+    ExtractHostArchiveRequest, ListHostDirRequest, MoveHostPathRequest, ReadHostFileChunkRequest,
+    SearchHostFilesRequest, WriteHostFileRequest,
 };
 
 use crate::config::AgentConfig;
@@ -110,6 +112,48 @@ impl HostFileService {
                 message: Some("path deleted".to_owned()),
                 detail: Some(serde_json::json!({ "path": path })),
             },
+            Err(err) => err_to_response(err),
+        }
+    }
+
+    pub async fn move_path(&self, req: MoveHostPathRequest) -> AgentResponse {
+        match crate::host_files_ext::move_path(self.jail.clone(), req).await {
+            Ok(res) => AgentResponse::HostPathMoved(res),
+            Err(err) => err_to_response(err),
+        }
+    }
+
+    pub async fn copy_path(&self, req: CopyHostPathRequest) -> AgentResponse {
+        match crate::host_files_ext::copy_path(self.jail.clone(), req).await {
+            Ok(res) => AgentResponse::HostPathCopied(res),
+            Err(err) => err_to_response(err),
+        }
+    }
+
+    pub async fn chmod_path(&self, req: ChmodHostPathRequest) -> AgentResponse {
+        match crate::host_files_ext::chmod_path(self.jail.clone(), req).await {
+            Ok(res) => AgentResponse::HostPathChmodded(res),
+            Err(err) => err_to_response(err),
+        }
+    }
+
+    pub async fn search_files(&self, req: SearchHostFilesRequest) -> AgentResponse {
+        match crate::host_files_ext::search_files(self.jail.clone(), req).await {
+            Ok(res) => AgentResponse::HostFilesSearched(res),
+            Err(err) => err_to_response(err),
+        }
+    }
+
+    pub async fn compress_paths(&self, req: CompressHostPathsRequest) -> AgentResponse {
+        match crate::host_archive::compress_paths(self.jail.clone(), req).await {
+            Ok(res) => AgentResponse::HostArchiveCreated(res),
+            Err(err) => err_to_response(err),
+        }
+    }
+
+    pub async fn extract_archive(&self, req: ExtractHostArchiveRequest) -> AgentResponse {
+        match crate::host_archive::extract_archive(self.jail.clone(), req).await {
+            Ok(res) => AgentResponse::HostArchiveExtracted(res),
             Err(err) => err_to_response(err),
         }
     }

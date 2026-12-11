@@ -14,6 +14,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::child_env::{STREAM_FOLLOW_MAX_DURATION, STREAM_JOURNAL_ONESHOT_TIMEOUT};
+use crate::db_ops::DbOpsService;
 use crate::docker_compose_cli::DockerComposeRunner;
 use crate::docker_ops::DockerOps;
 use crate::git_deploy::GitDeployService;
@@ -150,6 +151,7 @@ pub(crate) struct StreamDispatchDeps<'a> {
     pub(crate) sysops: &'a HostSysOpsService,
     pub(crate) docker_compose: &'a DockerComposeRunner,
     pub(crate) git_deploy: &'a GitDeployService,
+    pub(crate) db_ops: &'a DbOpsService,
     pub(crate) stall_timeout: Duration,
     pub(crate) active_streams_sem: &'a Arc<Semaphore>,
     pub(crate) tail_streams_sem: &'a Arc<Semaphore>,
@@ -310,6 +312,26 @@ pub(crate) fn dispatch_streaming_command(
                 None,
                 move |em, cancel| async move {
                     sysops.upgrade_packages_stream(req, &em, &cancel).await;
+                },
+            )
+        }
+        AgentCommand::StreamDbDump(req) => {
+            if !deps.db_ops.is_enabled() {
+                return AgentResponse::Error {
+                    code: ErrorCode::Forbidden,
+                    message: "db ops is disabled (AGENT_ENABLE_DB_OPS is false)".to_owned(),
+                };
+            }
+            let db_ops = deps.db_ops.clone();
+            spawn_chunk_stream(
+                stream_id,
+                deps.stall_timeout,
+                outbound,
+                streams,
+                deps.active_streams_sem,
+                None,
+                move |em, cancel| async move {
+                    db_ops.stream_dump(*req, em, cancel).await;
                 },
             )
         }

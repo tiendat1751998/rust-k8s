@@ -5,8 +5,9 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use common::{AgentResponse, DbAccessMode, ErrorCode};
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
+use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
 use crate::backup::exec_transport::{ExecLocation, ExecSpec, spawn_streaming_exec};
@@ -15,6 +16,7 @@ use crate::config::db_ops::{
     DbOpsConfig,
 };
 use crate::docker_ops::truncate_utf8_bytes;
+use crate::process_guard::{ChildPgidDropGuard, child_pgid};
 
 use super::{DbExecCtx, internal_box, map_exec_err};
 
@@ -29,6 +31,28 @@ pub(crate) async fn run_db_command_captured(
     program: &str,
     args: &[String],
     env_pairs: &[(String, Zeroizing<String>)],
+    timeout: Duration,
+    max_stdout_bytes: usize,
+) -> Result<CapturedDbOut, Box<AgentResponse>> {
+    run_db_command_captured_with_stdin(
+        ctx,
+        program,
+        args,
+        env_pairs,
+        None,
+        timeout,
+        max_stdout_bytes,
+    )
+    .await
+}
+
+/// Executes a bounded shell-free DB CLI command optionally piping `stdin_bytes` via stdin (zero `argv` secret exposure).
+pub(crate) async fn run_db_command_captured_with_stdin(
+    ctx: &DbExecCtx<'_>,
+    program: &str,
+    args: &[String],
+    env_pairs: &[(String, Zeroizing<String>)],
+    stdin_bytes: Option<&[u8]>,
     timeout: Duration,
     max_stdout_bytes: usize,
 ) -> Result<CapturedDbOut, Box<AgentResponse>> {
@@ -47,9 +71,18 @@ pub(crate) async fn run_db_command_captured(
                     .map(|(k, v)| (k.clone(), v.as_str().to_owned()))
                     .collect(),
             };
-            let mut handle = spawn_streaming_exec(spec, Some(&ctx.service.docker), None, timeout)
-                .await
-                .map_err(|e| map_exec_err(ctx, e.error_code(), &e.to_string()))?;
+            let stdin_rx = if let Some(bytes) = stdin_bytes {
+                let (tx, rx) = mpsc::channel::<Zeroizing<Vec<u8>>>(1);
+                let _ = tx.try_send(Zeroizing::new(bytes.to_vec()));
+                drop(tx);
+                Some(rx)
+            } else {
+                None
+            };
+            let mut handle =
+                spawn_streaming_exec(spec, Some(&ctx.service.docker), stdin_rx, timeout)
+                    .await
+                    .map_err(|e| map_exec_err(ctx, e.error_code(), &e.to_string()))?;
             let mut stdout = Vec::new();
             let mut truncated = false;
             while let Some(chunk) = handle.stdout_rx.recv().await {
@@ -75,7 +108,16 @@ pub(crate) async fn run_db_command_captured(
             })
         }
         DbAccessMode::HostTcp => {
-            run_host_db_captured(ctx, program, args, env_pairs, timeout, max_stdout_bytes).await
+            run_host_db_captured(
+                ctx,
+                program,
+                args,
+                env_pairs,
+                stdin_bytes,
+                timeout,
+                max_stdout_bytes,
+            )
+            .await
         }
     }
 }
@@ -85,10 +127,14 @@ async fn run_host_db_captured(
     program: &str,
     args: &[String],
     env_pairs: &[(String, Zeroizing<String>)],
+    stdin_bytes: Option<&[u8]>,
     timeout: Duration,
     max_stdout_bytes: usize,
 ) -> Result<CapturedDbOut, Box<AgentResponse>> {
     let mut cmd = build_cleared_host_cmd(ctx.cfg, program, args, env_pairs);
+    if stdin_bytes.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(err) if err.kind() == ErrorKind::NotFound => {
@@ -103,11 +149,26 @@ async fn run_host_db_captured(
             ));
         }
     };
+    let mut pgid_guard = ChildPgidDropGuard::new(child_pgid(&child));
+    let stdin_pipe = child.stdin.take();
     let out_task = tokio::spawn(read_pipe_capped(child.stdout.take(), max_stdout_bytes));
     let err_task = tokio::spawn(read_pipe_capped(child.stderr.take(), 64 * 1024));
-    let status = match tokio::time::timeout(timeout, child.wait()).await {
-        Ok(Ok(st)) => st,
+    let run_fut = async {
+        if let (Some(bytes), Some(mut pipe)) = (stdin_bytes, stdin_pipe) {
+            let _ = pipe.write_all(bytes).await;
+            let _ = pipe.shutdown().await;
+            drop(pipe);
+        }
+        child.wait().await
+    };
+    let status = match tokio::time::timeout(timeout, run_fut).await {
+        Ok(Ok(st)) => {
+            pgid_guard.disarm();
+            st
+        }
         Ok(Err(e)) => {
+            terminate_db_child_and_reap(&mut child).await;
+            pgid_guard.disarm();
             out_task.abort();
             err_task.abort();
             return Err(internal_box(
@@ -116,6 +177,7 @@ async fn run_host_db_captured(
         }
         Err(_) => {
             terminate_db_child_and_reap(&mut child).await;
+            pgid_guard.disarm();
             out_task.abort();
             err_task.abort();
             return Err(Box::new(AgentResponse::Error {

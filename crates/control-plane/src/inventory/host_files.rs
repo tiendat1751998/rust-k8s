@@ -302,6 +302,7 @@ async fn dispatch_read_chunk(
         path,
         offset,
         length,
+        from_end: false,
     });
     match dispatch_file_rpc(state, workspace_id, node_id, cmd).await? {
         AgentResponse::HostFileChunk(chunk) => Ok(chunk),

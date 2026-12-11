@@ -320,6 +320,7 @@ fn spawn_stage4_loopback_agent(
             script_runner_enabled: false,
             file_manager_enabled: false,
             sysops_enabled: false,
+            health_summary: None,
         })
         .unwrap();
         let _ = write
@@ -350,6 +351,7 @@ fn spawn_stage4_loopback_agent(
                                 script_runner_enabled: false,
                                 file_manager_enabled: false,
                                 sysops_enabled: false,
+                                health_summary: None,
                             })
                             .unwrap();
                             let _ = write.send(WsMessage::Binary(pong.encode().unwrap().into())).await;

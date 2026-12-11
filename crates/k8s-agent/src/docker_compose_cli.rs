@@ -962,12 +962,14 @@ fn build_compose_args(
                 "--remove-orphans".to_owned(),
             ]);
             if let Some(ref svc) = req.service {
+                args.push("--".to_owned());
                 args.push(svc.clone());
             }
         }
         ComposeActionKind::Pull => {
             args.push("pull".to_owned());
             if let Some(ref svc) = req.service {
+                args.push("--".to_owned());
                 args.push(svc.clone());
             }
         }
@@ -977,6 +979,13 @@ fn build_compose_args(
                 args.push("--volumes".to_owned());
             }
             args.push("--remove-orphans".to_owned());
+        }
+        ComposeActionKind::Restart => {
+            args.push("restart".to_owned());
+            if let Some(ref svc) = req.service {
+                args.push("--".to_owned());
+                args.push(svc.clone());
+            }
         }
         ComposeActionKind::Logs => {
             let tail = req
@@ -990,6 +999,7 @@ fn build_compose_args(
                 tail.to_string(),
             ]);
             if let Some(ref svc) = req.service {
+                args.push("--".to_owned());
                 args.push(svc.clone());
             }
         }
@@ -1001,6 +1011,7 @@ fn build_compose_args(
                 "json".to_owned(),
             ]);
             if let Some(ref svc) = req.service {
+                args.push("--".to_owned());
                 args.push(svc.clone());
             }
         }

@@ -15,6 +15,52 @@ use crate::docker_stacks::{
 use crate::error::DomainError;
 use crate::ids::{BackupRunId, NodeId};
 
+/// Maximum entries per category reported inside [`NodeHealthSummary`].
+pub const MAX_HEALTH_SUMMARY_ITEMS: usize = 32;
+/// Maximum byte length of each container/unit name inside [`NodeHealthSummary`].
+pub const MAX_HEALTH_SUMMARY_ITEM_BYTES: usize = 128;
+
+/// Best-effort bounded node health summary embedded optionally inside [`TunnelHeartbeat`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeHealthSummary {
+    #[serde(default)]
+    pub stopped_containers: Vec<String>,
+    #[serde(default)]
+    pub oom_killed_containers: Vec<String>,
+    #[serde(default)]
+    pub failed_systemd_units: Vec<String>,
+}
+
+impl NodeHealthSummary {
+    pub fn validate(&self) -> Result<(), DomainError> {
+        for list in [
+            &self.stopped_containers,
+            &self.oom_killed_containers,
+            &self.failed_systemd_units,
+        ] {
+            if list.len() > MAX_HEALTH_SUMMARY_ITEMS {
+                return Err(DomainError::InvalidInput(format!(
+                    "health_summary list count {} exceeds maximum {MAX_HEALTH_SUMMARY_ITEMS}",
+                    list.len()
+                )));
+            }
+            for item in list {
+                if item.is_empty()
+                    || item.len() > MAX_HEALTH_SUMMARY_ITEM_BYTES
+                    || item.contains('\0')
+                    || item.chars().any(char::is_control)
+                {
+                    return Err(DomainError::InvalidInput(format!(
+                        "health_summary item must be 1..={MAX_HEALTH_SUMMARY_ITEM_BYTES} printable bytes"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Handshake and periodic keep-alive metadata carried inside `FrameKind::Heartbeat`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -35,6 +81,8 @@ pub struct TunnelHeartbeat {
     pub file_manager_enabled: bool,
     #[serde(default)]
     pub sysops_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_summary: Option<NodeHealthSummary>,
 }
 
 /// Scrubbed live log chunk carried inside `FrameKind::StreamData` for `AgentCommand::StreamLogs`.

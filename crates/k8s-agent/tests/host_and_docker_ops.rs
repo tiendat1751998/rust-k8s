@@ -716,6 +716,7 @@ async fn loopback_http_docker_ops_exercises_bollard_list_inspect_restart_and_exe
                 cols: 120,
                 rows: 40,
                 fallback_to_sh: false,
+                user: None,
             },
             out_tx,
             &streams,

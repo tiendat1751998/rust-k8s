@@ -252,6 +252,12 @@ volumes:
         stop_timeout_secs: 15,
         allow_bind_mounts: true,
         allow_existing_volumes: false,
+        env_overrides: Vec::new(),
+        port_bindings: None,
+        allow_privileged_ports: false,
+        restart_policy: None,
+        memory_mb: None,
+        cpu_millicores: None,
         registry: Some(EphemeralRegistryAuth {
             server_address: "ghcr.io".to_owned(),
             username: Some("ci-bot".to_owned()),

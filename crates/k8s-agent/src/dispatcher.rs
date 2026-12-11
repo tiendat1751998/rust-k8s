@@ -271,6 +271,7 @@ impl AgentDispatcher {
         mut docker: DockerOps,
     ) -> Self {
         docker.apply_config_exec_idle_timeout(config.exec_idle_timeout);
+        docker.apply_allow_root_container_exec(config.allow_root_container_exec);
         let aws_creds = if config.aws_creds.has_any_source() {
             match AwsCredentialProvider::new(config.aws_creds.clone()) {
                 Ok(provider) => Some(Arc::new(provider)),
@@ -486,6 +487,30 @@ impl AgentDispatcher {
         self.db_ops.evict_expired_dumps();
     }
 
+    /// Configures `AGENT_ALLOW_DB_MUTATIONS`, restore TTL, and `env:<KEY>` overrides on [`DbOpsService`] in tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_db_ops_mutations_for_tests(
+        mut self,
+        allow_mutations: bool,
+        restore_ttl: Option<Duration>,
+        secret_overrides: Option<std::collections::HashMap<String, secrecy::SecretString>>,
+    ) -> Self {
+        self.db_ops.set_allow_mutations_for_tests(allow_mutations);
+        if let Some(ttl) = restore_ttl {
+            self.db_ops.set_restore_ttl_for_tests(ttl);
+        }
+        if let Some(map) = secret_overrides {
+            self.db_ops.set_secret_overrides_for_tests(map);
+        }
+        self
+    }
+
+    /// Explicitly evicts expired staged DB restore files (for deterministic TTL cleanup tests).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn evict_expired_db_restores(&self) {
+        self.db_ops.evict_expired_restores();
+    }
+
     /// Attaches a shared [`LiveAgentToken`] handle coordinating hot rotations and tunnel reconnects.
     pub fn with_live_token(mut self, live_token: Arc<LiveAgentToken>) -> Self {
         self.live_token = live_token;
@@ -567,6 +592,7 @@ impl AgentDispatcher {
                 sysops: &self.sysops,
                 docker_compose: &self.docker_compose,
                 git_deploy: &self.git_deploy,
+                db_ops: &self.db_ops,
                 stall_timeout: self.stream_stall_timeout,
                 active_streams_sem: &self.active_streams_sem,
                 tail_streams_sem: &self.tail_streams_sem,
@@ -675,6 +701,7 @@ impl CommandHandler for AgentDispatcher {
                 cols,
                 rows,
                 fallback_to_sh,
+                user,
             } => {
                 self.docker
                     .exec_container(
@@ -685,6 +712,7 @@ impl CommandHandler for AgentDispatcher {
                             cols,
                             rows,
                             fallback_to_sh,
+                            user: user.as_deref(),
                         },
                         outbound,
                         streams,
@@ -1158,13 +1186,48 @@ impl CommandHandler for AgentDispatcher {
             AgentCommand::DbDumpPrepare(req) => self.db_ops.dump_prepare(*req).await,
             AgentCommand::DbDumpReadChunk(req) => self.db_ops.dump_read_chunk(req).await,
             AgentCommand::DbDumpAbort { dump_id } => self.db_ops.dump_abort(dump_id),
+            AgentCommand::MoveHostPath(req) => self.host_files.move_path(req).await,
+            AgentCommand::CopyHostPath(req) => self.host_files.copy_path(req).await,
+            AgentCommand::ChmodHostPath(req) => self.host_files.chmod_path(req).await,
+            AgentCommand::SearchHostFiles(req) => self.host_files.search_files(req).await,
+            AgentCommand::CompressHostPaths(req) => self.host_files.compress_paths(req).await,
+            AgentCommand::ExtractHostArchive(req) => self.host_files.extract_archive(req).await,
+            AgentCommand::PauseContainer { container_id } => {
+                self.docker.pause_container(&container_id).await
+            }
+            AgentCommand::UnpauseContainer { container_id } => {
+                self.docker.unpause_container(&container_id).await
+            }
+            AgentCommand::InspectContainerLiveStats { container_id } => {
+                self.docker
+                    .inspect_container_live_stats(container_id.as_deref())
+                    .await
+            }
+            AgentCommand::InspectDockerVolumeUsage => {
+                self.docker.inspect_docker_volume_usage().await
+            }
+            AgentCommand::InspectDockerNetworkDetail { id_or_name } => {
+                self.docker.inspect_docker_network_detail(&id_or_name).await
+            }
+            AgentCommand::DbListTables(req) => self.db_ops.list_tables(*req).await,
+            AgentCommand::DbInspectTable(req) => self.db_ops.inspect_table(*req).await,
+            AgentCommand::DbListActivity(req) => self.db_ops.list_activity(*req).await,
+            AgentCommand::DbSignalSession(req) => self.db_ops.signal_session(*req).await,
+            AgentCommand::DbRestoreBegin(req) => self.db_ops.restore_begin(*req).await,
+            AgentCommand::DbRestoreChunk(req) => self.db_ops.restore_chunk(req).await,
+            AgentCommand::DbRestoreCommit(req) => self.db_ops.restore_commit(req).await,
+            AgentCommand::DbRestoreAbort(req) => self.db_ops.restore_abort(req),
+            AgentCommand::RedisBrowseKeys(req) => self.db_ops.browse_redis_keys(*req).await,
+            AgentCommand::RedisGetKey(req) => self.db_ops.get_redis_key(*req).await,
+            AgentCommand::RedisMutateKey(req) => self.db_ops.mutate_redis_key(*req).await,
             cmd @ (AgentCommand::StreamGitDeployBuild(_)
             | AgentCommand::StreamScriptExecution(_)
             | AgentCommand::StreamComposeAction(_)
             | AgentCommand::StreamDockerPull(_)
             | AgentCommand::StreamDockerLogs { .. }
             | AgentCommand::StreamHostJournal { .. }
-            | AgentCommand::StreamAptUpgrade(_)) => {
+            | AgentCommand::StreamAptUpgrade(_)
+            | AgentCommand::StreamDbDump(_)) => {
                 self.dispatch_stream(stream_id, cmd, outbound, streams)
             }
         }

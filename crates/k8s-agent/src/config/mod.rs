@@ -125,6 +125,7 @@ pub struct AgentConfig {
     pub node_id: Option<NodeId>,
     pub health_bind: SocketAddr,
     pub enable_host_shell: bool,
+    pub allow_root_container_exec: bool,
     pub hostname: String,
     pub secrets_env_path: Option<PathBuf>,
     pub s3_writer: Option<S3WriterConfig>,
@@ -199,6 +200,11 @@ impl AgentConfig {
             map.remove("AGENT_ENABLE_HOST_SHELL"),
             false,
             "AGENT_ENABLE_HOST_SHELL",
+        )?;
+        let allow_root_container_exec = parse_bool_default(
+            map.remove("AGENT_ALLOW_ROOT_CONTAINER_EXEC"),
+            false,
+            "AGENT_ALLOW_ROOT_CONTAINER_EXEC",
         )?;
         let proc_root = parse_path_default(
             map.remove("AGENT_PROC_ROOT"),
@@ -365,6 +371,7 @@ impl AgentConfig {
             node_id,
             health_bind,
             enable_host_shell,
+            allow_root_container_exec,
             hostname,
             secrets_env_path,
             s3_writer,

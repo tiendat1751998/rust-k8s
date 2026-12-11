@@ -2,7 +2,16 @@ import { apiClient, type ApiEnvelope, type BlobDownloadResult } from '@/api/clie
 
 export const MAX_HOST_FILE_EDIT_BYTES = 2 * 1024 * 1024;
 export const MAX_HOST_FILE_TRANSFER_BYTES = 16 * 1024 * 1024;
+export const HOST_FILE_CHUNK_BYTES = 512 * 1024;
 export const MAX_HOST_FILE_PATH_LEN = 4096;
+export const HOST_CHMOD_MIN_MODE = 0o0600;
+export const HOST_CHMOD_MAX_MODE = 0o0775;
+export const HOST_CHMOD_FORBIDDEN_MASK = 0o7002;
+export const DEFAULT_HOST_SEARCH_DEPTH = 8;
+export const MAX_HOST_SEARCH_DEPTH = 12;
+export const DEFAULT_HOST_SEARCH_RESULTS = 100;
+export const MAX_HOST_SEARCH_RESULTS = 200;
+export const MAX_HOST_COMPRESS_SOURCES = 64;
 export const ACTION_HOST_FILE_MUTATE = 'host.file_mutate';
 export const DEFAULT_HOST_FILES_PATH = '/etc';
 
@@ -93,6 +102,112 @@ export interface DeleteHostPathResponse {
   recursive: boolean;
 }
 
+export interface HostFileChunkResponse {
+  path: string;
+  offset: number;
+  data_b64?: string | null;
+  content_utf8?: string | null;
+  bytes_read: number;
+  total_size: number;
+  sha256: string;
+  is_binary: boolean;
+  eof: boolean;
+  mode: number;
+  mode_octal: string;
+}
+
+export interface MoveHostPathRequest {
+  src_path: string;
+  dst_path: string;
+  overwrite: boolean;
+}
+
+export interface MoveHostPathResult {
+  src_path: string;
+  dst_path: string;
+  entry_kind: HostFileEntryKind;
+}
+
+export interface CopyHostPathRequest {
+  src_path: string;
+  dst_path: string;
+  recursive: boolean;
+  overwrite: boolean;
+}
+
+export interface CopyHostPathResult {
+  src_path: string;
+  dst_path: string;
+  entries_copied: number;
+  bytes_copied: number;
+}
+
+export interface ChmodHostPathRequest {
+  path: string;
+  mode: number;
+}
+
+export interface ChmodHostPathResult {
+  path: string;
+  mode: number;
+  mode_octal: string;
+}
+
+export interface SearchHostFilesRequest {
+  root_path: string;
+  name_query?: string | null;
+  content_query?: string | null;
+  case_sensitive?: boolean;
+  max_depth?: number;
+  max_results?: number;
+}
+
+export interface HostFileSearchHit {
+  path: string;
+  name?: string;
+  kind: HostFileEntryKind;
+  size_bytes: number;
+  line_number?: number | null;
+  snippet?: string | null;
+}
+
+export interface HostFileSearchResult {
+  root_path: string;
+  hits: HostFileSearchHit[];
+  visited_entries: number;
+  truncated: boolean;
+  timed_out: boolean;
+  duration_ms: number;
+}
+
+export interface CompressHostPathsRequest {
+  source_paths: string[];
+  archive_path: string;
+  overwrite: boolean;
+}
+
+export interface HostArchiveResult {
+  archive_path: string;
+  entries_archived: number;
+  uncompressed_bytes: number;
+  compressed_bytes: number;
+  sha256: string;
+}
+
+export interface ExtractHostArchiveRequest {
+  archive_path: string;
+  destination_dir: string;
+  overwrite: boolean;
+}
+
+export interface HostArchiveExtractedResult {
+  archive_path: string;
+  destination_dir: string;
+  entries_extracted: number;
+  bytes_extracted: number;
+  skipped_existing: number;
+}
+
 export interface PathBreadcrumbSegment {
   label: string;
   path: string;
@@ -158,6 +273,56 @@ export function validateHostFilePathClient(raw: string): string | null {
   if (/[\x00-\x1f\x7f]/.test(trimmed)) return 'Path must not contain control characters.';
   if (trimmed.split(/[\\/]/).includes('..')) return "Path traversal ('..') is forbidden.";
   return null;
+}
+
+export function formatOctalMode(mode: number): string {
+  const normalized = Number.isInteger(mode) && mode >= 0 ? mode & 0o7777 : 0;
+  return `0${normalized.toString(8).padStart(3, '0')}`;
+}
+
+export function validateChmodHostModeClient(mode: number): string | null {
+  if (!Number.isInteger(mode) || mode < 0 || mode > 0o7777) {
+    return 'Permission mode must be a valid octal value between 0600 and 0775.';
+  }
+  if ((mode & HOST_CHMOD_FORBIDDEN_MASK) !== 0) {
+    return 'Special bits (setuid/setgid/sticky) and world-writable permissions (e.g. 0777) are forbidden.';
+  }
+  if (mode < HOST_CHMOD_MIN_MODE || mode > HOST_CHMOD_MAX_MODE) {
+    return 'Permission mode must be within 0600..0775 (owner must retain read/write).';
+  }
+  return null;
+}
+
+export function isSupportedArchivePath(path: string): boolean {
+  const lower = path.trim().toLowerCase();
+  return lower.endsWith('.tar.gz') || lower.endsWith('.tgz');
+}
+
+export function decodeHostFileChunkUtf8(chunk: HostFileChunkResponse): string {
+  if (typeof chunk.content_utf8 === 'string') {
+    return chunk.content_utf8;
+  }
+  const b64 = chunk.data_b64?.trim();
+  if (!b64) return '';
+  try {
+    const binary = globalThis.atob(b64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    let start = 0;
+    if (chunk.offset > 0) {
+      const maxSkip = Math.min(3, bytes.length);
+      while (start < maxSkip && (bytes[start] & 0xc0) === 0x80) {
+        start += 1;
+      }
+    }
+    return new TextDecoder('utf-8', { fatal: false }).decode(
+      start > 0 ? bytes.subarray(start) : bytes,
+    );
+  } catch {
+    return '';
+  }
 }
 
 export async function sha256HexBytes(input: Uint8Array | string): Promise<string | null> {
@@ -237,6 +402,71 @@ export function buildHostFileDeleteApprovalPayload(
     node_id: nodeId,
     path: normalizeHostPath(path),
     recursive,
+  };
+}
+
+export function buildHostFileMoveApprovalPayload(
+  nodeId: string,
+  req: MoveHostPathRequest,
+): Record<string, unknown> {
+  return {
+    op: 'move',
+    node_id: nodeId,
+    src_path: normalizeHostPath(req.src_path),
+    dst_path: normalizeHostPath(req.dst_path),
+    overwrite: Boolean(req.overwrite),
+  };
+}
+
+export function buildHostFileCopyApprovalPayload(
+  nodeId: string,
+  req: CopyHostPathRequest,
+): Record<string, unknown> {
+  return {
+    op: 'copy',
+    node_id: nodeId,
+    src_path: normalizeHostPath(req.src_path),
+    dst_path: normalizeHostPath(req.dst_path),
+    recursive: Boolean(req.recursive),
+    overwrite: Boolean(req.overwrite),
+  };
+}
+
+export function buildHostFileChmodApprovalPayload(
+  nodeId: string,
+  req: ChmodHostPathRequest,
+): Record<string, unknown> {
+  return {
+    op: 'chmod',
+    node_id: nodeId,
+    path: normalizeHostPath(req.path),
+    mode: req.mode,
+  };
+}
+
+export function buildHostFileCompressApprovalPayload(
+  nodeId: string,
+  req: CompressHostPathsRequest,
+): Record<string, unknown> {
+  return {
+    op: 'compress',
+    node_id: nodeId,
+    source_paths: req.source_paths.map((p) => normalizeHostPath(p)),
+    archive_path: normalizeHostPath(req.archive_path),
+    overwrite: Boolean(req.overwrite),
+  };
+}
+
+export function buildHostFileExtractApprovalPayload(
+  nodeId: string,
+  req: ExtractHostArchiveRequest,
+): Record<string, unknown> {
+  return {
+    op: 'extract',
+    node_id: nodeId,
+    archive_path: normalizeHostPath(req.archive_path),
+    destination_dir: normalizeHostPath(req.destination_dir),
+    overwrite: Boolean(req.overwrite),
   };
 }
 
@@ -505,6 +735,187 @@ export async function uploadHostFile(
       stepUpAction: ACTION_HOST_FILE_MUTATE,
       stepUpTargetId: nodeId,
       stepUpSummary: `Upload File (${norm})`,
+    },
+  );
+}
+
+export async function readHostFileChunk(
+  nodeId: string,
+  path: string,
+  opts?: {
+    offset?: number;
+    length?: number;
+    fromEnd?: boolean;
+    signal?: AbortSignal;
+  },
+): Promise<ApiEnvelope<HostFileChunkResponse>> {
+  const params = new URLSearchParams({ path: normalizeHostPath(path) });
+  if (typeof opts?.offset === 'number' && Number.isFinite(opts.offset) && opts.offset >= 0) {
+    params.set('offset', String(Math.floor(opts.offset)));
+  } else if (opts?.fromEnd) {
+    params.set('offset', '0');
+  }
+  const length =
+    typeof opts?.length === 'number' && Number.isFinite(opts.length) && opts.length > 0
+      ? Math.min(HOST_FILE_CHUNK_BYTES, Math.floor(opts.length))
+      : HOST_FILE_CHUNK_BYTES;
+  params.set('length', String(length));
+  if (opts?.fromEnd) {
+    params.set('from_end', 'true');
+  }
+  return apiClient.request<HostFileChunkResponse>(
+    `/api/v1/hosts/${encodeURIComponent(nodeId)}/files/read?${params.toString()}`,
+    { method: 'GET', signal: opts?.signal },
+  );
+}
+
+export async function moveHostPath(
+  nodeId: string,
+  req: MoveHostPathRequest,
+  opts?: { stepUpToken?: string; approvalRequestId?: string; signal?: AbortSignal },
+): Promise<ApiEnvelope<MoveHostPathResult>> {
+  const body: MoveHostPathRequest = {
+    src_path: normalizeHostPath(req.src_path),
+    dst_path: normalizeHostPath(req.dst_path),
+    overwrite: Boolean(req.overwrite),
+  };
+  return apiClient.request<MoveHostPathResult>(
+    `/api/v1/hosts/${encodeURIComponent(nodeId)}/files/move`,
+    {
+      method: 'POST',
+      body: JSON.stringify(body),
+      signal: opts?.signal,
+      stepUpToken: opts?.stepUpToken,
+      approvalRequestId: opts?.approvalRequestId?.trim() || undefined,
+      stepUpAction: ACTION_HOST_FILE_MUTATE,
+      stepUpTargetId: nodeId,
+      stepUpSummary: `Move Path (${body.src_path} -> ${body.dst_path})`,
+    },
+  );
+}
+
+export async function copyHostPath(
+  nodeId: string,
+  req: CopyHostPathRequest,
+  opts?: { stepUpToken?: string; approvalRequestId?: string; signal?: AbortSignal },
+): Promise<ApiEnvelope<CopyHostPathResult>> {
+  const body: CopyHostPathRequest = {
+    src_path: normalizeHostPath(req.src_path),
+    dst_path: normalizeHostPath(req.dst_path),
+    recursive: Boolean(req.recursive),
+    overwrite: Boolean(req.overwrite),
+  };
+  return apiClient.request<CopyHostPathResult>(
+    `/api/v1/hosts/${encodeURIComponent(nodeId)}/files/copy`,
+    {
+      method: 'POST',
+      body: JSON.stringify(body),
+      signal: opts?.signal,
+      stepUpToken: opts?.stepUpToken,
+      approvalRequestId: opts?.approvalRequestId?.trim() || undefined,
+      stepUpAction: ACTION_HOST_FILE_MUTATE,
+      stepUpTargetId: nodeId,
+      stepUpSummary: `Copy Path (${body.src_path} -> ${body.dst_path})`,
+    },
+  );
+}
+
+export async function chmodHostPath(
+  nodeId: string,
+  req: ChmodHostPathRequest,
+  opts?: { stepUpToken?: string; approvalRequestId?: string; signal?: AbortSignal },
+): Promise<ApiEnvelope<ChmodHostPathResult>> {
+  const body: ChmodHostPathRequest = {
+    path: normalizeHostPath(req.path),
+    mode: req.mode,
+  };
+  return apiClient.request<ChmodHostPathResult>(
+    `/api/v1/hosts/${encodeURIComponent(nodeId)}/files/chmod`,
+    {
+      method: 'POST',
+      body: JSON.stringify(body),
+      signal: opts?.signal,
+      stepUpToken: opts?.stepUpToken,
+      approvalRequestId: opts?.approvalRequestId?.trim() || undefined,
+      stepUpAction: ACTION_HOST_FILE_MUTATE,
+      stepUpTargetId: nodeId,
+      stepUpSummary: `Chmod ${formatOctalMode(body.mode)} (${body.path})`,
+    },
+  );
+}
+
+export async function searchHostFiles(
+  nodeId: string,
+  req: SearchHostFilesRequest,
+  signal?: AbortSignal,
+): Promise<ApiEnvelope<HostFileSearchResult>> {
+  const body: SearchHostFilesRequest = {
+    root_path: normalizeHostPath(req.root_path),
+    ...(req.name_query?.trim() ? { name_query: req.name_query.trim() } : {}),
+    ...(req.content_query?.trim() ? { content_query: req.content_query.trim() } : {}),
+    case_sensitive: Boolean(req.case_sensitive),
+    max_depth: Math.max(1, Math.min(MAX_HOST_SEARCH_DEPTH, req.max_depth ?? DEFAULT_HOST_SEARCH_DEPTH)),
+    max_results: Math.max(
+      1,
+      Math.min(MAX_HOST_SEARCH_RESULTS, req.max_results ?? DEFAULT_HOST_SEARCH_RESULTS),
+    ),
+  };
+  return apiClient.request<HostFileSearchResult>(
+    `/api/v1/hosts/${encodeURIComponent(nodeId)}/files/search`,
+    {
+      method: 'POST',
+      body: JSON.stringify(body),
+      signal,
+    },
+  );
+}
+
+export async function compressHostPaths(
+  nodeId: string,
+  req: CompressHostPathsRequest,
+  opts?: { stepUpToken?: string; approvalRequestId?: string; signal?: AbortSignal },
+): Promise<ApiEnvelope<HostArchiveResult>> {
+  const body: CompressHostPathsRequest = {
+    source_paths: req.source_paths.slice(0, MAX_HOST_COMPRESS_SOURCES).map((p) => normalizeHostPath(p)),
+    archive_path: normalizeHostPath(req.archive_path),
+    overwrite: Boolean(req.overwrite),
+  };
+  return apiClient.request<HostArchiveResult>(
+    `/api/v1/hosts/${encodeURIComponent(nodeId)}/files/compress`,
+    {
+      method: 'POST',
+      body: JSON.stringify(body),
+      signal: opts?.signal,
+      stepUpToken: opts?.stepUpToken,
+      approvalRequestId: opts?.approvalRequestId?.trim() || undefined,
+      stepUpAction: ACTION_HOST_FILE_MUTATE,
+      stepUpTargetId: nodeId,
+      stepUpSummary: `Compress Archive (${body.archive_path})`,
+    },
+  );
+}
+
+export async function extractHostArchive(
+  nodeId: string,
+  req: ExtractHostArchiveRequest,
+  opts?: { stepUpToken?: string; approvalRequestId?: string; signal?: AbortSignal },
+): Promise<ApiEnvelope<HostArchiveExtractedResult>> {
+  const body: ExtractHostArchiveRequest = {
+    archive_path: normalizeHostPath(req.archive_path),
+    destination_dir: normalizeHostPath(req.destination_dir),
+    overwrite: Boolean(req.overwrite),
+  };
+  return apiClient.request<HostArchiveExtractedResult>(
+    `/api/v1/hosts/${encodeURIComponent(nodeId)}/files/extract`,
+    {
+      method: 'POST',
+      body: JSON.stringify(body),
+      signal: opts?.signal,
+      stepUpToken: opts?.stepUpToken,
+      approvalRequestId: opts?.approvalRequestId?.trim() || undefined,
+      stepUpAction: ACTION_HOST_FILE_MUTATE,
+      stepUpTargetId: nodeId,
+      stepUpSummary: `Extract Archive (${body.archive_path})`,
     },
   );
 }

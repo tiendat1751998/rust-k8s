@@ -16,6 +16,7 @@ import StatusDot from '@/components/common/StatusDot.vue';
 import HelmChartDeployModal from '@/components/workloads/HelmChartDeployModal.vue';
 import HelmReleaseDrawer from '@/components/workloads/HelmReleaseDrawer.vue';
 import HelmReposPanel from '@/components/workloads/HelmReposPanel.vue';
+import K8sZeroClusterCta from '@/components/workloads/K8sZeroClusterCta.vue';
 import {
   formatRelativeTime,
   helmStatusLabel,
@@ -312,16 +313,7 @@ defineExpose({ refresh: loadReleases });
       />
     </div>
 
-    <EmptyState
-      v-else-if="k8sClusters.length === 0"
-      icon="layers"
-      title="No Kubernetes Cluster Configured"
-      description="Configure a Kubernetes cluster in Nodes & Clusters."
-    >
-      <template #actions>
-        <router-link to="/hosts?tab=clusters" class="btn btn-secondary btn-sm">Configure Cluster</router-link>
-      </template>
-    </EmptyState>
+    <K8sZeroClusterCta v-else-if="k8sClusters.length === 0" icon="layers" />
 
     <template v-else>
       <FilterToolbar v-model:search="search" search-placeholder="Search Helm releases or charts...">

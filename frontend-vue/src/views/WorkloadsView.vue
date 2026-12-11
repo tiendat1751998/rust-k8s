@@ -3,6 +3,8 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import {
   isComposeYamlStack,
+  pauseDockerContainer,
+  unpauseDockerContainer,
   type CreateContainerResult,
   type RecreateContainerResult,
 } from '@/api/dockerOps';
@@ -20,7 +22,6 @@ import { useAuthStore } from '@/stores/authStore';
 import { useAppStore } from '@/stores/appStore';
 import PageHeader from '@/components/common/PageHeader.vue';
 import CompactSummaryStrip, { type SummaryStripItem } from '@/components/common/CompactSummaryStrip.vue';
-import EmptyState from '@/components/common/EmptyState.vue';
 import FilterToolbar from '@/components/common/FilterToolbar.vue';
 import OperationalTable, { type TableColumn } from '@/components/common/OperationalTable.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
@@ -34,6 +35,8 @@ import K8sApplyYamlModal from '@/components/workloads/K8sApplyYamlModal.vue';
 import WorkloadInspectorDrawer, { DRAWER_TAB, type DrawerTab } from '@/components/workloads/WorkloadInspectorDrawer.vue';
 import K8sResourceExplorerPanel from '@/components/workloads/K8sResourceExplorerPanel.vue';
 import ContainerLogsModal from '@/components/workloads/ContainerLogsModal.vue';
+import DockerContainerStatsDrawer from '@/components/workloads/DockerContainerStatsDrawer.vue';
+import K8sZeroClusterCta from '@/components/workloads/K8sZeroClusterCta.vue';
 import CreateContainerModal from '@/components/workloads/CreateContainerModal.vue';
 import RecreateContainerModal from '@/components/workloads/RecreateContainerModal.vue';
 import ComposeStudioModal from '@/components/workloads/ComposeStudioModal.vue';
@@ -137,6 +140,8 @@ const inspectContainer = ref<string | undefined>(undefined);
 const inspectInitialTab = ref<DrawerTab>(DRAWER_TAB.OVERVIEW);
 const userSelectedTab = ref<boolean>(Boolean(route.query.tab || route.query.section || route.query.k8s_view));
 const logsTarget = ref<WorkloadSummary | null>(null);
+const logsLive = ref(false);
+const statsTarget = ref<WorkloadSummary | null>(null);
 const removeTarget = ref<WorkloadSummary | null>(null);
 const createContainerOpen = ref(false);
 const recreateTarget = ref<WorkloadSummary | null>(null);
@@ -378,12 +383,19 @@ function openWorkloadInspector(w: WorkloadSummary): void {
   inspectInitialTab.value = DRAWER_TAB.OVERVIEW;
 }
 
+function openDockerLogs(w: WorkloadSummary, live = false): void {
+  logsLive.value = live;
+  logsTarget.value = w;
+}
+
 function workloadMenuItems(w: WorkloadSummary) {
   const menu: { label: string; icon: string; disabled?: boolean; onSelect: () => void }[] = [];
   if (isDockerRow(w) && auth.isOperatorOrHigher) {
     menu.push(
       { label: 'Start', icon: 'lucide:play', disabled: dockerBusyId.value === w.id, onSelect: () => void handleDockerStart(w) },
       { label: 'Stop', icon: 'lucide:square', disabled: dockerBusyId.value === w.id, onSelect: () => void handleDockerStop(w) },
+      { label: 'Pause', icon: 'lucide:pause', disabled: dockerBusyId.value === w.id, onSelect: () => void handleDockerPause(w, true) },
+      { label: 'Unpause', icon: 'lucide:play', disabled: dockerBusyId.value === w.id, onSelect: () => void handleDockerPause(w, false) },
       { label: 'Recreate / Pull Latest', icon: 'lucide:refresh-cw', onSelect: () => { recreateTarget.value = w; } },
     );
   }
@@ -400,7 +412,11 @@ function workloadMenuItems(w: WorkloadSummary) {
     menu.push({ label: 'Exec WS', icon: 'lucide:terminal', disabled: openingExecId.value === w.id, onSelect: () => void handleOpenExec(w) });
   }
   if (isDockerRow(w)) {
-    menu.push({ label: 'Container Logs', icon: 'lucide:file-text', onSelect: () => { logsTarget.value = w; } });
+    menu.push(
+      { label: 'Container Logs', icon: 'lucide:file-text', onSelect: () => openDockerLogs(w, false) },
+      { label: 'Live Logs (-f)', icon: 'lucide:terminal', onSelect: () => openDockerLogs(w, true) },
+      { label: 'Live Stats', icon: 'lucide:activity', onSelect: () => { statsTarget.value = w; } },
+    );
   }
   menu.push({ label: 'Logs', icon: 'lucide:scroll-text', onSelect: () => openPodLogsInspector(w) });
   if (isDockerRow(w) && auth.isAdmin) {
@@ -632,35 +648,26 @@ async function handleRollback(w: WorkloadSummary): Promise<void> {
   }
 }
 
-async function handleDockerStart(w: WorkloadSummary): Promise<void> {
+async function runDockerContainerOp(w: WorkloadSummary, verb: string, fn: (cid: string) => Promise<unknown>): Promise<void> {
   if (dockerBusyId.value === w.id) return;
   dockerBusyId.value = w.id;
   errorMessage.value = null;
   try {
-    await startDockerContainer(dockerCompositeContainerId(w));
-    actionNotice.value = `Started container ${w.name}.`;
+    await fn(dockerCompositeContainerId(w));
+    actionNotice.value = `${verb} container ${w.name}.`;
     await loadAllWorkloads();
   } catch (err) {
-    errorMessage.value = err instanceof Error ? err.message : 'Failed to start container.';
+    errorMessage.value = err instanceof Error ? err.message : `Failed to ${verb.toLowerCase()} container.`;
   } finally {
     dockerBusyId.value = null;
   }
 }
-
-async function handleDockerStop(w: WorkloadSummary): Promise<void> {
-  if (dockerBusyId.value === w.id) return;
-  dockerBusyId.value = w.id;
-  errorMessage.value = null;
-  try {
-    await stopDockerContainer(dockerCompositeContainerId(w));
-    actionNotice.value = `Stopped container ${w.name}.`;
-    await loadAllWorkloads();
-  } catch (err) {
-    errorMessage.value = err instanceof Error ? err.message : 'Failed to stop container.';
-  } finally {
-    dockerBusyId.value = null;
-  }
-}
+const handleDockerStart = (w: WorkloadSummary) => runDockerContainerOp(w, 'Started', (cid) => startDockerContainer(cid));
+const handleDockerStop = (w: WorkloadSummary) => runDockerContainerOp(w, 'Stopped', (cid) => stopDockerContainer(cid));
+const handleDockerPause = (w: WorkloadSummary, pause: boolean) =>
+  runDockerContainerOp(w, pause ? 'Paused' : 'Unpaused', (cid) =>
+    pause ? pauseDockerContainer(cid, w.node_id ?? undefined) : unpauseDockerContainer(cid, w.node_id ?? undefined),
+  );
 
 const CLUSTER_KIND_ENUM = { KUBERNETES: 'kubernetes' } as const;
 const CLUSTER_HEALTH_ENUM = { HEALTHY: 'healthy' } as const;
@@ -680,7 +687,7 @@ function resolveConcreteK8sClusterId(workloadClusterId?: string | null): string 
   return sorted[0]?.id ?? null;
 }
 
-async function handleOpenExec(workload: WorkloadSummary, container?: string): Promise<void> {
+async function handleOpenExec(workload: WorkloadSummary, container?: string, user?: string): Promise<void> {
   if (!canExec(workload) || openingExecId.value === workload.id) return;
   if (
     workload.runtime === WORKLOAD_RUNTIME.K8S &&
@@ -690,7 +697,7 @@ async function handleOpenExec(workload: WorkloadSummary, container?: string): Pr
     kubeSysExecTarget.value = { workload, container };
     return;
   }
-  await startExecSession(workload, container, undefined, resolveConcreteK8sClusterId(workload.cluster_id));
+  await startExecSession(workload, container, undefined, resolveConcreteK8sClusterId(workload.cluster_id), user);
 }
 
 async function confirmKubeSysExec(approvalRequestId?: string, clusterId?: string): Promise<void> {
@@ -710,6 +717,7 @@ async function startExecSession(
   container?: string,
   approvalRequestId?: string,
   explicitClusterId?: string | null,
+  user?: string,
 ): Promise<void> {
   errorMessage.value = null;
   const ok = await openWorkloadExec({
@@ -717,6 +725,7 @@ async function startExecSession(
     container,
     approvalRequestId,
     explicitClusterId,
+    user,
     requireFourEyes: requireFourEyes.value,
   });
   if (!ok && execError.value) {
@@ -751,6 +760,8 @@ watch(
     inspectInitialTab.value = DRAWER_TAB.OVERVIEW;
     userSelectedTab.value = false;
     logsTarget.value = null;
+    logsLive.value = false;
+    statsTarget.value = null;
     removeTarget.value = null;
     createContainerOpen.value = false;
     recreateTarget.value = null;
@@ -903,16 +914,7 @@ onUnmounted(() => {
           </template>
         </FilterToolbar>
 
-        <EmptyState
-          v-if="showK8sUnconfigured"
-          icon="server"
-          title="No Kubernetes Cluster Configured"
-          description="Attach a Kubernetes cluster in Nodes & Clusters."
-        >
-          <template #actions>
-            <router-link to="/hosts?tab=clusters" class="btn btn-primary btn-sm">Configure Cluster</router-link>
-          </template>
-        </EmptyState>
+        <K8sZeroClusterCta v-if="showK8sUnconfigured" icon="server" />
 
         <div
           v-else-if="loading && activeTab === WORKLOAD_TAB.EXPLORER"
@@ -1133,8 +1135,9 @@ onUnmounted(() => {
 
     <ScaleModal :open="Boolean(scaleTarget)" :workload="scaleTarget" :cluster-id="app.selectedClusterId" @close="scaleTarget = null" @scaled="actionNotice = 'Workload scale updated.'; loadAllWorkloads()" />
     <K8sApplyYamlModal :open="applyOpen" :default-namespace="app.selectedNamespace" :cluster-id="app.selectedClusterId" :clusters="clusters" :require-four-eyes="requireFourEyes" @close="applyOpen = false" @applied="actionNotice = 'Kubernetes manifest applied.'; loadAllWorkloads()" />
-    <WorkloadInspectorDrawer :open="Boolean(inspectTarget)" :workload="inspectTarget" :cluster-id="app.selectedClusterId" :initial-container="inspectContainer" :initial-tab="inspectInitialTab" :is-operator-or-higher="auth.isOperatorOrHigher" @close="inspectTarget = null; inspectContainer = undefined; inspectInitialTab = DRAWER_TAB.OVERVIEW" @open-exec="(w, c) => void handleOpenExec(w, c)" @open-docker-logs="logsTarget = $event" />
-    <ContainerLogsModal :open="Boolean(logsTarget)" :workload="logsTarget" @close="logsTarget = null" />
+    <WorkloadInspectorDrawer :open="Boolean(inspectTarget)" :workload="inspectTarget" :cluster-id="app.selectedClusterId" :initial-container="inspectContainer" :initial-tab="inspectInitialTab" :is-operator-or-higher="auth.isOperatorOrHigher" @close="inspectTarget = null; inspectContainer = undefined; inspectInitialTab = DRAWER_TAB.OVERVIEW" @open-exec="(w, c, u) => void handleOpenExec(w, c, u)" @open-docker-logs="(w, live) => openDockerLogs(w, Boolean(live))" @open-docker-stats="statsTarget = $event" />
+    <ContainerLogsModal :open="Boolean(logsTarget)" :workload="logsTarget" :initial-live="logsLive" @close="logsTarget = null; logsLive = false" />
+    <DockerContainerStatsDrawer :open="Boolean(statsTarget)" :workload="statsTarget" :can-operate="auth.isOperatorOrHigher" @close="statsTarget = null" @mutated="loadAllWorkloads()" />
     <DockerContainerRemoveModal :open="Boolean(removeTarget)" :workload="removeTarget" :require-four-eyes="requireFourEyes" @close="removeTarget = null" @removed="(name) => { actionNotice = `Removed container ${name}.`; void loadAllWorkloads(); }" />
     <KubeSystemExecApprovalModal :open="Boolean(kubeSysExecTarget)" :workload="kubeSysExecTarget?.workload ?? null" :container="kubeSysExecTarget?.container" :cluster-id="resolveConcreteK8sClusterId(kubeSysExecTarget?.workload?.cluster_id)" :clusters="clusters" @close="kubeSysExecTarget = null" @confirm="(id, cid) => void confirmKubeSysExec(id, cid)" />
     <StackDeployModal :open="stackDeployOpen" :docker-nodes="dockerNodes" :registries="registries" :initial-stack="editingStack" :require-four-eyes="requireFourEyes" @close="stackDeployOpen = false; editingStack = null" @deployed="handleStackDeployed" />

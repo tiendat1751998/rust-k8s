@@ -278,6 +278,19 @@
   --ui-chart-4: #2dd4bf;
   --ui-chart-5: #f43f5e;
   --ui-chart-6: #7dd3fc;
+
+  /* Stage 6 Track 3B CodeEditor Syntax Tokens (WCAG 2.2 AA on #091120 — 0% purple/indigo) */
+  --code-bg: #091120;
+  --code-gutter-bg: #070d19;
+  --code-active-line: rgba(56, 189, 248, 0.08);
+  --code-keyword: #38bdf8;
+  --code-string: #34d399;
+  --code-number: #fbbf24;
+  --code-comment: #94a3b8;
+  --code-key: #2dd4bf;
+  --code-operator: #fb7185;
+  --code-match-bg: rgba(245, 158, 11, 0.28);
+  --code-match-active-bg: rgba(56, 189, 248, 0.42);
 }
 
 [data-theme="light"],
@@ -520,4 +533,50 @@
   --ui-chart-4: #0d9488;
   --ui-chart-5: #be123c;
   --ui-chart-6: #0369a1;
+
+  /* Stage 6 Track 3B CodeEditor Syntax Tokens (WCAG 2.2 AA on #ffffff — 0% purple/indigo) */
+  --code-bg: #ffffff;
+  --code-gutter-bg: #f4f7fb;
+  --code-active-line: rgba(2, 132, 199, 0.07);
+  --code-keyword: #0369a1;
+  --code-string: #047857;
+  --code-number: #92400e;
+  --code-comment: #475569;
+  --code-key: #0f766e;
+  --code-operator: #be123c;
+  --code-match-bg: rgba(217, 119, 6, 0.24);
+  --code-match-active-bg: rgba(2, 132, 199, 0.28);
+}
+
+/* CSP style-src 'self' CSS Custom Highlight API rules for CodeEditor.vue */
+::highlight(code-keyword) {
+  color: var(--code-keyword);
+}
+
+::highlight(code-string) {
+  color: var(--code-string);
+}
+
+::highlight(code-number) {
+  color: var(--code-number);
+}
+
+::highlight(code-comment) {
+  color: var(--code-comment);
+}
+
+::highlight(code-key) {
+  color: var(--code-key);
+}
+
+::highlight(code-operator) {
+  color: var(--code-operator);
+}
+
+::highlight(code-match) {
+  background-color: var(--code-match-bg);
+}
+
+::highlight(code-match-active) {
+  background-color: var(--code-match-active-bg);
 }

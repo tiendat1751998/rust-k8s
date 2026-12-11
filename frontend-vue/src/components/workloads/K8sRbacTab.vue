@@ -15,6 +15,7 @@ import EmptyState from '@/components/common/EmptyState.vue';
 import FilterToolbar from '@/components/common/FilterToolbar.vue';
 import OperationalTable, { type TableColumn } from '@/components/common/OperationalTable.vue';
 import SlideOverDrawer from '@/components/common/SlideOverDrawer.vue';
+import K8sZeroClusterCta from '@/components/workloads/K8sZeroClusterCta.vue';
 import { isAbortError } from '@/utils/format';
 import { FORM_SELECT_UI, PAGE_SELECT_UI } from '@/utils/selectUi';
 
@@ -347,16 +348,7 @@ defineExpose({ refresh: loadRbac });
 
 <template>
   <div class="rbac-tab">
-    <EmptyState
-      v-if="k8sClusters.length === 0"
-      icon="shield"
-      title="No Kubernetes Cluster Configured"
-      description="Configure a Kubernetes cluster in Nodes & Clusters."
-    >
-      <template #actions>
-        <router-link to="/hosts?tab=clusters" class="btn btn-secondary btn-sm">Configure Cluster</router-link>
-      </template>
-    </EmptyState>
+    <K8sZeroClusterCta v-if="k8sClusters.length === 0" icon="shield" />
 
     <template v-else>
       <div class="rbac-toolbar-head">

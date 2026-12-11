@@ -28,10 +28,12 @@ export interface OpenTerminalSessionOptions {
   ticket?: string;
   shellCmd?: string;
   shellPreset?: ContainerShellPreset;
+  execUser?: string;
   defaultTimeoutSecs?: number;
   idleResetOnActivity?: boolean;
   onReconnect?: () => Promise<ReconnectSessionResult>;
   onShellChange?: (preset: ContainerShellPreset) => Promise<ReconnectSessionResult>;
+  onUserChange?: (user: string) => Promise<ReconnectSessionResult>;
 }
 
 export interface TerminalTab {
@@ -43,6 +45,7 @@ export interface TerminalTab {
   ticket?: string;
   shellCmd?: string;
   shellPreset?: ContainerShellPreset;
+  execUser?: string;
   status: TerminalTabStatus;
   error: string | null;
   exitCode: number | null;
@@ -52,6 +55,7 @@ export interface TerminalTab {
   reconnecting: boolean;
   onReconnect?: () => Promise<ReconnectSessionResult>;
   onShellChange?: (preset: ContainerShellPreset) => Promise<ReconnectSessionResult>;
+  onUserChange?: (user: string) => Promise<ReconnectSessionResult>;
 }
 
 interface TerminalFrame {
@@ -242,10 +246,12 @@ export const useTerminalStore = defineStore('terminal', () => {
       existing.subtitle = opts.subtitle ?? existing.subtitle;
       existing.shellCmd = opts.shellCmd ?? existing.shellCmd;
       existing.shellPreset = opts.shellPreset ?? existing.shellPreset;
+      if (opts.execUser !== undefined) existing.execUser = opts.execUser;
       existing.defaultTimeoutSecs = defaultTimeout;
       existing.idleResetOnActivity = idleReset;
       if (opts.onReconnect) existing.onReconnect = opts.onReconnect;
       if (opts.onShellChange) existing.onShellChange = opts.onShellChange;
+      if (opts.onUserChange) existing.onUserChange = opts.onUserChange;
       activeTabId.value = existing.id;
       dockMode.value = 'open';
 
@@ -281,6 +287,7 @@ export const useTerminalStore = defineStore('terminal', () => {
       ticket: opts.ticket,
       shellCmd: opts.shellCmd,
       shellPreset: opts.shellPreset,
+      execUser: opts.execUser,
       status: 'idle',
       error: null,
       exitCode: null,
@@ -290,6 +297,7 @@ export const useTerminalStore = defineStore('terminal', () => {
       reconnecting: false,
       onReconnect: opts.onReconnect,
       onShellChange: opts.onShellChange,
+      onUserChange: opts.onUserChange,
     };
 
     tabs.value.push(newTab);
@@ -384,6 +392,41 @@ export const useTerminalStore = defineStore('terminal', () => {
           err instanceof Error && err.message
             ? err.message
             : 'Unable to switch container shell.';
+      }
+    } finally {
+      const latestTab = findTab(id);
+      if (latestTab) {
+        latestTab.reconnecting = false;
+      }
+    }
+  }
+
+  async function switchTabUser(id: string, user: string): Promise<void> {
+    const tab = findTab(id);
+    const rt = ensureRuntime(id);
+    if (!tab || !tab.onUserChange || tab.reconnecting) return;
+
+    const prevUser = tab.execUser;
+    const currentEpoch = rt.epoch;
+    const normalized = user.trim();
+    tab.reconnecting = true;
+    tab.error = null;
+    tab.execUser = normalized;
+    try {
+      const next = await tab.onUserChange(normalized);
+      const latestTab = findTab(id);
+      const latestRt = runtimes.get(id);
+      if (!latestTab || !latestRt || latestRt.epoch !== currentEpoch) return;
+      connectTab(id, next.wsUrl, next.ticket);
+    } catch (err) {
+      const latestTab = findTab(id);
+      const latestRt = runtimes.get(id);
+      if (latestTab && latestRt && latestRt.epoch === currentEpoch) {
+        latestTab.execUser = prevUser;
+        latestTab.error =
+          err instanceof Error && err.message
+            ? err.message
+            : 'Unable to switch container exec user.';
       }
     } finally {
       const latestTab = findTab(id);
@@ -490,6 +533,7 @@ export const useTerminalStore = defineStore('terminal', () => {
     disconnectTab,
     reconnectTab,
     switchTabShell,
+    switchTabUser,
     closeTab,
     closeAll,
     setDockMode,

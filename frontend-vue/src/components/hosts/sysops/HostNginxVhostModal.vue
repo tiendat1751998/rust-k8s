@@ -21,11 +21,13 @@ import {
 import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
+import CodeEditor from '@/components/common/CodeEditor.vue';
 import CopyButton from '@/components/common/CopyButton.vue';
 import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
 import HostCertbotModal from '@/components/hosts/sysops/HostCertbotModal.vue';
 import HostNginxWizardForm, { type CertOverridePayload } from '@/components/hosts/sysops/HostNginxWizardForm.vue';
 import type { IssueNginxTlsCertResult } from '@/api/sysops';
+import { CODE_LANGUAGE } from '@/utils/codeTokenizer';
 import { formatBytes, isAbortError, truncateDigest } from '@/utils/format';
 
 const EDITOR_VIEW = { EDIT: 'edit', DIFF: 'diff' } as const;
@@ -77,7 +79,6 @@ const certbotOpen = ref(false);
 const certbotInitialDomain = ref('');
 const certOverride = ref<CertOverridePayload | null>(null);
 const approvalRequestId = ref('');
-const gutterRef = ref<HTMLPreElement | null>(null);
 
 let loadController: AbortController | null = null;
 let saveController: AbortController | null = null;
@@ -86,7 +87,6 @@ let awaitingStepUp = false;
 
 const isEditing = computed(() => Boolean(props.editingVhost));
 const lineCount = computed(() => Math.max(1, draftContent.value.split('\n').length));
-const lineNumbersText = computed(() => Array.from({ length: lineCount.value }, (_, i) => String(i + 1)).join('\n'));
 const draftByteLength = computed(() => new TextEncoder().encode(draftContent.value).byteLength);
 const exceedsLimit = computed(() => draftByteLength.value > MAX_NGINX_VHOST_BYTES);
 const nameError = computed(() => validateNginxVhostForLayoutClient(draftName.value, draftLayout.value));
@@ -110,11 +110,6 @@ const canSave = computed(() => {
   if (isEditing.value && !loadedVhost.value) return false;
   return auth.canBypassFourEyes || APPROVAL_UUID_REGEX.test(approvalRequestId.value.trim());
 });
-
-function syncGutterScroll(event: Event): void {
-  const ta = event.target as HTMLTextAreaElement | null;
-  if (ta && gutterRef.value) gutterRef.value.scrollTop = ta.scrollTop;
-}
 
 function cancelStepUpIfWaiting(): void {
   if (awaitingStepUp) {
@@ -450,10 +445,18 @@ onUnmounted(() => {
               <span class="sub-copy font-mono" :class="{ 'text-danger': exceedsLimit }">{{ formatBytes(draftByteLength) }} / {{ formatBytes(MAX_NGINX_VHOST_BYTES) }} · {{ lineCount }} lines</span>
             </div>
 
-            <div v-if="activeView === EDITOR_VIEW.EDIT" class="code-editor-shell">
-              <pre ref="gutterRef" class="line-gutter font-mono" aria-hidden="true">{{ lineNumbersText }}</pre>
-              <textarea v-model="draftContent" class="code-textarea font-mono" data-testid="nginx-editor-textarea" spellcheck="false" wrap="off" :disabled="saving" aria-label="Nginx virtual host configuration" @scroll="syncGutterScroll" />
-            </div>
+            <CodeEditor
+              v-if="activeView === EDITOR_VIEW.EDIT"
+              v-model="draftContent"
+              :language="CODE_LANGUAGE.NGINX"
+              :disabled="saving"
+              textarea-test-id="nginx-editor-textarea"
+              gutter-test-id="nginx-editor-gutter"
+              aria-label="Nginx virtual host configuration"
+              min-height="340px"
+              max-height="44vh"
+              @save="handleSave"
+            />
 
             <div v-else class="diff-view font-mono" data-testid="nginx-editor-diff-view">
               <div v-if="diffSummary.added === 0 && diffSummary.removed === 0" class="diff-empty">No unsaved modifications compared to the active host config.</div>
@@ -507,10 +510,6 @@ onUnmounted(() => {
 .test-fail-head { display: flex; align-items: center; gap: 8px; }
 .test-fail-stderr { margin: 0; padding: 10px 12px; border-radius: var(--rounded-sm); background-color: var(--bg-terminal); border: 1px solid var(--color-border-subtle); color: var(--text-primary); font-size: 11px; max-height: 180px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
 .editor-skeleton { display: flex; flex-direction: column; gap: 10px; }
-.code-editor-shell { display: grid; grid-template-columns: 48px minmax(0, 1fr); border: 1px solid var(--color-border-strong); border-radius: var(--rounded-md); background-color: var(--bg-terminal); overflow: hidden; height: min(360px, 44vh); }
-.line-gutter { margin: 0; padding: 10px 8px; border-right: 1px solid var(--color-border-subtle); background-color: var(--surface-1); color: var(--text-muted); font-size: 12px; line-height: 1.5; text-align: right; overflow: hidden; user-select: none; white-space: pre; }
-.code-textarea { width: 100%; height: 100%; margin: 0; padding: 10px 12px; border: 0; background-color: transparent; color: var(--text-primary); font-size: 12px; line-height: 1.5; resize: none; overflow: auto; }
-.code-textarea:focus { outline: none; }
 .diff-view { border: 1px solid var(--color-border-strong); border-radius: var(--rounded-md); background-color: var(--bg-terminal); max-height: min(360px, 44vh); overflow: auto; font-size: 12px; line-height: 1.5; }
 .diff-empty { padding: 16px; color: var(--text-muted); text-align: center; }
 .diff-row { display: grid; grid-template-columns: 44px 44px minmax(0, 1fr); gap: 8px; padding: 1px 10px; white-space: pre; }

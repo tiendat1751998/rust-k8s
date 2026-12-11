@@ -12,6 +12,7 @@ export type DrawerTab = (typeof DRAWER_TAB)[keyof typeof DRAWER_TAB];
 
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue';
+import { isValidContainerExecUser } from '@/api/dockerOps';
 import {
   extractRawWorkloadId,
   inspectWorkload,
@@ -44,7 +45,12 @@ const props = withDefaults(
   },
 );
 
-const emit = defineEmits<{ close: []; 'open-exec': [workload: WorkloadSummary, container?: string]; 'open-docker-logs': [workload: WorkloadSummary] }>();
+const emit = defineEmits<{
+  close: [];
+  'open-exec': [workload: WorkloadSummary, container?: string, user?: string];
+  'open-docker-logs': [workload: WorkloadSummary, live?: boolean];
+  'open-docker-stats': [workload: WorkloadSummary];
+}>();
 
 const activeTab = ref<DrawerTab>(DRAWER_TAB.OVERVIEW);
 const loading = ref(false);
@@ -52,7 +58,18 @@ const error = ref<string | null>(null);
 const detail = ref<WorkloadDetail | null>(null);
 const podLogLines = ref<string[]>([]);
 const podLogsError = ref<string | null>(null);
+const podLogsPrevious = ref(false);
+const podLogsTimestamps = ref(true);
 const selectedContainer = ref<string>('');
+const dockerExecUser = ref<string>('');
+
+const dockerExecUserError = computed<string | null>(() => {
+  const trimmed = dockerExecUser.value.trim();
+  if (!trimmed) return null;
+  return isValidContainerExecUser(trimmed)
+    ? null
+    : 'Invalid --user format (use username or uid[:gid], max 64 chars).';
+});
 
 let inspectAbort: AbortController | null = null;
 let sseAbort: AbortController | null = null;
@@ -92,7 +109,7 @@ const drawerTabs = computed(() => {
 let activeSseKey: string | null = null;
 
 function currentSseKey(): string {
-  return `${props.workload?.id ?? ''}::${props.clusterId ?? ''}::${selectedContainer.value}`;
+  return `${props.workload?.id ?? ''}::${props.clusterId ?? ''}::${selectedContainer.value}::${podLogsPrevious.value}::${podLogsTimestamps.value}`;
 }
 
 function stopSse(): void {
@@ -132,6 +149,8 @@ async function startPodSse(): Promise<void> {
         pod: props.workload.name,
         clusterId: props.clusterId,
         container: selectedContainer.value || undefined,
+        previous: podLogsPrevious.value,
+        timestamps: podLogsTimestamps.value,
       },
       (line) => {
         podLogLines.value = [...podLogLines.value.slice(-499), line];
@@ -160,6 +179,9 @@ watch(
       activeTab.value = targetTab;
       detail.value = null;
       selectedContainer.value = props.initialContainer ?? '';
+      dockerExecUser.value = '';
+      podLogsPrevious.value = false;
+      podLogsTimestamps.value = true;
       void loadDetail();
       if (targetTab === DRAWER_TAB.POD_LOGS && isPod.value) {
         void startPodSse();
@@ -194,7 +216,7 @@ watch(activeTab, (tab) => {
   }
 });
 
-watch(selectedContainer, () => {
+watch([selectedContainer, podLogsPrevious, podLogsTimestamps], () => {
   if (activeTab.value === DRAWER_TAB.POD_LOGS && props.open && isPod.value) {
     if (sseAbort && activeSseKey === currentSseKey()) return;
     void startPodSse();
@@ -268,11 +290,44 @@ onUnmounted(() => {
             type="button"
             class="btn btn-secondary btn-xs"
             data-testid="inspector-docker-logs-btn"
-            @click="emit('open-docker-logs', workload)"
+            @click="emit('open-docker-logs', workload, false)"
           >
             <BaseIcon name="file-text" :size="13" />
             <span>View Container Logs</span>
           </button>
+          <button
+            type="button"
+            class="btn btn-secondary btn-xs"
+            data-testid="inspector-docker-live-logs-btn"
+            @click="emit('open-docker-logs', workload, true)"
+          >
+            <BaseIcon name="terminal" :size="13" />
+            <span>Live Logs (-f)</span>
+          </button>
+          <button
+            type="button"
+            class="btn btn-secondary btn-xs"
+            data-testid="inspector-docker-stats-btn"
+            @click="emit('open-docker-stats', workload)"
+          >
+            <BaseIcon name="activity" :size="13" />
+            <span>Live Stats</span>
+          </button>
+        </div>
+
+        <div v-if="isDockerContainer && canExec" class="exec-user-box">
+          <label class="ctr-label" for="inspector-docker-exec-user">
+            Exec <code>--user</code> (Optional · Admin required for non-default user)
+          </label>
+          <input
+            id="inspector-docker-exec-user"
+            v-model="dockerExecUser"
+            type="text"
+            class="input input-sm font-mono"
+            placeholder="e.g. root or 1000:1000 (leave blank for container default)"
+            data-testid="inspector-docker-exec-user-input"
+          />
+          <span v-if="dockerExecUserError" class="exec-user-err" role="alert">{{ dockerExecUserError }}</span>
         </div>
       </template>
 
@@ -299,8 +354,37 @@ onUnmounted(() => {
       </template>
 
       <template v-else-if="activeTab === DRAWER_TAB.POD_LOGS">
+        <div class="pod-logs-toolbar" data-testid="inspector-pod-logs-controls">
+          <label class="pod-log-toggle">
+            <input
+              v-model="podLogsPrevious"
+              type="checkbox"
+              class="ui-switch"
+              data-testid="inspector-pod-logs-previous-toggle"
+            />
+            <span>Previous Container</span>
+          </label>
+          <label class="pod-log-toggle">
+            <input
+              v-model="podLogsTimestamps"
+              type="checkbox"
+              class="ui-switch"
+              data-testid="inspector-pod-logs-timestamps-toggle"
+            />
+            <span>Timestamps</span>
+          </label>
+          <button
+            type="button"
+            class="btn btn-secondary btn-xs"
+            data-testid="inspector-pod-logs-restart-btn"
+            @click="startPodSse"
+          >
+            <BaseIcon name="refresh" :size="12" />
+            <span>Reload</span>
+          </button>
+        </div>
         <div v-if="podLogsError" class="alert-banner" role="alert"><span>{{ podLogsError }}</span></div>
-        <pre class="json-pre font-mono">{{ podLogLines.join('\n') || 'Connecting to Pod SSE log stream...' }}</pre>
+        <pre class="json-pre font-mono" data-testid="inspector-pod-logs-output">{{ podLogLines.join('\n') || 'Connecting to Pod SSE log stream...' }}</pre>
       </template>
     </div>
 
@@ -310,7 +394,8 @@ onUnmounted(() => {
         type="button"
         class="btn btn-secondary"
         data-testid="inspector-open-exec-btn"
-        @click="emit('open-exec', workload, selectedContainer || undefined)"
+        :disabled="Boolean(isDockerContainer && dockerExecUserError)"
+        @click="emit('open-exec', workload, selectedContainer || undefined, isDockerContainer && dockerExecUser.trim() ? dockerExecUser.trim() : undefined)"
       >
         <BaseIcon name="terminal" :size="14" />
         <span>Open Terminal (Exec)</span>
@@ -337,7 +422,11 @@ onUnmounted(() => {
 .pod-ctr-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .ctr-label { font-size: var(--text-caption); color: var(--text-muted); font-weight: 500; }
 .ctr-select { width: 220px; }
-.quick-bar { display: flex; align-items: center; gap: 8px; }
+.quick-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.exec-user-box { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border-radius: var(--rounded-md); border: 1px solid var(--color-border-subtle); background: var(--surface-1); }
+.exec-user-err { font-size: 11px; color: var(--color-status-offline); }
+.pod-logs-toolbar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 8px 10px; border-radius: var(--rounded-md); border: 1px solid var(--color-border-subtle); background: var(--surface-1); }
+.pod-log-toggle { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-secondary); cursor: pointer; }
 .loading-copy, .muted-note { font-size: var(--text-caption); color: var(--text-muted); }
 .kv-grid { margin: 0; display: flex; flex-direction: column; gap: 8px; }
 .kv-row { display: flex; justify-content: space-between; gap: 12px; padding-bottom: 8px; border-bottom: 1px solid var(--color-border-subtle); font-size: var(--text-caption); }

@@ -12,6 +12,7 @@ import EmptyState from '@/components/common/EmptyState.vue';
 import FilterToolbar from '@/components/common/FilterToolbar.vue';
 import SlideOverDrawer from '@/components/common/SlideOverDrawer.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
+import K8sZeroClusterCta from '@/components/workloads/K8sZeroClusterCta.vue';
 import { isAbortError } from '@/utils/format';
 import { PAGE_SELECT_UI } from '@/utils/selectUi';
 
@@ -203,16 +204,7 @@ defineExpose({ refresh: loadTopology });
 
 <template>
   <div class="topo-tab">
-    <EmptyState
-      v-if="k8sClusters.length === 0"
-      icon="network"
-      title="No Kubernetes Cluster Configured"
-      description="Configure a Kubernetes cluster in Nodes & Clusters."
-    >
-      <template #actions>
-        <router-link to="/hosts?tab=clusters" class="btn btn-secondary btn-sm">Configure Cluster</router-link>
-      </template>
-    </EmptyState>
+    <K8sZeroClusterCta v-if="k8sClusters.length === 0" icon="network" />
 
     <template v-else>
       <FilterToolbar v-model:search="search" search-placeholder="Filter topology nodes...">

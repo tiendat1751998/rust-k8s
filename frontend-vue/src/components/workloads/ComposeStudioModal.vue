@@ -13,6 +13,7 @@ import {
   COMPOSE_ENV_MODE,
   DEFAULT_COMPOSE_LOG_TAIL_LINES,
   DOCKER_STACK_KIND,
+  buildComposeActionStreamUrl,
   buildComposeDownVolumesApprovalPayload,
   getComposeDeployLog,
   parseDotenvLines,
@@ -34,12 +35,16 @@ import {
   validateDockerResourceName,
   type DockerStackDto,
 } from '@/api/workloads';
+import { useSseStream } from '@/composables/useSseStream';
 import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
+import CodeEditor from '@/components/common/CodeEditor.vue';
 import CopyButton from '@/components/common/CopyButton.vue';
 import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
+import LiveStreamTerminal from '@/components/common/LiveStreamTerminal.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
+import { CODE_LANGUAGE } from '@/utils/codeTokenizer';
 import {
   formatBytes,
   formatRelativeTime,
@@ -165,25 +170,16 @@ const deployLogInfo = ref<ComposeDeployLogDto | null>(null);
 const liveOutputText = ref<string | null>(null);
 const liveOutputTruncated = ref(false);
 const liveServices = ref<ComposeServiceStatus[]>([]);
-const gutterRef = ref<HTMLPreElement | null>(null);
+const streamingServiceName = ref<string | null>(null);
+const serviceLogStream = useSseStream();
 
 function pickDefaultNodeId(nodes: HostSummaryDto[]): string {
   const online = nodes.find((n) => n.status === NODE_STATE.ONLINE || n.tunnel_connected);
   return online?.id ?? nodes[0]?.id ?? '';
 }
 
-function syncGutterScroll(event: Event): void {
-  const ta = event.target as HTMLTextAreaElement | null;
-  if (ta && gutterRef.value) {
-    gutterRef.value.scrollTop = ta.scrollTop;
-  }
-}
-
 const isEditingExisting = computed(() => Boolean(currentStack.value?.id));
 const lineCount = computed(() => Math.max(1, composeYaml.value.split('\n').length));
-const lineNumbersText = computed(() =>
-  Array.from({ length: lineCount.value }, (_, i) => String(i + 1)).join('\n'),
-);
 const yamlBytes = computed(() => new TextEncoder().encode(composeYaml.value).byteLength);
 const exceedsYamlCap = computed(() => yamlBytes.value > MAX_COMPOSE_YAML_BYTES);
 const isMutating = computed(() => submitting.value || actionInFlight.value !== null);
@@ -523,7 +519,10 @@ async function handleUpsert(deploy: boolean): Promise<void> {
   }
 }
 
-async function handleStackAction(action: ComposeActionKind): Promise<void> {
+async function handleStackAction(
+  action: ComposeActionKind,
+  serviceName?: string,
+): Promise<void> {
   const sid = currentStack.value?.id;
   if (!sid || isMutating.value) return;
   if (action === COMPOSE_ACTION.DOWN && removeVolumesOnDown.value && !auth.isAdmin) {
@@ -540,6 +539,8 @@ async function handleStackAction(action: ComposeActionKind): Promise<void> {
   errorMessage.value = null;
   conflictMessage.value = null;
   noticeMessage.value = null;
+  serviceLogStream.stop();
+  streamingServiceName.value = null;
   cancelDeployLogFetch();
   mutationController?.abort();
   const ctrl = new AbortController();
@@ -567,6 +568,7 @@ async function handleStackAction(action: ComposeActionKind): Promise<void> {
       sid,
       action,
       {
+        ...(serviceName?.trim() ? { service: serviceName.trim() } : {}),
         ...(action === COMPOSE_ACTION.LOGS ? { tail_lines: DEFAULT_COMPOSE_LOG_TAIL_LINES } : {}),
         ...(action === COMPOSE_ACTION.DOWN
           ? {
@@ -593,7 +595,8 @@ async function handleStackAction(action: ComposeActionKind): Promise<void> {
       liveServices.value = res.data.services;
     }
     activeTab.value = STUDIO_TAB.LOG;
-    noticeMessage.value = `Compose ${action} finished (${res.data.status}, exit ${res.data.exit_code}, ${res.data.duration_ms}ms).`;
+    const svcScope = serviceName?.trim() ? ` [${serviceName.trim()}]` : '';
+    noticeMessage.value = `Compose ${action}${svcScope} finished (${res.data.status}, exit ${res.data.exit_code}, ${res.data.duration_ms}ms).`;
 
     if (
       action === COMPOSE_ACTION.DOWN &&
@@ -651,8 +654,30 @@ async function handleStackAction(action: ComposeActionKind): Promise<void> {
   }
 }
 
+function handleStreamServiceLogs(serviceName: string): void {
+  const sid = currentStack.value?.id;
+  if (!sid || !serviceName.trim()) return;
+  streamingServiceName.value = serviceName.trim();
+  activeTab.value = STUDIO_TAB.LOG;
+  void serviceLogStream.start({
+    url: buildComposeActionStreamUrl(sid),
+    method: 'POST',
+    body: {
+      action: COMPOSE_ACTION.LOGS,
+      service: serviceName.trim(),
+      tail_lines: DEFAULT_COMPOSE_LOG_TAIL_LINES,
+    },
+  });
+}
+
+function stopServiceLogStream(): void {
+  serviceLogStream.stop();
+}
+
 function handleClose(): void {
   if (isMutating.value) return;
+  serviceLogStream.stop();
+  streamingServiceName.value = null;
   cancelDeployLogFetch();
   reloadController?.abort();
   mutationController?.abort();
@@ -711,9 +736,13 @@ watch(
       liveOutputText.value = null;
       liveOutputTruncated.value = false;
       liveServices.value = [];
+      serviceLogStream.reset();
+      streamingServiceName.value = null;
       window.addEventListener('keydown', onKeydown);
     } else {
       window.removeEventListener('keydown', onKeydown);
+      serviceLogStream.stop();
+      streamingServiceName.value = null;
       cancelStepUpIfWaiting();
       wipeSecretDrafts();
     }
@@ -919,10 +948,17 @@ onUnmounted(() => {
             </span>
           </div>
 
-          <div class="code-editor-shell">
-            <pre ref="gutterRef" class="line-gutter font-mono" aria-hidden="true" data-testid="compose-yaml-gutter">{{ lineNumbersText }}</pre>
-            <textarea v-model="composeYaml" class="code-textarea font-mono" data-testid="compose-yaml-textarea" spellcheck="false" wrap="off" aria-label="Docker Compose YAML editor" :disabled="isMutating" @scroll="syncGutterScroll" />
-          </div>
+          <CodeEditor
+            v-model="composeYaml"
+            :language="CODE_LANGUAGE.YAML"
+            :disabled="isMutating"
+            textarea-test-id="compose-yaml-textarea"
+            gutter-test-id="compose-yaml-gutter"
+            aria-label="Docker Compose YAML editor"
+            min-height="280px"
+            max-height="38vh"
+            @save="handleUpsert(false)"
+          />
 
           <!-- Encrypted .env Vault Section -->
           <section class="vault-card" data-testid="compose-env-vault">
@@ -1039,7 +1075,59 @@ onUnmounted(() => {
               />
               <span class="sub-copy font-mono">{{ svc.status || svc.state }}</span>
               <span v-if="svc.health" class="badge badge-teal font-mono">{{ svc.health }}</span>
+              <button
+                type="button"
+                class="btn btn-secondary btn-xs"
+                :data-testid="`compose-svc-restart-${svc.service}`"
+                :disabled="isMutating"
+                @click="handleStackAction(COMPOSE_ACTION.RESTART, svc.service)"
+              >
+                Restart
+              </button>
+              <button
+                type="button"
+                class="btn btn-ghost btn-xs"
+                :data-testid="`compose-svc-logs-${svc.service}`"
+                :disabled="isMutating"
+                @click="handleStreamServiceLogs(svc.service)"
+              >
+                Logs
+              </button>
             </div>
+          </div>
+
+          <div v-if="streamingServiceName" class="svc-stream-box" data-testid="compose-svc-stream-panel">
+            <div class="log-head">
+              <span class="field-label font-mono">Live Service Logs · {{ streamingServiceName }}</span>
+              <button
+                v-if="serviceLogStream.isStreaming.value"
+                type="button"
+                class="btn btn-danger btn-xs"
+                data-testid="compose-svc-stream-stop-btn"
+                @click="stopServiceLogStream"
+              >
+                Stop Stream
+              </button>
+              <button
+                v-else
+                type="button"
+                class="btn btn-ghost btn-xs"
+                @click="streamingServiceName = null"
+              >
+                Dismiss
+              </button>
+            </div>
+            <LiveStreamTerminal
+              :title="`compose logs ${streamingServiceName}`"
+              :state="serviceLogStream.state.value"
+              :lines="serviceLogStream.lines.value"
+              :evicted-lines="serviceLogStream.evictedLines.value"
+              :auto-scroll="serviceLogStream.autoScroll.value"
+              :error-message="serviceLogStream.errorMessage.value"
+              max-height-class="sm"
+              test-id="compose-svc-live-terminal"
+              @toggle-auto-scroll="serviceLogStream.toggleAutoScroll()"
+            />
           </div>
 
           <pre class="deploy-log-pane font-mono" data-testid="compose-deploy-log-output">{{
@@ -1089,10 +1177,7 @@ onUnmounted(() => {
 .studio-body { display: flex; flex-direction: column; gap: 12px; }
 .grid-two { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .reg-pill { display: inline-flex; align-items: center; gap: 6px; padding: 4px 8px; border-radius: var(--rounded-sm); background-color: var(--surface-1); border: 1px solid var(--color-border-subtle); font-size: 12px; cursor: pointer; }
-.code-editor-shell { display: grid; grid-template-columns: 44px minmax(0, 1fr); border: 1px solid var(--color-border-strong); border-radius: var(--rounded-md); background-color: var(--bg-terminal); overflow: hidden; height: min(320px, 38vh); }
-.line-gutter { margin: 0; padding: 10px 8px; border-right: 1px solid var(--color-border-subtle); background-color: var(--surface-1); color: var(--text-muted); font-size: 12px; line-height: 1.5; text-align: right; overflow: hidden; user-select: none; white-space: pre; }
-.code-textarea { width: 100%; height: 100%; margin: 0; padding: 10px 12px; border: 0; background-color: transparent; color: var(--text-primary); font-size: 12px; line-height: 1.5; resize: none; overflow: auto; }
-.code-textarea:focus { outline: none; }
+.svc-stream-box { display: flex; flex-direction: column; gap: 8px; }
 .vault-card { display: flex; flex-direction: column; gap: 10px; padding: 12px; border-radius: var(--rounded-md); background-color: var(--surface-1); border: 1px solid var(--color-border-subtle); }
 .env-editor-body { display: flex; flex-direction: column; gap: 8px; }
 .env-edit-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr) auto; gap: 8px; align-items: center; }

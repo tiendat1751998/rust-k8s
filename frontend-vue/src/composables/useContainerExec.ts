@@ -3,6 +3,7 @@ import { apiClient, requireWorkspaceId } from '@/api/client';
 import {
   CONTAINER_SHELL_PRESET,
   buildContainerExecWsUrl,
+  isValidContainerExecUser,
   sanitizeStepUpToken,
   shellPresetDisplayCmd,
   type ContainerShellPreset,
@@ -28,6 +29,7 @@ export interface OpenDockerShellTarget {
   containerId: string;
   containerName: string;
   shellPreset?: ContainerShellPreset;
+  user?: string;
   cmd?: string;
   tabId?: string;
 }
@@ -39,6 +41,7 @@ export interface OpenWorkloadExecOptions {
   explicitClusterId?: string | null;
   requireFourEyes?: boolean;
   shellPreset?: ContainerShellPreset;
+  user?: string;
   cmd?: string;
 }
 
@@ -105,19 +108,33 @@ export function useContainerExec() {
     try {
       const wsAtOpen = auth.workspaceId;
       let activePreset = target.shellPreset ?? defaultShellPreset.value;
+      let activeUser = target.user?.trim() ?? '';
+      if (activeUser && !isValidContainerExecUser(activeUser)) {
+        execError.value =
+          'Invalid container exec --user (use user or uid[:gid], max 64 chars, no leading dash).';
+        return false;
+      }
       const label = target.containerName.trim() || rawCid.slice(0, 12);
 
       const buildConn = async (
         presetOverride?: ContainerShellPreset,
+        userOverride?: string,
       ): Promise<ReconnectSessionResult> => {
         const workspaceId = requireWorkspaceId(auth.workspaceId);
         const chosenPreset = presetOverride ?? activePreset;
+        const chosenUser = userOverride !== undefined ? userOverride.trim() : activeUser;
+        if (chosenUser && !isValidContainerExecUser(chosenUser)) {
+          throw new Error(
+            'Invalid container exec --user (use user or uid[:gid], max 64 chars, no leading dash).',
+          );
+        }
         const ticket = await acquireExecTicket(
           rawCid,
           `Open interactive shell on ${label}`,
           wsAtOpen,
         );
         activePreset = chosenPreset;
+        activeUser = chosenUser;
         return {
           wsUrl: buildContainerExecWsUrl({
             workspaceId,
@@ -125,6 +142,7 @@ export function useContainerExec() {
             nodeId: target.nodeId,
             runtime: 'docker',
             shellPreset: chosenPreset,
+            user: chosenUser || undefined,
             cmd: presetOverride ? undefined : target.cmd,
           }),
           ticket,
@@ -141,10 +159,12 @@ export function useContainerExec() {
         ticket: conn.ticket,
         shellCmd: target.cmd?.trim() || shellPresetDisplayCmd(activePreset),
         shellPreset: activePreset,
+        execUser: activeUser,
         defaultTimeoutSecs: EXEC_IDLE_TIMEOUT_SECS,
         idleResetOnActivity: true,
         onReconnect: () => buildConn(),
         onShellChange: (nextPreset) => buildConn(nextPreset),
+        onUserChange: (nextUser) => buildConn(undefined, nextUser),
       });
       return true;
     } catch (err) {
@@ -186,11 +206,18 @@ export function useContainerExec() {
       const wsAtOpen = auth.workspaceId;
       let activePreset: ContainerShellPreset =
         opts.shellPreset ?? (isDocker ? defaultShellPreset.value : CONTAINER_SHELL_PRESET.SH);
+      let activeUser = isDocker ? (opts.user?.trim() ?? '') : '';
+      if (activeUser && !isValidContainerExecUser(activeUser)) {
+        execError.value =
+          'Invalid container exec --user (use user or uid[:gid], max 64 chars, no leading dash).';
+        return false;
+      }
 
       const buildConn = async (
         singleUseApprovalId?: string,
         isReconnect = false,
         presetOverride?: ContainerShellPreset,
+        userOverride?: string,
       ): Promise<ReconnectSessionResult> => {
         if (isReconnect && isKubeSysFourEyes) {
           throw new Error(
@@ -199,12 +226,23 @@ export function useContainerExec() {
         }
         const workspaceId = requireWorkspaceId(auth.workspaceId);
         const chosenPreset = presetOverride ?? activePreset;
+        const chosenUser = isDocker
+          ? userOverride !== undefined
+            ? userOverride.trim()
+            : activeUser
+          : '';
+        if (chosenUser && !isValidContainerExecUser(chosenUser)) {
+          throw new Error(
+            'Invalid container exec --user (use user or uid[:gid], max 64 chars, no leading dash).',
+          );
+        }
         const ticket = await acquireExecTicket(
           execTargetId,
           `Open interactive terminal on ${workload.name}`,
           wsAtOpen,
         );
         activePreset = chosenPreset;
+        activeUser = chosenUser;
 
         const effectiveCmd =
           presetOverride !== undefined
@@ -217,6 +255,7 @@ export function useContainerExec() {
             nodeId: workload.node_id,
             runtime: isK8s ? 'k8s' : 'docker',
             shellPreset: chosenPreset,
+            user: chosenUser || undefined,
             cmd: effectiveCmd,
             namespace: workload.namespace,
             clusterId: clusterAtOpen,
@@ -237,11 +276,17 @@ export function useContainerExec() {
         ticket: conn.ticket,
         shellCmd: isDocker ? shellPresetDisplayCmd(activePreset) : '/bin/sh',
         shellPreset: activePreset,
+        execUser: activeUser,
         defaultTimeoutSecs: EXEC_IDLE_TIMEOUT_SECS,
         idleResetOnActivity: true,
         onReconnect: () => buildConn(undefined, true),
         ...(isDocker
-          ? { onShellChange: (nextPreset: ContainerShellPreset) => buildConn(undefined, false, nextPreset) }
+          ? {
+              onShellChange: (nextPreset: ContainerShellPreset) =>
+                buildConn(undefined, false, nextPreset),
+              onUserChange: (nextUser: string) =>
+                buildConn(undefined, false, undefined, nextUser),
+            }
           : {}),
       });
       return true;

@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed, nextTick, onUnmounted, watch } from 'vue';
+import { computed, nextTick, onUnmounted, ref, watch } from 'vue';
 import { Terminal, type IDisposable, type ITheme } from '@xterm/xterm';
 import { CanvasAddon } from '@xterm/addon-canvas';
 import { FitAddon } from '@xterm/addon-fit';
 import {
   CONTAINER_SHELL_PRESET,
   CONTAINER_SHELL_PRESET_OPTIONS,
+  isValidContainerExecUser,
   type ContainerShellPreset,
 } from '@/api/dockerOps';
 import { useAppStore } from '@/stores/appStore';
@@ -40,6 +41,20 @@ const containerRefs = new Map<string, HTMLElement>();
 const instances = new Map<string, XtermInstanceHandle>();
 
 const activeTab = computed(() => terminalStore.activeTab);
+const userDraft = ref('');
+const userDraftError = computed(() => {
+  const trimmed = userDraft.value.trim();
+  if (!trimmed) return null;
+  return isValidContainerExecUser(trimmed) ? null : 'Invalid --user format';
+});
+
+watch(
+  () => [activeTab.value?.id, activeTab.value?.execUser] as const,
+  ([, execUser]) => {
+    userDraft.value = execUser ?? '';
+  },
+  { immediate: true },
+);
 const isExpanded = computed(
   () => terminalStore.dockMode === 'open' || terminalStore.dockMode === 'maximized',
 );
@@ -190,6 +205,11 @@ function handleShellPresetChange(event: Event): void {
   const val = (event.target as HTMLSelectElement | null)?.value as ContainerShellPreset | undefined;
   if (!val) return;
   void terminalStore.switchTabShell(activeTab.value.id, val);
+}
+
+function handleExecUserApply(): void {
+  if (!activeTab.value || userDraftError.value) return;
+  void terminalStore.switchTabUser(activeTab.value.id, userDraft.value.trim());
 }
 
 watch(
@@ -380,6 +400,31 @@ onUnmounted(() => {
               </option>
             </select>
           </label>
+
+          <form
+            v-if="activeTab.kind === TAB_KIND.EXEC && activeTab.onUserChange"
+            class="dock-user-form"
+            @submit.prevent="handleExecUserApply"
+          >
+            <input
+              v-model="userDraft"
+              type="text"
+              class="input input-sm dock-user-input font-mono"
+              placeholder="--user (Admin)"
+              title="Optional exec --user (e.g. root or 1000:1000 — Admin required for non-default user)"
+              aria-label="Container exec user override"
+              data-testid="dock-exec-user-input"
+              :disabled="activeTab.reconnecting"
+            />
+            <button
+              type="submit"
+              class="btn btn-secondary btn-xs"
+              data-testid="dock-exec-user-apply-btn"
+              :disabled="activeTab.reconnecting || Boolean(userDraftError)"
+            >
+              Apply
+            </button>
+          </form>
 
           <div class="dock-softkeys" role="group" aria-label="Terminal soft keys">
             <button
@@ -653,6 +698,18 @@ onUnmounted(() => {
   min-width: 170px;
   height: 28px;
   padding: 0 8px;
+  font-size: 11px;
+}
+
+.dock-user-form {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.dock-user-input {
+  width: 132px;
+  height: 28px;
   font-size: 11px;
 }
 

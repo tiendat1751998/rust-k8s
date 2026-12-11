@@ -364,6 +364,8 @@ export async function streamPodLogsSse(
     container?: string;
     tailLines?: number;
     follow?: boolean;
+    previous?: boolean;
+    timestamps?: boolean;
   },
   onLine: (line: string) => void,
   signal: AbortSignal,
@@ -380,6 +382,12 @@ export async function streamPodLogsSse(
   if (opts.container?.trim()) {
     params.set('container', opts.container.trim());
   }
+  if (opts.previous) {
+    params.set('previous', 'true');
+  }
+  if (opts.timestamps !== undefined) {
+    params.set('timestamps', opts.timestamps ? 'true' : 'false');
+  }
   const headers = new Headers({
     Accept: 'text/event-stream',
     'X-Workspace-Id': workspaceId,
@@ -388,7 +396,7 @@ export async function streamPodLogsSse(
     headers.set('Authorization', `Bearer ${auth.accessToken}`);
   }
   const url = `/api/v1/workloads/k8s/pods/${encodeURIComponent(opts.namespace)}/${encodeURIComponent(opts.pod)}/logs?${params.toString()}`;
-  const resp = await fetch(url, { method: 'GET', headers, signal, credentials: 'same-origin' });
+  const resp = await fetch(url, { method: 'GET', headers, signal, credentials: 'include' });
   if (!resp.ok || !resp.body) {
     throw new Error(`Pod log stream failed (${resp.status})`);
   }

@@ -1,5 +1,6 @@
 import { apiClient, type ApiEnvelope } from '@/api/client';
 import { isSoloDirectConfirmationToken } from '@/api/governance';
+import { sha256HexBytes } from '@/api/hostFiles';
 import { normalizeSortedRegistryIds, type DockerStackDto } from '@/api/workloads';
 import { buildWsUrl } from '@/utils/format';
 
@@ -44,6 +45,7 @@ export const COMPOSE_ACTION = {
   DOWN: 'down',
   PS: 'ps',
   LOGS: 'logs',
+  RESTART: 'restart',
 } as const;
 export type ComposeActionKind = (typeof COMPOSE_ACTION)[keyof typeof COMPOSE_ACTION];
 
@@ -99,6 +101,12 @@ export const DEFAULT_CONTAINER_STOP_TIMEOUT_SECS = 10;
 export const MAX_CONTAINER_STOP_TIMEOUT_SECS = 120;
 export const DEFAULT_COMPOSE_LOG_TAIL_LINES = 200;
 export const MAX_COMPOSE_LOG_TAIL_LINES = 1000;
+export const MIN_RECREATE_MEMORY_MB = 64;
+export const MAX_RECREATE_MEMORY_MB = 65_536;
+export const MIN_RECREATE_CPU_MILLICORES = 100;
+export const MAX_RECREATE_CPU_MILLICORES = 64_000;
+export const PRIVILEGED_PORT_THRESHOLD = 1024;
+export const MAX_CONTAINER_EXEC_USER_LEN = 64;
 
 export interface ContainerPortBinding {
   host_ip?: string;
@@ -159,6 +167,74 @@ export interface RecreateContainerRequest {
   stop_timeout_secs?: number;
   registry_id?: string | null;
   allow_bind_mounts?: boolean;
+  allow_existing_volumes?: boolean;
+  env_overrides?: ContainerEnvSecretInput[] | null;
+  port_bindings?: ContainerPortBinding[] | null;
+  allow_privileged_ports?: boolean;
+  restart_policy?: DockerRestartPolicy | null;
+  memory_mb?: number | null;
+  cpu_millicores?: number | null;
+}
+
+export interface ContainerLiveStatsDto {
+  container_id: string;
+  name: string;
+  image: string;
+  state: string;
+  cpu_pct: number;
+  mem_usage_bytes: number;
+  mem_limit_bytes: number;
+  net_rx_bytes: number;
+  net_tx_bytes: number;
+  block_read_bytes: number;
+  block_write_bytes: number;
+  pids: number;
+}
+
+export interface DockerContainerPauseResult {
+  container_id: string;
+  status: string;
+}
+
+export interface DockerVolumeUsageDto {
+  name: string;
+  driver: string;
+  mountpoint: string;
+  size_bytes?: number | null;
+  ref_count: number;
+  used_by_containers: string[];
+  labels: Record<string, string>;
+}
+
+export interface DockerNetworkIpamPoolDto {
+  subnet?: string | null;
+  gateway?: string | null;
+  ip_range?: string | null;
+}
+
+export interface DockerNetworkEndpointDto {
+  container_id: string;
+  container_name: string;
+  ipv4_address?: string | null;
+  ipv6_address?: string | null;
+  mac_address?: string | null;
+}
+
+export interface DockerNetworkDetailDto {
+  id: string;
+  name: string;
+  driver: string;
+  scope: string;
+  internal: boolean;
+  attachable: boolean;
+  enable_ipv6: boolean;
+  created_at?: string | null;
+  ipam_driver?: string | null;
+  ipam_pools: DockerNetworkIpamPoolDto[];
+  endpoints: DockerNetworkEndpointDto[];
+  options: Record<string, string>;
+  labels: Record<string, string>;
+  endpoints_truncated?: boolean;
 }
 
 export interface RecreateContainerResult {
@@ -261,7 +337,17 @@ export interface ContainerExecWsUrlOptions {
   namespace?: string | null;
   clusterId?: string | null;
   container?: string | null;
+  user?: string | null;
   approvalRequestId?: string | null;
+}
+
+const CONTAINER_EXEC_USER_RE = /^[A-Za-z0-9_.-]+(:[A-Za-z0-9_.-]+)?$/;
+
+export function isValidContainerExecUser(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > MAX_CONTAINER_EXEC_USER_LEN) return false;
+  if (trimmed.startsWith('-') || trimmed.includes('..')) return false;
+  return CONTAINER_EXEC_USER_RE.test(trimmed);
 }
 
 /**
@@ -297,6 +383,7 @@ export function buildContainerExecWsUrl(opts: ContainerExecWsUrlOptions): string
   if (opts.namespace?.trim()) params.set('namespace', opts.namespace.trim());
   if (opts.clusterId?.trim()) params.set('cluster_id', opts.clusterId.trim());
   if (opts.container?.trim()) params.set('container', opts.container.trim());
+  if (opts.user?.trim()) params.set('user', opts.user.trim());
   if (opts.approvalRequestId?.trim()) {
     params.set('approval_request_id', opts.approvalRequestId.trim());
   }
@@ -363,6 +450,30 @@ export function buildCreateContainerBindApprovalPayload(
   };
 }
 
+const utf8CompareEncoder = new TextEncoder();
+
+function compareUtf8Bytes(a: string, b: string): number {
+  const ab = utf8CompareEncoder.encode(a);
+  const bb = utf8CompareEncoder.encode(b);
+  const len = Math.min(ab.length, bb.length);
+  for (let i = 0; i < len; i += 1) {
+    if (ab[i] !== bb[i]) return ab[i] - bb[i];
+  }
+  return ab.length - bb.length;
+}
+
+export async function computeEnvOverridesSha256(
+  envOverrides: ContainerEnvSecretInput[],
+): Promise<string | null> {
+  const clean = envOverrides
+    .map((e) => ({ key: e.key.trim(), value: e.value }))
+    .filter((e) => e.key.length > 0);
+  if (clean.length === 0) return null;
+  clean.sort((a, b) => compareUtf8Bytes(a.key, b.key) || compareUtf8Bytes(a.value, b.value));
+  const lines = clean.map((e) => `${e.key}=${e.value}\n`);
+  return sha256HexBytes(lines.join(''));
+}
+
 export function buildRecreateContainerBindApprovalPayload(opts: {
   nodeId: string;
   containerId: string;
@@ -371,8 +482,16 @@ export function buildRecreateContainerBindApprovalPayload(opts: {
   stopTimeoutSecs: number;
   registryId?: string | null;
   allowBindMounts: boolean;
+  allowExistingVolumes?: boolean;
+  allowPrivilegedPorts?: boolean;
+  envOverrideKeys?: string[];
+  envOverridesSha256?: string | null;
+  portBindings?: ContainerPortBinding[] | null;
+  restartPolicy?: DockerRestartPolicy | null;
+  memoryMb?: number | null;
+  cpuMillicores?: number | null;
 }): Record<string, unknown> {
-  return {
+  const payload: Record<string, unknown> = {
     node_id: opts.nodeId,
     container_id: opts.containerId,
     new_image: opts.newImage?.trim() || null,
@@ -381,6 +500,45 @@ export function buildRecreateContainerBindApprovalPayload(opts: {
     registry_id: opts.registryId || null,
     allow_bind_mounts: opts.allowBindMounts,
   };
+  if (opts.allowExistingVolumes) {
+    payload.allow_existing_volumes = true;
+  }
+  if (opts.allowPrivilegedPorts) {
+    payload.allow_privileged_ports = true;
+  }
+  const envKeys = (opts.envOverrideKeys ?? [])
+    .map((k) => k.trim())
+    .filter(Boolean);
+  if (envKeys.length > 0) {
+    payload.env_override_keys = envKeys;
+    if (opts.envOverridesSha256?.trim()) {
+      payload.env_overrides_sha256 = opts.envOverridesSha256.trim();
+    }
+  }
+  if (opts.portBindings && opts.portBindings.length > 0) {
+    payload.port_bindings = opts.portBindings.map((p) => ({
+      ...(p.host_ip?.trim() ? { host_ip: p.host_ip.trim() } : {}),
+      ...(p.host_port !== undefined ? { host_port: p.host_port } : {}),
+      container_port: p.container_port,
+      protocol: p.protocol ?? DOCKER_PORT_PROTOCOL.TCP,
+    }));
+  }
+  if (opts.restartPolicy) {
+    payload.restart_policy = opts.restartPolicy;
+  }
+  if (typeof opts.memoryMb === 'number' && Number.isFinite(opts.memoryMb)) {
+    payload.memory_mb = Math.max(
+      MIN_RECREATE_MEMORY_MB,
+      Math.min(MAX_RECREATE_MEMORY_MB, Math.round(opts.memoryMb)),
+    );
+  }
+  if (typeof opts.cpuMillicores === 'number' && Number.isFinite(opts.cpuMillicores)) {
+    payload.cpu_millicores = Math.max(
+      MIN_RECREATE_CPU_MILLICORES,
+      Math.min(MAX_RECREATE_CPU_MILLICORES, Math.round(opts.cpuMillicores)),
+    );
+  }
+  return payload;
 }
 
 export function buildComposeDownVolumesApprovalPayload(opts: {
@@ -551,8 +709,56 @@ export async function recreateDockerContainer(
     ),
     ...(payload.registry_id ? { registry_id: payload.registry_id } : {}),
     allow_bind_mounts: Boolean(payload.allow_bind_mounts),
+    ...(payload.allow_existing_volumes ? { allow_existing_volumes: true } : {}),
+    ...(payload.env_overrides && payload.env_overrides.length > 0
+      ? {
+          env_overrides: payload.env_overrides.map((e) => ({
+            key: e.key.trim(),
+            value: e.value,
+          })),
+        }
+      : {}),
+    ...(payload.port_bindings && payload.port_bindings.length > 0
+      ? {
+          port_bindings: payload.port_bindings.map((p) => ({
+            ...(p.host_ip?.trim() ? { host_ip: p.host_ip.trim() } : {}),
+            ...(p.host_port !== undefined ? { host_port: p.host_port } : {}),
+            container_port: p.container_port,
+            protocol: p.protocol ?? DOCKER_PORT_PROTOCOL.TCP,
+          })),
+        }
+      : {}),
+    ...(payload.allow_privileged_ports ? { allow_privileged_ports: true } : {}),
+    ...(payload.restart_policy ? { restart_policy: payload.restart_policy } : {}),
+    ...(typeof payload.memory_mb === 'number' && Number.isFinite(payload.memory_mb)
+      ? {
+          memory_mb: Math.max(
+            MIN_RECREATE_MEMORY_MB,
+            Math.min(MAX_RECREATE_MEMORY_MB, Math.round(payload.memory_mb)),
+          ),
+        }
+      : {}),
+    ...(typeof payload.cpu_millicores === 'number' && Number.isFinite(payload.cpu_millicores)
+      ? {
+          cpu_millicores: Math.max(
+            MIN_RECREATE_CPU_MILLICORES,
+            Math.min(MAX_RECREATE_CPU_MILLICORES, Math.round(payload.cpu_millicores)),
+          ),
+        }
+      : {}),
   };
 
+  const hasPrivilegedPort = Boolean(
+    body.port_bindings?.some(
+      (p) => typeof p.host_port === 'number' && p.host_port > 0 && p.host_port < PRIVILEGED_PORT_THRESHOLD,
+    ),
+  );
+  const requirePrivilegedRecreate = Boolean(
+    body.allow_bind_mounts ||
+      body.allow_existing_volumes ||
+      body.allow_privileged_ports ||
+      hasPrivilegedPort,
+  );
   const cleanStepUp = sanitizeStepUpToken(stepUpToken);
   const stepUpTargetId =
     cleanId.includes(':') || !payload.node_id?.trim()
@@ -568,11 +774,11 @@ export async function recreateDockerContainer(
       ...(opts.approvalRequestId?.trim()
         ? { approvalRequestId: opts.approvalRequestId.trim() }
         : {}),
-      ...(body.allow_bind_mounts
+      ...(requirePrivilegedRecreate
         ? {
             stepUpAction: ACTION_DOCKER_CONTAINER_BIND_MOUNT,
             stepUpTargetId,
-            stepUpSummary: `Recreate Container with Bind Mounts (${stepUpTargetId})`,
+            stepUpSummary: `Privileged Container Recreate (${stepUpTargetId})`,
           }
         : {}),
     },
@@ -680,5 +886,117 @@ export async function getComposeDeployLog(
   return apiClient.request<ComposeDeployLogDto>(
     `/api/v1/workloads/docker/stacks/${encodeURIComponent(stackId.trim())}/deploy-log`,
     { method: 'GET', signal: params.signal },
+  );
+}
+
+export function buildDockerContainerLogsStreamUrl(
+  containerId: string,
+  opts: {
+    nodeId?: string | null;
+    tail?: number;
+    timestamps?: boolean;
+    follow?: boolean;
+  } = {},
+): string {
+  const params = new URLSearchParams({
+    tail: String(Math.max(1, Math.min(2000, Math.round(opts.tail ?? 200)))),
+    timestamps: String(opts.timestamps ?? true),
+    follow: String(opts.follow ?? true),
+  });
+  if (opts.nodeId?.trim()) {
+    params.set('node_id', opts.nodeId.trim());
+  }
+  return `/api/v1/workloads/docker/containers/${encodeURIComponent(containerId.trim())}/logs/stream?${params.toString()}`;
+}
+
+export function buildComposeActionStreamUrl(stackId: string): string {
+  return `/api/v1/workloads/docker/compose/${encodeURIComponent(stackId.trim())}/stream`;
+}
+
+export async function fetchDockerContainerStats(
+  containerId: string,
+  nodeId?: string | null,
+  signal?: AbortSignal,
+): Promise<ApiEnvelope<ContainerLiveStatsDto>> {
+  const params = new URLSearchParams();
+  if (nodeId?.trim()) params.set('node_id', nodeId.trim());
+  const qs = params.toString();
+  const res = await apiClient.request<
+    ContainerLiveStatsDto | { containers?: ContainerLiveStatsDto[] }
+  >(
+    `/api/v1/workloads/docker/containers/${encodeURIComponent(containerId.trim())}/stats${qs ? `?${qs}` : ''}`,
+    { method: 'GET', signal },
+  );
+  const raw = res.data;
+  if (raw && 'containers' in raw && Array.isArray(raw.containers) && raw.containers.length > 0) {
+    return { ...res, data: raw.containers[0] };
+  }
+  return res as ApiEnvelope<ContainerLiveStatsDto>;
+}
+
+export async function pauseDockerContainer(
+  containerId: string,
+  nodeId?: string | null,
+  signal?: AbortSignal,
+): Promise<ApiEnvelope<DockerContainerPauseResult>> {
+  const params = new URLSearchParams();
+  if (nodeId?.trim()) params.set('node_id', nodeId.trim());
+  const qs = params.toString();
+  return apiClient.request<DockerContainerPauseResult>(
+    `/api/v1/workloads/docker/containers/${encodeURIComponent(containerId.trim())}/pause${qs ? `?${qs}` : ''}`,
+    { method: 'POST', signal },
+  );
+}
+
+export async function unpauseDockerContainer(
+  containerId: string,
+  nodeId?: string | null,
+  signal?: AbortSignal,
+): Promise<ApiEnvelope<DockerContainerPauseResult>> {
+  const params = new URLSearchParams();
+  if (nodeId?.trim()) params.set('node_id', nodeId.trim());
+  const qs = params.toString();
+  return apiClient.request<DockerContainerPauseResult>(
+    `/api/v1/workloads/docker/containers/${encodeURIComponent(containerId.trim())}/unpause${qs ? `?${qs}` : ''}`,
+    { method: 'POST', signal },
+  );
+}
+
+export async function inspectDockerVolumeUsage(
+  volumeName: string,
+  nodeId?: string | null,
+  signal?: AbortSignal,
+): Promise<ApiEnvelope<DockerVolumeUsageDto>> {
+  const params = new URLSearchParams();
+  if (nodeId?.trim()) params.set('node_id', nodeId.trim());
+  const qs = params.toString();
+  const res = await apiClient.request<
+    DockerVolumeUsageDto | { volume?: DockerVolumeUsageDto; volumes?: DockerVolumeUsageDto[] }
+  >(
+    `/api/v1/workloads/docker/volumes/${encodeURIComponent(volumeName.trim())}/usage${qs ? `?${qs}` : ''}`,
+    { method: 'GET', signal },
+  );
+  const raw = res.data;
+  if (raw && 'volume' in raw && raw.volume) {
+    return { ...res, data: raw.volume };
+  }
+  if (raw && 'volumes' in raw && Array.isArray(raw.volumes) && raw.volumes.length > 0) {
+    const exact = raw.volumes.find((v) => v.name === volumeName.trim()) ?? raw.volumes[0];
+    return { ...res, data: exact };
+  }
+  return res as ApiEnvelope<DockerVolumeUsageDto>;
+}
+
+export async function inspectDockerNetworkDetail(
+  idOrName: string,
+  nodeId?: string | null,
+  signal?: AbortSignal,
+): Promise<ApiEnvelope<DockerNetworkDetailDto>> {
+  const params = new URLSearchParams();
+  if (nodeId?.trim()) params.set('node_id', nodeId.trim());
+  const qs = params.toString();
+  return apiClient.request<DockerNetworkDetailDto>(
+    `/api/v1/workloads/docker/networks/${encodeURIComponent(idOrName.trim())}/detail${qs ? `?${qs}` : ''}`,
+    { method: 'GET', signal },
   );
 }

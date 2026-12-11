@@ -24,6 +24,8 @@ import EmptyState from '@/components/common/EmptyState.vue';
 import OperationalTable, { type TableColumn } from '@/components/common/OperationalTable.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
+import DockerVolumeUsageDrawer from '@/components/workloads/DockerVolumeUsageDrawer.vue';
+import DockerNetworkDetailDrawer from '@/components/workloads/DockerNetworkDetailDrawer.vue';
 import { formatBytes, formatRelativeTime, isAbortError, truncateDigest } from '@/utils/format';
 import { MODAL_SELECT_UI, PAGE_SELECT_UI } from '@/utils/selectUi';
 
@@ -98,6 +100,13 @@ const createError = ref<string | null>(null);
 
 const pendingAction = ref<DestructiveAction | null>(null);
 const forceRemove = ref(false);
+const inspectingVolumeName = ref<string | null>(null);
+const inspectingNetwork = ref<{ id: string; name: string } | null>(null);
+
+const selectedNodeLabel = computed(() => {
+  const host = props.dockerNodes.find((n) => n.id === selectedNodeId.value);
+  return host?.hostname ?? selectedNodeId.value;
+});
 const approvalRequestId = ref('');
 const actionSubmitting = ref(false);
 const actionError = ref<string | null>(null);
@@ -646,15 +655,25 @@ defineExpose({
           {{ formatRelativeTime(asVolume(row).created_at) }}
         </template>
         <template #cell-actions="{ row }">
-          <button
-            v-if="isAdmin"
-            type="button"
-            class="btn btn-danger btn-xs"
-            :data-testid="`volume-delete-${asVolume(row).name}`"
-            @click="openConfirmAction({ kind: 'delete_volume', name: asVolume(row).name })"
-          >
-            Delete
-          </button>
+          <div class="row-actions">
+            <button
+              type="button"
+              class="btn btn-secondary btn-xs"
+              :data-testid="`volume-usage-${asVolume(row).name}`"
+              @click="inspectingVolumeName = asVolume(row).name"
+            >
+              Usage
+            </button>
+            <button
+              v-if="isAdmin"
+              type="button"
+              class="btn btn-danger btn-xs"
+              :data-testid="`volume-delete-${asVolume(row).name}`"
+              @click="openConfirmAction({ kind: 'delete_volume', name: asVolume(row).name })"
+            >
+              Delete
+            </button>
+          </div>
         </template>
 
         <template #mobile-card="{ row }">
@@ -664,6 +683,13 @@ defineExpose({
           </div>
           <div class="helper-copy font-mono truncate">{{ asVolume(row).mountpoint }}</div>
           <div class="row-actions mobile-actions">
+            <button
+              type="button"
+              class="btn btn-secondary btn-xs"
+              @click="inspectingVolumeName = asVolume(row).name"
+            >
+              Usage
+            </button>
             <button
               v-if="isAdmin"
               type="button"
@@ -717,21 +743,31 @@ defineExpose({
           </div>
         </template>
         <template #cell-actions="{ row }">
-          <button
-            v-if="isOperatorOrHigher"
-            type="button"
-            class="btn btn-danger btn-xs"
-            :data-testid="`network-delete-${asNetwork(row).name}`"
-            :disabled="isReservedNetworkName(asNetwork(row).name)"
-            :title="
-              isReservedNetworkName(asNetwork(row).name)
-                ? 'Built-in Docker networks (bridge/host/none) cannot be deleted'
-                : 'Delete network'
-            "
-            @click="openConfirmAction({ kind: 'delete_network', id: asNetwork(row).id, name: asNetwork(row).name })"
-          >
-            Delete
-          </button>
+          <div class="row-actions">
+            <button
+              type="button"
+              class="btn btn-secondary btn-xs"
+              :data-testid="`network-detail-${asNetwork(row).name}`"
+              @click="inspectingNetwork = { id: asNetwork(row).id, name: asNetwork(row).name }"
+            >
+              Detail
+            </button>
+            <button
+              v-if="isOperatorOrHigher"
+              type="button"
+              class="btn btn-danger btn-xs"
+              :data-testid="`network-delete-${asNetwork(row).name}`"
+              :disabled="isReservedNetworkName(asNetwork(row).name)"
+              :title="
+                isReservedNetworkName(asNetwork(row).name)
+                  ? 'Built-in Docker networks (bridge/host/none) cannot be deleted'
+                  : 'Delete network'
+              "
+              @click="openConfirmAction({ kind: 'delete_network', id: asNetwork(row).id, name: asNetwork(row).name })"
+            >
+              Delete
+            </button>
+          </div>
         </template>
 
         <template #mobile-card="{ row }">
@@ -745,6 +781,13 @@ defineExpose({
           </div>
           <div class="row-actions mobile-actions">
             <button
+              type="button"
+              class="btn btn-secondary btn-xs"
+              @click="inspectingNetwork = { id: asNetwork(row).id, name: asNetwork(row).name }"
+            >
+              Detail
+            </button>
+            <button
               v-if="isOperatorOrHigher"
               type="button"
               class="btn btn-danger btn-xs"
@@ -757,6 +800,23 @@ defineExpose({
         </template>
       </OperationalTable>
     </template>
+
+    <DockerVolumeUsageDrawer
+      :open="Boolean(inspectingVolumeName)"
+      :volume-name="inspectingVolumeName ?? ''"
+      :node-id="selectedNodeId"
+      :node-label="selectedNodeLabel"
+      @close="inspectingVolumeName = null"
+    />
+
+    <DockerNetworkDetailDrawer
+      :open="Boolean(inspectingNetwork)"
+      :network-id-or-name="inspectingNetwork?.id ?? ''"
+      :network-name="inspectingNetwork?.name"
+      :node-id="selectedNodeId"
+      :node-label="selectedNodeLabel"
+      @close="inspectingNetwork = null"
+    />
 
     <!-- Create Volume Modal -->
     <Teleport to="body">

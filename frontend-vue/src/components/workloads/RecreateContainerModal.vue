@@ -8,10 +8,22 @@ import {
 import {
   ACTION_DOCKER_CONTAINER_BIND_MOUNT,
   DEFAULT_CONTAINER_STOP_TIMEOUT_SECS,
+  DOCKER_PORT_PROTOCOL,
+  DOCKER_RESTART_POLICY,
   MAX_CONTAINER_STOP_TIMEOUT_SECS,
+  MAX_RECREATE_CPU_MILLICORES,
+  MAX_RECREATE_MEMORY_MB,
+  MIN_RECREATE_CPU_MILLICORES,
+  MIN_RECREATE_MEMORY_MB,
+  PRIVILEGED_PORT_THRESHOLD,
   buildRecreateContainerBindApprovalPayload,
+  computeEnvOverridesSha256,
   extractRecreateResultFromDetails,
   recreateDockerContainer,
+  type ContainerEnvSecretInput,
+  type ContainerPortBinding,
+  type DockerPortProtocol,
+  type DockerRestartPolicy,
   type RecreateContainerResult,
 } from '@/api/dockerOps';
 import type { ContainerRegistryDto } from '@/api/registries';
@@ -56,11 +68,70 @@ const pullImage = ref(true);
 const stopTimeoutSecs = ref(String(DEFAULT_CONTAINER_STOP_TIMEOUT_SECS));
 const registryId = ref('');
 const allowBindMounts = ref(false);
+const allowExistingVolumes = ref(false);
+const restartPolicy = ref<DockerRestartPolicy | ''>('');
+const memoryMbInput = ref('');
+const cpuMillicoresInput = ref('');
+const envOverrides = ref<Array<{ key: string; value: string }>>([]);
+const envOverridesSha256 = ref<string | null>(null);
+const portBindings = ref<
+  Array<{ hostIp: string; hostPort: string; containerPort: string; protocol: DockerPortProtocol }>
+>([]);
+const allowPrivilegedPorts = ref(false);
 const approvalRequestId = ref('');
 const serverRequiresFourEyes = ref(false);
 const submitting = ref(false);
 const errorMessage = ref<string | null>(null);
 const resultSummary = ref<RecreateContainerResult | null>(null);
+
+const hasPrivilegedPort = computed(() =>
+  portBindings.value.some((row) => {
+    const parsed = Number.parseInt(String(row.hostPort ?? '').trim(), 10);
+    return Number.isInteger(parsed) && parsed > 0 && parsed < PRIVILEGED_PORT_THRESHOLD;
+  }),
+);
+
+const requirePrivilegedRecreate = computed(
+  () =>
+    allowBindMounts.value ||
+    allowExistingVolumes.value ||
+    allowPrivilegedPorts.value ||
+    hasPrivilegedPort.value,
+);
+
+let envShaEpoch = 0;
+
+async function refreshEnvOverridesSha(): Promise<void> {
+  const myEpoch = ++envShaEpoch;
+  const clean: ContainerEnvSecretInput[] = envOverrides.value
+    .map((r) => ({ key: String(r.key ?? '').trim(), value: r.value }))
+    .filter((r) => r.key.length > 0);
+  const digest = await computeEnvOverridesSha256(clean);
+  if (myEpoch === envShaEpoch) {
+    envOverridesSha256.value = digest;
+  }
+}
+
+function addEnvOverride(): void {
+  envOverrides.value.push({ key: '', value: '' });
+}
+
+function removeEnvOverride(index: number): void {
+  envOverrides.value.splice(index, 1);
+}
+
+function addPortBinding(): void {
+  portBindings.value.push({
+    hostIp: '',
+    hostPort: '',
+    containerPort: '',
+    protocol: DOCKER_PORT_PROTOCOL.TCP,
+  });
+}
+
+function removePortBinding(index: number): void {
+  portBindings.value.splice(index, 1);
+}
 
 let controller: AbortController | null = null;
 let awaitingStepUp = false;
@@ -70,7 +141,7 @@ const compositeId = computed(() =>
   props.workload ? dockerCompositeContainerId(props.workload) : '',
 );
 const showFourEyes = computed(
-  () => allowBindMounts.value && (props.requireFourEyes || serverRequiresFourEyes.value),
+  () => requirePrivilegedRecreate.value && (props.requireFourEyes || serverRequiresFourEyes.value),
 );
 
 const parsedTimeoutSecs = computed(() => {
@@ -79,8 +150,39 @@ const parsedTimeoutSecs = computed(() => {
   return Math.max(1, Math.min(MAX_CONTAINER_STOP_TIMEOUT_SECS, parsed));
 });
 
+const parsedPortsForApproval = computed<ContainerPortBinding[]>(() => {
+  const out: ContainerPortBinding[] = [];
+  for (const row of portBindings.value) {
+    const hostIpRaw = String(row.hostIp ?? '').trim();
+    const hPortRaw = String(row.hostPort ?? '').trim();
+    const cPortRaw = String(row.containerPort ?? '').trim();
+    if (!hPortRaw && !cPortRaw && !hostIpRaw) continue;
+    const cPort = Number.parseInt(cPortRaw, 10);
+    if (!Number.isInteger(cPort) || cPort < 1 || cPort > 65535) continue;
+    let hPort: number | undefined;
+    if (hPortRaw) {
+      const parsed = Number.parseInt(hPortRaw, 10);
+      if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535) hPort = parsed;
+    }
+    out.push({
+      ...(hostIpRaw ? { host_ip: hostIpRaw } : {}),
+      ...(hPort !== undefined ? { host_port: hPort } : {}),
+      container_port: cPort,
+      protocol: row.protocol,
+    });
+  }
+  return out;
+});
+
 const approvalPayload = computed<Record<string, unknown> | null>(() => {
-  if (!props.workload || !allowBindMounts.value) return null;
+  if (!props.workload || !requirePrivilegedRecreate.value) return null;
+  if (hasPrivilegedPort.value && !allowPrivilegedPorts.value) return null;
+  const envKeys = envOverrides.value.map((r) => String(r.key ?? '').trim()).filter(Boolean);
+  if (envKeys.length > 0 && !envOverridesSha256.value) return null;
+  const memRaw = String(memoryMbInput.value ?? '').trim();
+  const memParsed = memRaw !== '' ? Number.parseInt(memRaw, 10) : NaN;
+  const cpuRaw = String(cpuMillicoresInput.value ?? '').trim();
+  const cpuParsed = cpuRaw !== '' ? Number.parseInt(cpuRaw, 10) : NaN;
   return buildRecreateContainerBindApprovalPayload({
     nodeId: props.workload.node_id ?? '',
     containerId: rawContainerId.value,
@@ -88,7 +190,15 @@ const approvalPayload = computed<Record<string, unknown> | null>(() => {
     pullImage: pullImage.value,
     stopTimeoutSecs: parsedTimeoutSecs.value,
     registryId: registryId.value || null,
-    allowBindMounts: true,
+    allowBindMounts: allowBindMounts.value,
+    allowExistingVolumes: allowExistingVolumes.value,
+    allowPrivilegedPorts: allowPrivilegedPorts.value,
+    envOverrideKeys: envKeys,
+    envOverridesSha256: envOverridesSha256.value,
+    portBindings: parsedPortsForApproval.value.length > 0 ? parsedPortsForApproval.value : null,
+    restartPolicy: restartPolicy.value || null,
+    memoryMb: Number.isInteger(memParsed) ? memParsed : null,
+    cpuMillicores: Number.isInteger(cpuParsed) ? cpuParsed : null,
   });
 });
 
@@ -101,11 +211,78 @@ function cancelStepUpIfWaiting(): void {
 
 async function handleSubmit(): Promise<void> {
   if (!props.workload || submitting.value) return;
-  if (allowBindMounts.value && !auth.isAdmin) {
-    errorMessage.value = 'Admin role is required to recreate containers with host bind mounts.';
+  if (requirePrivilegedRecreate.value && !auth.isAdmin) {
+    errorMessage.value =
+      'Admin role is required for privileged container recreate (bind mounts, existing volumes, or privileged ports <1024).';
     return;
   }
-  const approvalErr = allowBindMounts.value
+  if (hasPrivilegedPort.value && !allowPrivilegedPorts.value) {
+    errorMessage.value = `Binding host ports below ${PRIVILEGED_PORT_THRESHOLD} requires enabling "Allow privileged host ports (<1024)" (Admin required).`;
+    return;
+  }
+
+  let parsedMemoryMb: number | null = null;
+  const memRaw = String(memoryMbInput.value ?? '').trim();
+  if (memRaw !== '') {
+    const n = Number.parseInt(memRaw, 10);
+    if (!Number.isInteger(n) || n < MIN_RECREATE_MEMORY_MB || n > MAX_RECREATE_MEMORY_MB) {
+      errorMessage.value = `Memory limit must be between ${MIN_RECREATE_MEMORY_MB} and ${MAX_RECREATE_MEMORY_MB} MiB.`;
+      return;
+    }
+    parsedMemoryMb = n;
+  }
+
+  let parsedCpuMillicores: number | null = null;
+  const cpuRaw = String(cpuMillicoresInput.value ?? '').trim();
+  if (cpuRaw !== '') {
+    const n = Number.parseInt(cpuRaw, 10);
+    if (!Number.isInteger(n) || n < MIN_RECREATE_CPU_MILLICORES || n > MAX_RECREATE_CPU_MILLICORES) {
+      errorMessage.value = `CPU limit must be between ${MIN_RECREATE_CPU_MILLICORES} and ${MAX_RECREATE_CPU_MILLICORES} millicores.`;
+      return;
+    }
+    parsedCpuMillicores = n;
+  }
+
+  const parsedEnvOverrides: ContainerEnvSecretInput[] = [];
+  for (const row of envOverrides.value) {
+    const key = String(row.key ?? '').trim();
+    if (!key && !row.value) continue;
+    if (!key) {
+      errorMessage.value = 'Environment override variable name cannot be empty.';
+      return;
+    }
+    parsedEnvOverrides.push({ key, value: row.value });
+  }
+
+  const parsedPorts: ContainerPortBinding[] = [];
+  for (const row of portBindings.value) {
+    const hostIpRaw = String(row.hostIp ?? '').trim();
+    const hPortRaw = String(row.hostPort ?? '').trim();
+    const cPortRaw = String(row.containerPort ?? '').trim();
+    if (!hPortRaw && !cPortRaw && !hostIpRaw) continue;
+    const cPort = Number.parseInt(cPortRaw, 10);
+    if (!Number.isInteger(cPort) || cPort < 1 || cPort > 65535) {
+      errorMessage.value = 'Container port must be an integer between 1 and 65535.';
+      return;
+    }
+    let hPort: number | undefined;
+    if (hPortRaw) {
+      const parsed = Number.parseInt(hPortRaw, 10);
+      if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
+        errorMessage.value = 'Host port must be an integer between 1 and 65535.';
+        return;
+      }
+      hPort = parsed;
+    }
+    parsedPorts.push({
+      ...(hostIpRaw ? { host_ip: hostIpRaw } : {}),
+      ...(hPort !== undefined ? { host_port: hPort } : {}),
+      container_port: cPort,
+      protocol: row.protocol,
+    });
+  }
+
+  const approvalErr = requirePrivilegedRecreate.value
     ? validateOptionalApprovalUuid(approvalRequestId.value)
     : null;
   if (approvalErr) {
@@ -122,11 +299,11 @@ async function handleSubmit(): Promise<void> {
 
   try {
     let stepUpToken: string | undefined;
-    if (allowBindMounts.value && !auth.canUseSoloStepUp) {
+    if (requirePrivilegedRecreate.value && !auth.canUseSoloStepUp) {
       awaitingStepUp = true;
       try {
         const tok = await app.requestStepUp({
-          actionSummary: `Recreate Container with Bind Mounts (${props.workload.name})`,
+          actionSummary: `Privileged Container Recreate (${props.workload.name})`,
           resourceId: compositeId.value,
           action: ACTION_DOCKER_CONTAINER_BIND_MOUNT,
           targetId: compositeId.value,
@@ -146,10 +323,17 @@ async function handleSubmit(): Promise<void> {
         stop_timeout_secs: parsedTimeoutSecs.value,
         registry_id: registryId.value || null,
         allow_bind_mounts: allowBindMounts.value,
+        ...(allowExistingVolumes.value ? { allow_existing_volumes: true } : {}),
+        ...(parsedEnvOverrides.length > 0 ? { env_overrides: parsedEnvOverrides } : {}),
+        ...(parsedPorts.length > 0 ? { port_bindings: parsedPorts } : {}),
+        ...(allowPrivilegedPorts.value ? { allow_privileged_ports: true } : {}),
+        ...(restartPolicy.value ? { restart_policy: restartPolicy.value } : {}),
+        ...(parsedMemoryMb !== null ? { memory_mb: parsedMemoryMb } : {}),
+        ...(parsedCpuMillicores !== null ? { cpu_millicores: parsedCpuMillicores } : {}),
       },
       stepUpToken,
       {
-        approvalRequestId: allowBindMounts.value
+        approvalRequestId: requirePrivilegedRecreate.value
           ? approvalRequestId.value.trim() || undefined
           : undefined,
         signal: ctrl.signal,
@@ -193,6 +377,14 @@ function onKeydown(event: KeyboardEvent): void {
 }
 
 watch(
+  envOverrides,
+  () => {
+    void refreshEnvOverridesSha();
+  },
+  { deep: true },
+);
+
+watch(
   [() => props.open, () => props.workload?.id],
   ([isOpen]) => {
     if (isOpen && props.workload) {
@@ -201,6 +393,14 @@ watch(
       stopTimeoutSecs.value = String(DEFAULT_CONTAINER_STOP_TIMEOUT_SECS);
       registryId.value = '';
       allowBindMounts.value = false;
+      allowExistingVolumes.value = false;
+      restartPolicy.value = '';
+      memoryMbInput.value = '';
+      cpuMillicoresInput.value = '';
+      envOverrides.value = [];
+      envOverridesSha256.value = null;
+      portBindings.value = [];
+      allowPrivilegedPorts.value = false;
       approvalRequestId.value = '';
       serverRequiresFourEyes.value = false;
       errorMessage.value = null;
@@ -358,6 +558,194 @@ onUnmounted(() => {
             <span>Allow existing host bind mounts during recreate (Admin required)</span>
           </label>
 
+          <label class="check-row">
+            <input
+              v-model="allowExistingVolumes"
+              type="checkbox"
+              class="ui-switch"
+              data-testid="recreate-allow-volumes-checkbox"
+              :disabled="submitting"
+            />
+            <span>Preserve existing named Docker volumes during recreate (Admin required)</span>
+          </label>
+
+          <fieldset class="overrides-section" data-testid="recreate-overrides-section">
+            <legend class="overrides-legend">Runtime Overrides (Optional — leave blank to keep current)</legend>
+
+            <div class="grid-three">
+              <div class="field-group">
+                <label class="field-label">Restart Policy</label>
+                <select
+                  v-model="restartPolicy"
+                  class="select select-sm font-mono"
+                  data-testid="recreate-restart-policy-select"
+                  :disabled="submitting"
+                >
+                  <option value="">Keep current</option>
+                  <option :value="DOCKER_RESTART_POLICY.NO">no</option>
+                  <option :value="DOCKER_RESTART_POLICY.ALWAYS">always</option>
+                  <option :value="DOCKER_RESTART_POLICY.UNLESS_STOPPED">unless-stopped</option>
+                  <option :value="DOCKER_RESTART_POLICY.ON_FAILURE">on-failure</option>
+                </select>
+              </div>
+              <div class="field-group">
+                <label class="field-label">Memory (MiB)</label>
+                <input
+                  v-model="memoryMbInput"
+                  type="number"
+                  :min="MIN_RECREATE_MEMORY_MB"
+                  :max="MAX_RECREATE_MEMORY_MB"
+                  placeholder="64..65536"
+                  class="input input-sm font-mono"
+                  data-testid="recreate-memory-mb-input"
+                  :disabled="submitting"
+                />
+              </div>
+              <div class="field-group">
+                <label class="field-label">CPU (millicores)</label>
+                <input
+                  v-model="cpuMillicoresInput"
+                  type="number"
+                  :min="MIN_RECREATE_CPU_MILLICORES"
+                  :max="MAX_RECREATE_CPU_MILLICORES"
+                  placeholder="100..64000"
+                  class="input input-sm font-mono"
+                  data-testid="recreate-cpu-millicores-input"
+                  :disabled="submitting"
+                />
+              </div>
+            </div>
+
+            <div class="override-list-block">
+              <div class="override-list-head">
+                <span class="field-label">Environment Overrides</span>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-xs"
+                  data-testid="recreate-add-env-btn"
+                  :disabled="submitting"
+                  @click="addEnvOverride"
+                >
+                  <BaseIcon name="plus" :size="12" />
+                  <span>Add Env</span>
+                </button>
+              </div>
+              <div
+                v-for="(row, idx) in envOverrides"
+                :key="`env-${idx}`"
+                class="override-row"
+              >
+                <input
+                  v-model="row.key"
+                  type="text"
+                  class="input input-sm font-mono"
+                  placeholder="KEY"
+                  :data-testid="`recreate-env-key-${idx}`"
+                  :disabled="submitting"
+                />
+                <input
+                  v-model="row.value"
+                  type="text"
+                  class="input input-sm font-mono"
+                  placeholder="value"
+                  :data-testid="`recreate-env-val-${idx}`"
+                  :disabled="submitting"
+                />
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-xs"
+                  aria-label="Remove env override"
+                  :disabled="submitting"
+                  @click="removeEnvOverride(idx)"
+                >
+                  <BaseIcon name="x" :size="13" />
+                </button>
+              </div>
+            </div>
+
+            <div class="override-list-block">
+              <div class="override-list-head">
+                <span class="field-label">Port Bindings Override</span>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-xs"
+                  data-testid="recreate-add-port-btn"
+                  :disabled="submitting"
+                  @click="addPortBinding"
+                >
+                  <BaseIcon name="plus" :size="12" />
+                  <span>Add Port</span>
+                </button>
+              </div>
+              <div
+                v-for="(row, idx) in portBindings"
+                :key="`port-${idx}`"
+                class="override-port-row"
+              >
+                <input
+                  v-model="row.hostIp"
+                  type="text"
+                  class="input input-sm font-mono"
+                  placeholder="Host IP (optional)"
+                  :data-testid="`recreate-port-ip-${idx}`"
+                  :disabled="submitting"
+                />
+                <input
+                  v-model="row.hostPort"
+                  type="number"
+                  min="1"
+                  max="65535"
+                  class="input input-sm font-mono"
+                  placeholder="Host port"
+                  :data-testid="`recreate-port-host-${idx}`"
+                  :disabled="submitting"
+                />
+                <input
+                  v-model="row.containerPort"
+                  type="number"
+                  min="1"
+                  max="65535"
+                  class="input input-sm font-mono"
+                  placeholder="Container port"
+                  :data-testid="`recreate-port-container-${idx}`"
+                  :disabled="submitting"
+                />
+                <select
+                  v-model="row.protocol"
+                  class="select select-sm font-mono"
+                  :data-testid="`recreate-port-proto-${idx}`"
+                  :disabled="submitting"
+                >
+                  <option :value="DOCKER_PORT_PROTOCOL.TCP">tcp</option>
+                  <option :value="DOCKER_PORT_PROTOCOL.UDP">udp</option>
+                </select>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-xs"
+                  aria-label="Remove port binding"
+                  :disabled="submitting"
+                  @click="removePortBinding(idx)"
+                >
+                  <BaseIcon name="x" :size="13" />
+                </button>
+              </div>
+              <label v-if="portBindings.length > 0" class="check-row">
+                <input
+                  v-model="allowPrivilegedPorts"
+                  type="checkbox"
+                  class="ui-switch"
+                  data-testid="recreate-allow-priv-ports-checkbox"
+                  :disabled="submitting"
+                />
+                <span>Allow privileged host ports (&lt;1024 — Admin required)</span>
+              </label>
+              <div v-if="hasPrivilegedPort" class="warn-banner" role="status" data-testid="recreate-priv-port-hint">
+                <BaseIcon name="shield" :size="15" />
+                <span>Privileged host ports (&lt;1024) require Admin role and explicit <code>allow_privileged_ports</code> confirmation.</span>
+              </div>
+            </div>
+          </fieldset>
+
           <div v-if="allowBindMounts" class="warn-banner" role="status">
             <BaseIcon name="shield" :size="15" />
             <span>
@@ -406,6 +794,13 @@ onUnmounted(() => {
 .sub-copy { font-size: 11px; color: var(--text-muted); overflow-wrap: anywhere; }
 .recreate-form { display: flex; flex-direction: column; gap: 12px; }
 .grid-two { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.grid-three { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+.overrides-section { margin: 0; padding: 12px; border-radius: var(--rounded-md); border: 1px solid var(--color-border-subtle); background: var(--surface-1); display: flex; flex-direction: column; gap: 10px; }
+.overrides-legend { padding: 0 6px; font-size: 11px; font-weight: 600; color: var(--text-muted); }
+.override-list-block { display: flex; flex-direction: column; gap: 6px; }
+.override-list-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.override-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr) auto; gap: 6px; align-items: center; }
+.override-port-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 0.8fr) minmax(0, 0.9fr) 76px auto; gap: 6px; align-items: center; }
 .check-row { display: inline-flex; align-items: center; gap: 8px; font-size: var(--text-caption); color: var(--text-secondary); cursor: pointer; }
 .warn-banner { display: flex; align-items: flex-start; gap: 8px; padding: 8px 10px; border-radius: var(--rounded-md); background-color: var(--color-status-warning-bg); border: 1px solid var(--color-status-warning-border); color: var(--color-status-warning); font-size: var(--text-caption); }
 .summary-card { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border-radius: var(--rounded-md); background-color: var(--surface-1); border: 1px solid var(--color-border-strong); }
@@ -417,6 +812,6 @@ onUnmounted(() => {
 .warn-list { margin: 0; padding-left: 16px; font-size: 11px; color: var(--color-status-warning); }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; padding-top: 10px; border-top: 1px solid var(--color-border-subtle); }
 @media (max-width: 639.98px) {
-  .grid-two, .summary-kv { grid-template-columns: minmax(0, 1fr); }
+  .grid-two, .grid-three, .summary-kv, .override-row, .override-port-row { grid-template-columns: minmax(0, 1fr); }
 }
 </style>

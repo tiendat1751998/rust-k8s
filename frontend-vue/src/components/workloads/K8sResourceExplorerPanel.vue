@@ -26,6 +26,7 @@ import BaseIcon from '@/components/common/BaseIcon.vue';
 import CopyButton from '@/components/common/CopyButton.vue';
 import EmptyState from '@/components/common/EmptyState.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
+import K8sConfigMapEditorDrawer from '@/components/workloads/K8sConfigMapEditorDrawer.vue';
 import K8sExplorerGuardModal from '@/components/workloads/K8sExplorerGuardModal.vue';
 import K8sLiveYamlDrawer from '@/components/workloads/K8sLiveYamlDrawer.vue';
 import K8sNodeDrainModal from '@/components/workloads/K8sNodeDrainModal.vue';
@@ -91,6 +92,7 @@ const deleteTarget = ref<K8sExplorerItemDto | null>(null);
 const cordonTarget = ref<K8sExplorerItemDto | null>(null);
 const yamlTarget = ref<K8sExplorerItemDto | null>(null);
 const secretTarget = ref<K8sExplorerItemDto | null>(null);
+const configMapTarget = ref<K8sExplorerItemDto | null>(null);
 const rolloutTarget = ref<K8sExplorerItemDto | null>(null);
 const drainTarget = ref<K8sExplorerItemDto | null>(null);
 const cronTriggerTarget = ref<K8sExplorerItemDto | null>(null);
@@ -103,6 +105,7 @@ const isEventKind = computed(() => selectedKind.value === K8S_OPS_EXPLORER_KIND.
 const isNodeKind = computed(() => selectedKind.value === K8S_OPS_EXPLORER_KIND.NODE);
 const isPodKind = computed(() => selectedKind.value === K8S_OPS_EXPLORER_KIND.POD);
 const isSecretKind = computed(() => selectedKind.value === K8S_OPS_EXPLORER_KIND.SECRET);
+const isConfigMapKind = computed(() => selectedKind.value === K8S_OPS_EXPLORER_KIND.CONFIGMAP);
 const isCronJobKind = computed(() => selectedKind.value === K8S_OPS_EXPLORER_KIND.CRONJOB);
 const isRolloutKind = computed(() => isK8sOpsRolloutKind(selectedKind.value));
 
@@ -557,6 +560,15 @@ defineExpose({ refresh });
                     Inspect Secret
                   </button>
                   <button
+                    v-if="isConfigMapKind"
+                    type="button"
+                    class="btn btn-primary btn-xs"
+                    :data-testid="`k8s-configmap-edit-btn-${item.namespace ?? 'default'}-${item.name}`"
+                    @click="configMapTarget = item"
+                  >
+                    Edit K/V
+                  </button>
+                  <button
                     v-if="isRolloutKind"
                     type="button"
                     class="btn btn-secondary btn-xs"
@@ -628,6 +640,18 @@ defineExpose({ refresh });
         </tbody>
       </table>
     </div>
+
+    <K8sConfigMapEditorDrawer
+      :open="Boolean(configMapTarget)"
+      :cluster-id="configMapTarget?.cluster_id || resolvedClusterId || (clusterId !== 'all' ? clusterId : '')"
+      :namespace="configMapTarget?.namespace || (namespace !== 'all' ? namespace : 'default')"
+      :initial-config-map-name="configMapTarget?.name"
+      :can-mutate="isOperatorOrHigher"
+      :is-admin="isAdmin"
+      :require-four-eyes="requireFourEyes"
+      @close="configMapTarget = null"
+      @saved="emit('notice', `Updated ConfigMap ${$event.namespace}/${$event.name}.`); refresh()"
+    />
 
     <K8sExplorerGuardModal
       :delete-target="deleteTarget"

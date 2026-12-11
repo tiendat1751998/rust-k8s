@@ -14,6 +14,7 @@ import {
   createHostDir,
   deleteHostPath,
   downloadHostFile,
+  isSupportedArchivePath,
   joinHostPath,
   listHostDir,
   normalizeHostPath,
@@ -24,6 +25,7 @@ import {
   validateHostFilePathClient,
   type HostDirListing,
   type HostFileEntryDto,
+  type HostFileSearchHit,
 } from '@/api/hostFiles';
 import type { HostSummaryDto } from '@/api/hosts';
 import { useAppStore } from '@/stores/appStore';
@@ -32,6 +34,12 @@ import BaseIcon from '@/components/common/BaseIcon.vue';
 import EmptyState from '@/components/common/EmptyState.vue';
 import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
 import HostFileEditorModal from '@/components/hosts/HostFileEditorModal.vue';
+import HostFileOpsModal, {
+  HOST_FILE_OP_KIND,
+  type HostFileOpKind,
+} from '@/components/hosts/HostFileOpsModal.vue';
+import HostFileSearchPanel from '@/components/hosts/HostFileSearchPanel.vue';
+import HostFileUploadQueue from '@/components/hosts/HostFileUploadQueue.vue';
 import { formatBytes, formatRelativeTime, isAbortError } from '@/utils/format';
 
 const HOST_STATUS = {
@@ -66,6 +74,7 @@ const subDialogError = ref<string | null>(null);
 const actionNotice = ref<string | null>(null);
 const listing = ref<HostDirListing | null>(null);
 const editingFilePath = ref<string | null>(null);
+const editingFileSizeBytes = ref<number | null>(null);
 const uploadInputRef = ref<HTMLInputElement | null>(null);
 
 const mkdirOpen = ref(false);
@@ -80,6 +89,11 @@ const uploadFile = ref<File | null>(null);
 const uploadSha256 = ref<string | null>(null);
 const uploadCreateBackup = ref(true);
 const uploadApprovalId = ref('');
+
+const searchPanelOpen = ref(false);
+const selectedPaths = ref<string[]>([]);
+const activeFileOp = ref<HostFileOpKind | null>(null);
+const fileOpTarget = ref<HostFileEntryDto | null>(null);
 
 let dirController: AbortController | null = null;
 let opController: AbortController | null = null;
@@ -225,6 +239,7 @@ function openEntry(entry: HostFileEntryDto): void {
   if (entry.kind === HOST_FILE_ENTRY_KIND.DIR) {
     navigateToPath(entry.path);
   } else {
+    editingFileSizeBytes.value = entry.size_bytes;
     editingFilePath.value = entry.path;
   }
 }
@@ -438,6 +453,46 @@ function entryIcon(kind: HostFileEntryDto['kind']): string {
   return 'file-text';
 }
 
+function toggleSelectPath(path: string): void {
+  if (selectedPaths.value.includes(path)) {
+    selectedPaths.value = selectedPaths.value.filter((p) => p !== path);
+  } else {
+    selectedPaths.value = [...selectedPaths.value, path];
+  }
+}
+
+function openFileOp(op: HostFileOpKind, entry: HostFileEntryDto | null = null): void {
+  fileOpTarget.value = entry;
+  activeFileOp.value = op;
+}
+
+function handleFileOpCompleted(notice: string): void {
+  activeFileOp.value = null;
+  fileOpTarget.value = null;
+  selectedPaths.value = [];
+  actionNotice.value = notice;
+  void refreshDir();
+}
+
+function handleCreatedFile(path: string): void {
+  editingFileSizeBytes.value = null;
+  editingFilePath.value = path;
+}
+
+function handleOpenSearchHit(hit: HostFileSearchHit): void {
+  if (hit.kind === HOST_FILE_ENTRY_KIND.DIR) {
+    navigateToPath(hit.path);
+  } else {
+    editingFileSizeBytes.value = hit.size_bytes;
+    editingFilePath.value = hit.path;
+  }
+}
+
+function handleBatchUploadComplete(count: number): void {
+  actionNotice.value = `Uploaded ${count} file(s) into ${currentPath.value}.`;
+  void refreshDir();
+}
+
 watch(
   () => props.hosts,
   () => {
@@ -497,11 +552,16 @@ watch(
     cancelPendingStepUp();
     listing.value = null;
     editingFilePath.value = null;
+    editingFileSizeBytes.value = null;
     mkdirOpen.value = false;
     deleteTarget.value = null;
     uploadFile.value = null;
     uploadSha256.value = null;
     subDialogError.value = null;
+    searchPanelOpen.value = false;
+    selectedPaths.value = [];
+    activeFileOp.value = null;
+    fileOpTarget.value = null;
   },
 );
 
@@ -560,6 +620,16 @@ defineExpose({ refreshDir });
           <div class="fm-action-btns">
             <button
               type="button"
+              class="btn btn-primary btn-sm"
+              data-testid="files-new-file-btn"
+              :disabled="!selectedNodeId || busy"
+              @click="openFileOp(HOST_FILE_OP_KIND.NEW_FILE)"
+            >
+              <BaseIcon name="lucide:file-plus" :size="14" />
+              <span>New File</span>
+            </button>
+            <button
+              type="button"
               class="btn btn-secondary btn-sm"
               data-testid="files-mkdir-btn"
               :disabled="!selectedNodeId || busy"
@@ -567,6 +637,28 @@ defineExpose({ refreshDir });
             >
               <BaseIcon name="plus" :size="14" />
               <span>New Folder</span>
+            </button>
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm"
+              :class="{ 'is-shortcut-active': searchPanelOpen }"
+              data-testid="files-search-toggle-btn"
+              :disabled="!selectedNodeId"
+              @click="searchPanelOpen = !searchPanelOpen"
+            >
+              <BaseIcon name="search" :size="14" />
+              <span>Search</span>
+            </button>
+            <button
+              v-if="selectedPaths.length > 0"
+              type="button"
+              class="btn btn-secondary btn-sm"
+              data-testid="files-compress-selected-btn"
+              :disabled="!selectedNodeId || busy"
+              @click="openFileOp(HOST_FILE_OP_KIND.COMPRESS)"
+            >
+              <BaseIcon name="lucide:archive" :size="14" />
+              <span>Compress ({{ selectedPaths.length }})</span>
             </button>
             <button
               type="button"
@@ -678,6 +770,24 @@ defineExpose({ refreshDir });
         <span>Directory listing truncated at {{ listing.entries.length }} of {{ listing.total_entries }} entries.</span>
       </div>
 
+      <HostFileSearchPanel
+        v-if="searchPanelOpen && selectedNodeId"
+        :node-id="selectedNodeId"
+        :root-path="currentPath"
+        :workspace-id="workspaceId"
+        @open-hit="handleOpenSearchHit"
+        @close="searchPanelOpen = false"
+      />
+
+      <HostFileUploadQueue
+        v-if="selectedNodeId"
+        :node-id="selectedNodeId"
+        :hostname="selectedHost?.hostname ?? selectedNodeId"
+        :current-path="currentPath"
+        :workspace-id="workspaceId"
+        @batch-complete="handleBatchUploadComplete"
+      />
+
       <div v-if="loading && !listing" class="card fm-skeleton" aria-busy="true">
         <USkeleton class="h-10 w-full" />
         <USkeleton class="h-10 w-full" />
@@ -702,6 +812,7 @@ defineExpose({ refreshDir });
         <table class="operational-table" data-testid="files-table">
           <thead>
             <tr>
+              <th scope="col" class="sel-col">Sel</th>
               <th scope="col">Name</th>
               <th scope="col" class="text-right">Size</th>
               <th scope="col">Mode / Owner</th>
@@ -711,7 +822,7 @@ defineExpose({ refreshDir });
           </thead>
           <tbody>
             <tr v-if="currentPath !== '/'">
-              <td colspan="5">
+              <td colspan="6">
                 <div class="file-name-cell">
                   <BaseIcon name="lucide:corner-left-up" :size="14" />
                   <button type="button" class="entry-link font-mono" @click="navigateToPath(parentHostPath(currentPath))">
@@ -721,6 +832,15 @@ defineExpose({ refreshDir });
               </td>
             </tr>
             <tr v-for="entry in filteredEntries" :key="entry.path">
+              <td class="sel-col">
+                <input
+                  type="checkbox"
+                  :checked="selectedPaths.includes(entry.path)"
+                  :aria-label="`Select ${entry.name}`"
+                  :data-testid="`file-select-${entry.name}`"
+                  @change="toggleSelectPath(entry.path)"
+                />
+              </td>
               <td>
                 <div class="file-name-cell">
                   <BaseIcon :name="entryIcon(entry.kind)" :size="15" />
@@ -764,7 +884,7 @@ defineExpose({ refreshDir });
                       type="button"
                       class="btn btn-secondary btn-xs"
                       :data-testid="`file-edit-${entry.name}`"
-                      @click="editingFilePath = entry.path"
+                      @click="editingFileSizeBytes = entry.size_bytes; editingFilePath = entry.path"
                     >
                       Edit
                     </button>
@@ -780,6 +900,43 @@ defineExpose({ refreshDir });
                   </template>
                   <button
                     type="button"
+                    class="btn btn-ghost btn-xs"
+                    :data-testid="`file-move-${entry.name}`"
+                    :disabled="busy"
+                    @click="openFileOp(HOST_FILE_OP_KIND.MOVE, entry)"
+                  >
+                    Move
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-ghost btn-xs"
+                    :data-testid="`file-copy-${entry.name}`"
+                    :disabled="busy"
+                    @click="openFileOp(HOST_FILE_OP_KIND.COPY, entry)"
+                  >
+                    Copy
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-ghost btn-xs"
+                    :data-testid="`file-chmod-${entry.name}`"
+                    :disabled="busy"
+                    @click="openFileOp(HOST_FILE_OP_KIND.CHMOD, entry)"
+                  >
+                    Chmod
+                  </button>
+                  <button
+                    v-if="entry.kind === HOST_FILE_ENTRY_KIND.FILE && isSupportedArchivePath(entry.name)"
+                    type="button"
+                    class="btn btn-ghost btn-xs"
+                    :data-testid="`file-extract-${entry.name}`"
+                    :disabled="busy"
+                    @click="openFileOp(HOST_FILE_OP_KIND.EXTRACT, entry)"
+                  >
+                    Extract
+                  </button>
+                  <button
+                    type="button"
                     class="btn btn-danger btn-xs"
                     :data-testid="`file-delete-${entry.name}`"
                     :disabled="busy"
@@ -791,7 +948,7 @@ defineExpose({ refreshDir });
               </td>
             </tr>
             <tr v-if="filteredEntries.length === 0">
-              <td colspan="5" class="empty-row-cell">Directory is empty (or no entries match your search filter).</td>
+              <td colspan="6" class="empty-row-cell">Directory is empty (or no entries match your search filter).</td>
             </tr>
           </tbody>
         </table>
@@ -802,9 +959,22 @@ defineExpose({ refreshDir });
         :node-id="selectedNodeId"
         :hostname="selectedHost?.hostname ?? selectedNodeId"
         :file-path="editingFilePath ?? ''"
-        @close="editingFilePath = null"
+        :file-size-bytes="editingFileSizeBytes"
+        @close="editingFilePath = null; editingFileSizeBytes = null"
         @saved="refreshDir()"
         @download="handleDownload"
+      />
+
+      <HostFileOpsModal
+        :op="activeFileOp"
+        :node-id="selectedNodeId"
+        :hostname="selectedHost?.hostname ?? selectedNodeId"
+        :current-path="currentPath"
+        :target-entry="fileOpTarget"
+        :selected-paths="selectedPaths"
+        @close="activeFileOp = null"
+        @completed="handleFileOpCompleted"
+        @created-file="handleCreatedFile"
       />
 
       <Teleport to="body">
@@ -936,6 +1106,7 @@ defineExpose({ refreshDir });
 .notice-banner { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px; border-radius: var(--rounded-md); background-color: var(--color-status-online-bg); border: 1px solid var(--color-border-subtle); font-size: var(--text-caption); }
 .fm-skeleton { display: flex; flex-direction: column; gap: 8px; padding: 16px; }
 .file-name-cell { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.sel-col { width: 36px; text-align: center; }
 .entry-title-col { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .entry-link { background: transparent; border: 0; padding: 0; color: var(--text-primary); font-weight: 500; text-align: left; cursor: pointer; word-break: break-all; }
 .entry-link:hover { color: var(--color-primary); text-decoration: underline; }

@@ -3,6 +3,8 @@ import {
   type ApprovalHelperBundle,
 } from '@/api/approvals';
 import { apiClient, type ApiEnvelope } from '@/api/client';
+import { sanitizeStepUpToken } from '@/api/dockerOps';
+import { sha256HexBytes } from '@/api/hostFiles';
 
 export const NIL_CLUSTER_UUID = '00000000-0000-0000-0000-000000000000';
 export const MAX_K8S_MULTI_DOCS = 16;
@@ -619,4 +621,134 @@ export async function checkK8sRbacSar(
     body: JSON.stringify(body),
     signal,
   });
+}
+
+export const ACTION_K8S_CONFIGMAP_UPDATE = 'k8s.configmap.update';
+export const ACTION_K8S_KUBE_SYSTEM_MUTATE = 'k8s.kube_system_mutate';
+
+export const CONFIGMAP_UPDATE_MODE = {
+  REPLACE: 'replace',
+  MERGE: 'merge',
+} as const;
+export type ConfigMapUpdateMode =
+  (typeof CONFIGMAP_UPDATE_MODE)[keyof typeof CONFIGMAP_UPDATE_MODE];
+
+export interface K8sConfigMapDto {
+  name: string;
+  namespace: string;
+  resource_version?: string | null;
+  immutable?: boolean;
+  data: Record<string, string>;
+  binary_data_keys?: string[];
+  keys_count?: number;
+  labels?: Record<string, string>;
+  created_at?: string | null;
+}
+
+export interface UpdateK8sConfigMapRequest {
+  data: Record<string, string>;
+  expected_resource_version?: string | null;
+  mode?: ConfigMapUpdateMode;
+  remove_keys?: string[];
+}
+
+const configMapUtf8Encoder = new TextEncoder();
+
+export async function computeConfigMapDataSha256(
+  data: Record<string, string>,
+): Promise<string | null> {
+  const sortedKeys = Object.keys(data).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  let canonical = '';
+  for (const key of sortedKeys) {
+    const val = data[key] ?? '';
+    const keyBytes = configMapUtf8Encoder.encode(key).byteLength;
+    const valBytes = configMapUtf8Encoder.encode(val).byteLength;
+    canonical += `${keyBytes}:${key}=${valBytes}:${val}\n`;
+  }
+  return sha256HexBytes(canonical);
+}
+
+export function buildK8sConfigMapApprovalPayload(opts: {
+  clusterId: string;
+  namespace: string;
+  name: string;
+  mode?: ConfigMapUpdateMode;
+  keys: string[];
+  removeKeys?: string[];
+  dataSha256: string;
+}): Record<string, unknown> {
+  const sortedKeys = [...opts.keys].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const sortedRemoveKeys = [...(opts.removeKeys ?? [])].sort((a, b) =>
+    a < b ? -1 : a > b ? 1 : 0,
+  );
+  return {
+    action: 'update_configmap',
+    cluster_id: opts.clusterId.trim(),
+    namespace: opts.namespace.trim(),
+    name: opts.name.trim(),
+    mode: opts.mode ?? CONFIGMAP_UPDATE_MODE.REPLACE,
+    keys: sortedKeys,
+    remove_keys: sortedRemoveKeys,
+    data_sha256: opts.dataSha256,
+  };
+}
+
+export async function listK8sConfigMaps(
+  clusterId: string,
+  namespace: string,
+  signal?: AbortSignal,
+): Promise<ApiEnvelope<{ configmaps: K8sConfigMapDto[] }>> {
+  const cid = encodeURIComponent(clusterId.trim());
+  const ns = encodeURIComponent(namespace.trim() || 'default');
+  const res = await apiClient.request<
+    { configmaps?: K8sConfigMapDto[]; items?: K8sConfigMapDto[] } | K8sConfigMapDto[]
+  >(`/api/v1/workloads/k8s/clusters/${cid}/namespaces/${ns}/configmaps`, {
+    method: 'GET',
+    signal,
+  });
+  const raw = res.data;
+  const list = Array.isArray(raw)
+    ? raw
+    : Array.isArray(raw?.configmaps)
+      ? raw.configmaps
+      : Array.isArray(raw?.items)
+        ? raw.items
+        : [];
+  return { ...res, data: { configmaps: list } };
+}
+
+export async function updateK8sConfigMap(
+  clusterId: string,
+  namespace: string,
+  name: string,
+  payload: UpdateK8sConfigMapRequest,
+  opts?: { stepUpToken?: string; approvalRequestId?: string; signal?: AbortSignal },
+): Promise<ApiEnvelope<K8sConfigMapDto>> {
+  const cleanCid = clusterId.trim();
+  const cleanNs = namespace.trim() || 'default';
+  const cleanName = name.trim();
+  const body: UpdateK8sConfigMapRequest = {
+    data: payload.data,
+    ...(payload.expected_resource_version?.trim()
+      ? { expected_resource_version: payload.expected_resource_version.trim() }
+      : {}),
+    ...(payload.mode ? { mode: payload.mode } : {}),
+    ...(payload.remove_keys && payload.remove_keys.length > 0
+      ? { remove_keys: payload.remove_keys }
+      : {}),
+  };
+  const cleanStepUp = sanitizeStepUpToken(opts?.stepUpToken);
+  return apiClient.request<K8sConfigMapDto>(
+    `/api/v1/workloads/k8s/clusters/${encodeURIComponent(cleanCid)}/namespaces/${encodeURIComponent(cleanNs)}/configmaps/${encodeURIComponent(cleanName)}`,
+    {
+      method: 'PUT',
+      body: JSON.stringify(body),
+      signal: opts?.signal,
+      ...(cleanStepUp ? { stepUpToken: cleanStepUp } : {}),
+      approvalRequestId: opts?.approvalRequestId?.trim() || undefined,
+      stepUpAction: ACTION_K8S_CONFIGMAP_UPDATE,
+      stepUpTargetId: `${cleanCid}:${cleanNs}:${cleanName}`,
+      stepUpSummary: `Update ConfigMap (${cleanNs}/${cleanName})`,
+    },
+  );
 }

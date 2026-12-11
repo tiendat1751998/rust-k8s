@@ -5,18 +5,24 @@ import { APPROVAL_UUID_REGEX, validateOptionalApprovalUuid } from '@/api/approva
 import {
   ACTION_HOST_FILE_MUTATE,
   DIFF_LINE_KIND,
+  HOST_FILE_CHUNK_BYTES,
   MAX_HOST_FILE_EDIT_BYTES,
+  MAX_HOST_FILE_TRANSFER_BYTES,
   buildHostFileWriteApprovalPayload,
   computeUnifiedLineDiff,
+  decodeHostFileChunkUtf8,
+  readHostFileChunk,
   readHostFileContent,
   sha256HexBytes,
   writeHostFileContent,
+  type HostFileChunkResponse,
   type HostFileContentResponse,
   type HostFileWriteResult,
 } from '@/api/hostFiles';
 import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
+import CodeEditor from '@/components/common/CodeEditor.vue';
 import CopyButton from '@/components/common/CopyButton.vue';
 import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
 import { formatBytes, isAbortError, truncateDigest } from '@/utils/format';
@@ -27,11 +33,14 @@ const EDITOR_VIEW = {
 } as const;
 type EditorView = (typeof EDITOR_VIEW)[keyof typeof EDITOR_VIEW];
 
+const LARGE_FILE_TAIL_CHUNK_BYTES = 65_536;
+
 const props = defineProps<{
   open: boolean;
   nodeId: string;
   hostname: string;
   filePath: string;
+  fileSizeBytes?: number | null;
 }>();
 
 const emit = defineEmits<{
@@ -59,32 +68,40 @@ const createBackup = ref(true);
 const activeView = ref<EditorView>(EDITOR_VIEW.EDIT);
 const approvalRequestId = ref('');
 const draftSha256 = ref<string | null>(null);
-const gutterRef = ref<HTMLPreElement | null>(null);
-
-function syncGutterScroll(event: Event): void {
-  const ta = event.target as HTMLTextAreaElement | null;
-  if (ta && gutterRef.value) {
-    gutterRef.value.scrollTop = ta.scrollTop;
-  }
-}
+const chunkLoading = ref(false);
+const chunkError = ref<string | null>(null);
+const activeChunk = ref<HostFileChunkResponse | null>(null);
 
 let loadController: AbortController | null = null;
 let saveController: AbortController | null = null;
+let chunkController: AbortController | null = null;
 let loadEpoch = 0;
 let shaEpoch = 0;
 let awaitingStepUp = false;
 
 const lineCount = computed(() => Math.max(1, draftContent.value.split('\n').length));
-const lineNumbersText = computed(() =>
-  Array.from({ length: lineCount.value }, (_, i) => String(i + 1)).join('\n'),
-);
 const draftByteLength = computed(() => new TextEncoder().encode(draftContent.value).byteLength);
 const exceedsEditLimit = computed(() => draftByteLength.value > MAX_HOST_FILE_EDIT_BYTES);
-const isDirty = computed(() => draftContent.value !== originalContent.value);
+const isDirty = computed(() => !activeChunk.value && draftContent.value !== originalContent.value);
 const isBinaryFile = computed(() =>
   Boolean(loadedFile.value && (loadedFile.value.is_binary || loadedFile.value.content_utf8 === null)),
 );
 const isTruncatedFile = computed(() => Boolean(loadedFile.value?.truncated));
+const chunkPagerActive = computed(() => Boolean(activeChunk.value));
+const chunkTotalSize = computed(() => activeChunk.value?.total_size ?? loadedFile.value?.size_bytes ?? 0);
+const chunkStartOffset = computed(() => activeChunk.value?.offset ?? 0);
+const chunkEndOffset = computed(() =>
+  activeChunk.value
+    ? activeChunk.value.offset + activeChunk.value.bytes_read
+    : Math.min(draftByteLength.value, chunkTotalSize.value),
+);
+const canPrevChunk = computed(() => !chunkLoading.value && chunkStartOffset.value > 0);
+const canNextChunk = computed(
+  () =>
+    !chunkLoading.value &&
+    !(activeChunk.value?.eof ?? false) &&
+    chunkEndOffset.value < chunkTotalSize.value,
+);
 
 const diffSummary = computed(() => computeUnifiedLineDiff(originalContent.value, draftContent.value));
 
@@ -141,11 +158,31 @@ async function refreshDraftSha(): Promise<void> {
   }
 }
 
+function buildTruncatedHeaderFromChunk(chunk: HostFileChunkResponse): HostFileContentResponse {
+  return {
+    path: chunk.path,
+    content_utf8: chunk.is_binary ? null : decodeHostFileChunkUtf8(chunk),
+    is_binary: chunk.is_binary,
+    size_bytes: chunk.total_size,
+    sha256: chunk.sha256,
+    mode: chunk.mode,
+    mode_octal: chunk.mode_octal,
+    truncated: true,
+  };
+}
+
+function isSizeCapError(err: unknown): boolean {
+  if (!(err instanceof ApiError) || err.status !== 400) return false;
+  const msg = err.message.toLowerCase();
+  return msg.includes('exceeds') || msg.includes('too large') || msg.includes('limit') || msg.includes('size');
+}
+
 async function loadFile(): Promise<void> {
   if (!props.open || !props.nodeId || !props.filePath) return;
   loadEpoch += 1;
   const myEpoch = loadEpoch;
   loadController?.abort();
+  chunkController?.abort();
   const ctrl = new AbortController();
   loadController = ctrl;
   loading.value = true;
@@ -153,8 +190,30 @@ async function loadFile(): Promise<void> {
   saveError.value = null;
   conflictMessage.value = null;
   saveNotice.value = null;
+  chunkError.value = null;
+  activeChunk.value = null;
   approvalRequestId.value = '';
   try {
+    if (
+      typeof props.fileSizeBytes === 'number' &&
+      props.fileSizeBytes > MAX_HOST_FILE_TRANSFER_BYTES
+    ) {
+      const chunkRes = await readHostFileChunk(props.nodeId, props.filePath, {
+        offset: 0,
+        length: LARGE_FILE_TAIL_CHUNK_BYTES,
+        fromEnd: true,
+        signal: ctrl.signal,
+      });
+      if (myEpoch !== loadEpoch || ctrl.signal.aborted) return;
+      activeChunk.value = chunkRes.data;
+      loadedFile.value = buildTruncatedHeaderFromChunk(chunkRes.data);
+      const text = decodeHostFileChunkUtf8(chunkRes.data);
+      originalContent.value = text;
+      draftContent.value = text;
+      activeView.value = EDITOR_VIEW.EDIT;
+      return;
+    }
+
     const res = await readHostFileContent(props.nodeId, props.filePath, ctrl.signal);
     if (myEpoch !== loadEpoch || ctrl.signal.aborted) return;
     loadedFile.value = res.data;
@@ -165,11 +224,118 @@ async function loadFile(): Promise<void> {
     await refreshDraftSha();
   } catch (err) {
     if (isAbortError(err) || myEpoch !== loadEpoch) return;
+    if (isSizeCapError(err)) {
+      try {
+        const chunkRes = await readHostFileChunk(props.nodeId, props.filePath, {
+          offset: 0,
+          length: LARGE_FILE_TAIL_CHUNK_BYTES,
+          fromEnd: true,
+          signal: ctrl.signal,
+        });
+        if (myEpoch !== loadEpoch || ctrl.signal.aborted) return;
+        activeChunk.value = chunkRes.data;
+        loadedFile.value = buildTruncatedHeaderFromChunk(chunkRes.data);
+        const text = decodeHostFileChunkUtf8(chunkRes.data);
+        originalContent.value = text;
+        draftContent.value = text;
+        activeView.value = EDITOR_VIEW.EDIT;
+        return;
+      } catch (fallbackErr) {
+        if (isAbortError(fallbackErr) || myEpoch !== loadEpoch) return;
+        loadedFile.value = null;
+        loadError.value =
+          fallbackErr instanceof Error ? fallbackErr.message : 'Failed to load tail chunk.';
+        return;
+      }
+    }
     loadedFile.value = null;
     loadError.value = err instanceof Error ? err.message : 'Failed to load file contents.';
   } finally {
     if (myEpoch === loadEpoch) loading.value = false;
   }
+}
+
+async function loadFileChunk(opts: {
+  offset?: number;
+  length?: number;
+  fromEnd?: boolean;
+}): Promise<void> {
+  if (!props.open || !props.nodeId || !props.filePath) return;
+  chunkController?.abort();
+  const ctrl = new AbortController();
+  chunkController = ctrl;
+  chunkLoading.value = true;
+  chunkError.value = null;
+  try {
+    const res = await readHostFileChunk(props.nodeId, props.filePath, {
+      offset: Math.max(0, opts.offset ?? 0),
+      length: opts.length ?? HOST_FILE_CHUNK_BYTES,
+      fromEnd: Boolean(opts.fromEnd),
+      signal: ctrl.signal,
+    });
+    if (ctrl.signal.aborted) return;
+    activeChunk.value = res.data;
+    if (!loadedFile.value) {
+      loadedFile.value = buildTruncatedHeaderFromChunk(res.data);
+    }
+    draftContent.value = decodeHostFileChunkUtf8(res.data);
+    activeView.value = EDITOR_VIEW.EDIT;
+  } catch (err) {
+    if (isAbortError(err)) return;
+    chunkError.value = err instanceof Error ? err.message : 'Failed to load file chunk.';
+  } finally {
+    if (chunkController === ctrl) chunkLoading.value = false;
+  }
+}
+
+function handleChunkStart(): void {
+  const total = chunkTotalSize.value;
+  const chunkLen =
+    total > MAX_HOST_FILE_TRANSFER_BYTES ? LARGE_FILE_TAIL_CHUNK_BYTES : HOST_FILE_CHUNK_BYTES;
+  if (total > MAX_HOST_FILE_TRANSFER_BYTES) {
+    void loadFileChunk({
+      offset: Math.max(0, total - chunkLen),
+      length: chunkLen,
+      fromEnd: true,
+    });
+    return;
+  }
+  void loadFileChunk({ offset: 0, length: chunkLen, fromEnd: false });
+}
+
+function handleChunkPrev(): void {
+  const total = chunkTotalSize.value;
+  const chunkLen =
+    total > MAX_HOST_FILE_TRANSFER_BYTES ? LARGE_FILE_TAIL_CHUNK_BYTES : HOST_FILE_CHUNK_BYTES;
+  if (total > MAX_HOST_FILE_TRANSFER_BYTES) {
+    const tailOffset = Math.max(0, total - chunkStartOffset.value);
+    void loadFileChunk({ offset: tailOffset, length: chunkLen, fromEnd: true });
+    return;
+  }
+  const prevOffset = Math.max(0, chunkStartOffset.value - chunkLen);
+  void loadFileChunk({ offset: prevOffset, length: chunkLen, fromEnd: false });
+}
+
+function handleChunkNext(): void {
+  const total = chunkTotalSize.value;
+  const chunkLen =
+    total > MAX_HOST_FILE_TRANSFER_BYTES ? LARGE_FILE_TAIL_CHUNK_BYTES : HOST_FILE_CHUNK_BYTES;
+  if (total > MAX_HOST_FILE_TRANSFER_BYTES) {
+    const nextWindowEnd = Math.min(total, chunkEndOffset.value + chunkLen);
+    const tailOffset = Math.max(0, total - nextWindowEnd);
+    const exactLen = Math.max(1, nextWindowEnd - chunkEndOffset.value);
+    void loadFileChunk({ offset: tailOffset, length: exactLen, fromEnd: true });
+    return;
+  }
+  void loadFileChunk({ offset: chunkEndOffset.value, length: chunkLen, fromEnd: false });
+}
+
+function handleChunkTail(): void {
+  const chunkLen =
+    chunkTotalSize.value > MAX_HOST_FILE_TRANSFER_BYTES
+      ? LARGE_FILE_TAIL_CHUNK_BYTES
+      : HOST_FILE_CHUNK_BYTES;
+  void loadFileChunk({ offset: 0, length: chunkLen, fromEnd: true });
 }
 
 async function handleSave(): Promise<void> {
@@ -244,6 +410,7 @@ function handleClose(): void {
   if (saving.value) return;
   loadController?.abort();
   saveController?.abort();
+  chunkController?.abort();
   cancelStepUpIfWaiting();
   emit('close');
 }
@@ -270,6 +437,7 @@ watch(
       window.removeEventListener('keydown', onKeydown);
       loadController?.abort();
       saveController?.abort();
+      chunkController?.abort();
       cancelStepUpIfWaiting();
     }
   },
@@ -281,6 +449,7 @@ watch(
   () => {
     loadController?.abort();
     saveController?.abort();
+    chunkController?.abort();
     cancelStepUpIfWaiting();
   },
 );
@@ -289,6 +458,7 @@ onUnmounted(() => {
   window.removeEventListener('keydown', onKeydown);
   loadController?.abort();
   saveController?.abort();
+  chunkController?.abort();
   cancelStepUpIfWaiting();
 });
 </script>
@@ -390,11 +560,68 @@ onUnmounted(() => {
             <BaseIcon name="alert-triangle" :size="16" />
             <div class="conflict-copy">
               <strong>File exceeds {{ formatBytes(MAX_HOST_FILE_EDIT_BYTES) }} inline editor cap</strong>
-              <span>Preview is truncated — inline save is disabled to prevent data loss. Download to edit safely.</span>
+              <span>Inline save is disabled to prevent data loss. Use Tail / Offset Pager below to inspect chunks or download the full file.</span>
             </div>
             <button type="button" class="btn btn-secondary btn-xs" @click="emit('download', loadedFile.path)">
               Download
             </button>
+          </div>
+
+          <div
+            v-if="isTruncatedFile || chunkPagerActive"
+            class="chunk-pager-bar"
+            data-testid="file-editor-chunk-pager"
+          >
+            <div class="chunk-pager-meta font-mono" data-testid="file-editor-chunk-range">
+              <span>Chunk Window:</span>
+              <strong>{{ formatBytes(chunkStartOffset) }} – {{ formatBytes(chunkEndOffset) }}</strong>
+              <span>/ {{ formatBytes(chunkTotalSize) }}</span>
+              <span v-if="activeChunk?.eof" class="badge badge-neutral">EOF</span>
+            </div>
+            <div class="chunk-pager-actions">
+              <button
+                type="button"
+                class="btn btn-secondary btn-xs"
+                :disabled="chunkLoading || chunkStartOffset === 0"
+                data-testid="file-editor-chunk-start"
+                @click="handleChunkStart"
+              >
+                Start
+              </button>
+              <button
+                type="button"
+                class="btn btn-secondary btn-xs"
+                :disabled="!canPrevChunk"
+                data-testid="file-editor-chunk-prev"
+                @click="handleChunkPrev"
+              >
+                Prev Chunk
+              </button>
+              <button
+                type="button"
+                class="btn btn-secondary btn-xs"
+                :disabled="!canNextChunk"
+                data-testid="file-editor-chunk-next"
+                @click="handleChunkNext"
+              >
+                Next Chunk
+              </button>
+              <button
+                type="button"
+                class="btn btn-primary btn-xs"
+                :disabled="chunkLoading"
+                data-testid="file-editor-chunk-tail"
+                @click="handleChunkTail"
+              >
+                <span v-if="chunkLoading" class="spinner" aria-hidden="true" />
+                <span>Jump to End (Tail)</span>
+              </button>
+            </div>
+          </div>
+
+          <div v-if="chunkError" class="alert-banner" role="alert">
+            <BaseIcon name="alert-circle" :size="16" />
+            <span>{{ chunkError }}</span>
           </div>
 
           <div class="editor-toolbar">
@@ -427,20 +654,19 @@ onUnmounted(() => {
             </span>
           </div>
 
-          <div v-if="activeView === EDITOR_VIEW.EDIT" class="code-editor-shell">
-            <pre ref="gutterRef" class="line-gutter font-mono" aria-hidden="true">{{ lineNumbersText }}</pre>
-            <textarea
-              v-model="draftContent"
-              class="code-textarea font-mono"
-              data-testid="file-editor-textarea"
-              spellcheck="false"
-              wrap="off"
-              :readonly="isTruncatedFile"
-              :disabled="saving"
-              aria-label="File content editor"
-              @scroll="syncGutterScroll"
-            />
-          </div>
+          <CodeEditor
+            v-if="activeView === EDITOR_VIEW.EDIT"
+            v-model="draftContent"
+            :filename="filePath"
+            :readonly="isTruncatedFile || chunkPagerActive"
+            :disabled="saving"
+            textarea-test-id="file-editor-textarea"
+            gutter-test-id="file-editor-gutter"
+            aria-label="File content editor"
+            min-height="360px"
+            max-height="46vh"
+            @save="handleSave"
+          />
 
           <div v-else class="diff-view font-mono" data-testid="file-editor-diff-view">
             <div v-if="diffSummary.added === 0 && diffSummary.removed === 0" class="diff-empty">
@@ -525,10 +751,8 @@ onUnmounted(() => {
 .editor-skeleton { display: flex; flex-direction: column; gap: 10px; }
 .binary-panel { display: flex; flex-direction: column; align-items: center; text-align: center; gap: 12px; padding: 32px 16px; border-radius: var(--rounded-md); border: 1px solid var(--color-border-subtle); background-color: var(--surface-1); color: var(--text-secondary); }
 .binary-copy { display: flex; flex-direction: column; gap: 4px; max-width: 460px; }
-.code-editor-shell { display: grid; grid-template-columns: 48px minmax(0, 1fr); border: 1px solid var(--color-border-strong); border-radius: var(--rounded-md); background-color: var(--bg-terminal); overflow: hidden; height: min(400px, 46vh); }
-.line-gutter { margin: 0; padding: 10px 8px; border-right: 1px solid var(--color-border-subtle); background-color: var(--surface-1); color: var(--text-muted); font-size: 12px; line-height: 1.5; text-align: right; overflow: hidden; user-select: none; white-space: pre; }
-.code-textarea { width: 100%; height: 100%; margin: 0; padding: 10px 12px; border: 0; background-color: transparent; color: var(--text-primary); font-size: 12px; line-height: 1.5; resize: none; overflow: auto; }
-.code-textarea:focus { outline: none; }
+.chunk-pager-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 8px 12px; border-radius: var(--rounded-md); border: 1px solid var(--color-border-subtle); background-color: var(--surface-1); }
+.chunk-pager-meta, .chunk-pager-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; color: var(--text-secondary); }
 .diff-view { border: 1px solid var(--color-border-strong); border-radius: var(--rounded-md); background-color: var(--bg-terminal); max-height: min(400px, 46vh); overflow: auto; font-size: 12px; line-height: 1.5; }
 .diff-empty { padding: 16px; color: var(--text-muted); text-align: center; }
 .diff-row { display: grid; grid-template-columns: 44px 44px minmax(0, 1fr); gap: 8px; padding: 1px 10px; white-space: pre; }

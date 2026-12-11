@@ -12,11 +12,13 @@ import {
   DEPLOY_SLOT,
   DEPLOY_TRIGGER_KIND,
   buildDeployAppCreateApprovalPayload,
+  buildDeployAppUpdateApprovalPayload,
   buildDeployRollbackApprovalPayload,
   buildDeployTriggerApprovalPayload,
   isPrivilegedDeployConfig,
   type DeployAppDto,
   type DeployReleaseDto,
+  type DeployRuntimeContainerDto,
 } from '@/api/deployApps';
 import type { HostSummaryDto } from '@/api/hosts';
 import {
@@ -400,6 +402,7 @@ describe('Stage 6 Track 3A Wave 3A-3 — Live Streaming, Blue-Green Deploy & Ngi
                   state: 'running',
                   status: 'Up 3 minutes (healthy)',
                   ports: ['127.0.0.1:41234->8080/tcp'],
+                  created_at: '2026-12-11T07:57:00Z',
                   labels: {
                     'com.k8sagents.git_deploy.slug': 'payments-api',
                     'com.k8sagents.git_deploy.slot': 'green',
@@ -1100,5 +1103,482 @@ describe('Stage 6 Track 3A Wave 3A-3 — Live Streaming, Blue-Green Deploy & Ngi
     expect(scriptStreamUrl).toContain(`/api/v1/hosts/${NODE_ID}/scripts/${RUN_ID}/stream`);
     expect(srWrap.text()).toContain('live-script-line-1');
     srWrap.unmount();
+  });
+
+  it('T6: 4-Eyes approval payloads match Wave 3A-2 deploy/spec.rs 1:1 across create, update, trigger, rollback, and DeployAppModal Team 4-Eyes', async () => {
+    // 1. DeployRuntimeContainerDto.created_at matches DockerContainerSummary RFC3339 wire type
+    const sampleContainer: DeployRuntimeContainerDto = {
+      id: 'ctr-rfc3339',
+      names: ['/k8sagents-app-payments-api-green'],
+      image: 'k8sagents-app-payments-api:abcdef12',
+      state: 'running',
+      status: 'Up 2 minutes',
+      ports: ['127.0.0.1:41234->8080/tcp'],
+      created_at: '2026-12-11T08:00:00Z',
+    };
+    expect(sampleContainer.created_at).toBe('2026-12-11T08:00:00Z');
+
+    // 2. Create payload: includes all 10 Stage 6 conditional fields when non-default + normalizes domain lowercase & network trimmed
+    expect(
+      buildDeployAppCreateApprovalPayload({
+        slug: 'payments-api',
+        build_kind: DEPLOY_BUILD_KIND.DOCKERFILE,
+        node_id: NODE_ID,
+        repo_url: 'https://example.com/org/payments.git',
+        target_port: 8080,
+        host_port: null,
+        allow_bind_mounts: false,
+        auto_deploy: true,
+        require_approval: false,
+        allow_existing_volumes: true,
+        nginx_auto_proxy: true,
+        public_domain: '  Pay.Example.COM  ',
+        volume_bindings: [{ source: ' payments-data ', target: ' /data ', read_only: true }],
+        docker_network: '  App-Net  ',
+        memory_mb: 512,
+        cpu_millicores: 1000,
+        healthcheck_kind: DEPLOY_HEALTHCHECK_KIND.HTTP,
+        healthcheck_path: ' /readyz ',
+        healthcheck_timeout_secs: 30,
+      }),
+    ).toEqual({
+      slug: 'payments-api',
+      build_kind: 'dockerfile',
+      node_id: NODE_ID,
+      cluster_id: null,
+      k8s_namespace: null,
+      repo_url: 'https://example.com/org/payments.git',
+      branch: 'main',
+      dockerfile_path: 'Dockerfile',
+      compose_path: null,
+      manifest_path: null,
+      build_context_dir: '.',
+      allow_bind_mounts: false,
+      auto_deploy: true,
+      require_approval: false,
+      target_port: 8080,
+      host_port: null,
+      allow_existing_volumes: true,
+      nginx_auto_proxy: true,
+      public_domain: 'pay.example.com',
+      volume_bindings: [{ source: 'payments-data', target: '/data', read_only: true }],
+      docker_network: 'App-Net',
+      memory_mb: 512,
+      cpu_millicores: 1000,
+      healthcheck_kind: 'http',
+      healthcheck_path: '/readyz',
+      healthcheck_timeout_secs: 30,
+    });
+
+    // 3. Create payload: omits ALL 10 Stage 6 keys when at defaults/null/empty/false
+    const defaultCreatePayload = buildDeployAppCreateApprovalPayload({
+      slug: 'plain-api',
+      build_kind: DEPLOY_BUILD_KIND.DOCKERFILE,
+      node_id: NODE_ID,
+      repo_url: 'https://example.com/org/plain.git',
+      allow_existing_volumes: false,
+      nginx_auto_proxy: false,
+      public_domain: '   ',
+      volume_bindings: [],
+      docker_network: '   ',
+      memory_mb: null,
+      cpu_millicores: null,
+      healthcheck_kind: DEPLOY_HEALTHCHECK_KIND.TCP,
+      healthcheck_path: '/healthz',
+      healthcheck_timeout_secs: 15,
+    });
+    expect(defaultCreatePayload).toEqual({
+      slug: 'plain-api',
+      build_kind: 'dockerfile',
+      node_id: NODE_ID,
+      cluster_id: null,
+      k8s_namespace: null,
+      repo_url: 'https://example.com/org/plain.git',
+      branch: 'main',
+      dockerfile_path: 'Dockerfile',
+      compose_path: null,
+      manifest_path: null,
+      build_context_dir: '.',
+      allow_bind_mounts: false,
+      auto_deploy: false,
+      require_approval: false,
+      target_port: null,
+      host_port: null,
+    });
+    for (const omittedKey of [
+      'allow_existing_volumes',
+      'nginx_auto_proxy',
+      'public_domain',
+      'volume_bindings',
+      'docker_network',
+      'memory_mb',
+      'cpu_millicores',
+      'healthcheck_kind',
+      'healthcheck_path',
+      'healthcheck_timeout_secs',
+      'clear_memory_mb',
+      'clear_cpu_millicores',
+      'clear_docker_network',
+    ]) {
+      expect(omittedKey in defaultCreatePayload).toBe(false);
+    }
+
+    // 3b. Standalone public_domain (without nginx_auto_proxy) and healthcheck_kind='container' are still included
+    const standaloneDomainPayload = buildDeployAppCreateApprovalPayload({
+      slug: 'edge-api',
+      build_kind: DEPLOY_BUILD_KIND.DOCKERFILE,
+      node_id: NODE_ID,
+      repo_url: 'https://example.com/org/edge.git',
+      nginx_auto_proxy: false,
+      public_domain: 'Edge.Example.COM',
+      healthcheck_kind: DEPLOY_HEALTHCHECK_KIND.CONTAINER,
+    });
+    expect(standaloneDomainPayload.public_domain).toBe('edge.example.com');
+    expect(standaloneDomainPayload.healthcheck_kind).toBe('container');
+    expect('nginx_auto_proxy' in standaloneDomainPayload).toBe(false);
+
+    // 4. Update payload: binds update-only clear_* flags ONLY when true and omits when false
+    const updateWithClears = buildDeployAppUpdateApprovalPayload(
+      APP_ID,
+      {
+        slug: 'payments-api',
+        build_kind: DEPLOY_BUILD_KIND.DOCKERFILE,
+        node_id: NODE_ID,
+        repo_url: 'https://example.com/org/payments.git',
+        memory_mb: null,
+        cpu_millicores: null,
+        docker_network: null,
+      },
+      {
+        clear_memory_mb: true,
+        clear_cpu_millicores: true,
+        clear_docker_network: true,
+      },
+    );
+    expect(updateWithClears).toEqual({
+      app_id: APP_ID,
+      slug: 'payments-api',
+      build_kind: 'dockerfile',
+      node_id: NODE_ID,
+      cluster_id: null,
+      k8s_namespace: null,
+      repo_url: 'https://example.com/org/payments.git',
+      branch: 'main',
+      dockerfile_path: 'Dockerfile',
+      compose_path: null,
+      manifest_path: null,
+      build_context_dir: '.',
+      allow_bind_mounts: false,
+      auto_deploy: false,
+      require_approval: false,
+      target_port: null,
+      host_port: null,
+      clear_memory_mb: true,
+      clear_cpu_millicores: true,
+      clear_docker_network: true,
+    });
+    expect('memory_mb' in updateWithClears).toBe(false);
+    expect('cpu_millicores' in updateWithClears).toBe(false);
+    expect('docker_network' in updateWithClears).toBe(false);
+
+    const updateWithoutClears = buildDeployAppUpdateApprovalPayload(
+      APP_ID,
+      {
+        slug: 'payments-api',
+        build_kind: DEPLOY_BUILD_KIND.DOCKERFILE,
+        node_id: NODE_ID,
+        repo_url: 'https://example.com/org/payments.git',
+      },
+      {
+        clear_memory_mb: false,
+        clear_cpu_millicores: false,
+        clear_docker_network: false,
+      },
+    );
+    expect('clear_memory_mb' in updateWithoutClears).toBe(false);
+    expect('clear_cpu_millicores' in updateWithoutClears).toBe(false);
+    expect('clear_docker_network' in updateWithoutClears).toBe(false);
+
+    // 5. Trigger & Rollback payloads: unconditional target_port/host_port + all 10 Stage 6 fields + exact omission on defaults
+    const fullApp = makeApp({
+      target_port: 8080,
+      host_port: 8443,
+      public_domain: '  Pay.Example.COM ',
+      healthcheck_kind: DEPLOY_HEALTHCHECK_KIND.HTTP,
+      healthcheck_path: '/readyz',
+      healthcheck_timeout_secs: 25,
+      nginx_auto_proxy: true,
+      memory_mb: 512,
+      cpu_millicores: 1000,
+      docker_network: ' App-Net ',
+      volume_bindings: [{ source: 'payments-data', target: '/data', read_only: false }],
+      allow_existing_volumes: true,
+    });
+    const rel = makeRelease();
+    expect(buildDeployTriggerApprovalPayload(fullApp, 'main', 'abc123', ['r-b', 'r-a'])).toEqual({
+      app_id: APP_ID,
+      repo_url: fullApp.repo_url,
+      branch: 'main',
+      commit_sha: 'abc123',
+      build_kind: 'dockerfile',
+      node_id: NODE_ID,
+      cluster_id: null,
+      k8s_namespace: null,
+      dockerfile_path: 'Dockerfile',
+      compose_path: null,
+      manifest_path: null,
+      build_context_dir: '.',
+      allow_bind_mounts: false,
+      target_port: 8080,
+      host_port: 8443,
+      registry_ids: ['r-a', 'r-b'],
+      allow_existing_volumes: true,
+      nginx_auto_proxy: true,
+      public_domain: 'pay.example.com',
+      volume_bindings: [{ source: 'payments-data', target: '/data', read_only: false }],
+      docker_network: 'App-Net',
+      memory_mb: 512,
+      cpu_millicores: 1000,
+      healthcheck_kind: 'http',
+      healthcheck_path: '/readyz',
+      healthcheck_timeout_secs: 25,
+    });
+    expect(buildDeployRollbackApprovalPayload(fullApp, rel)).toEqual({
+      app_id: APP_ID,
+      release_id: REL_ID,
+      commit_sha: rel.commit_sha,
+      image_tag: rel.image_tag,
+      repo_url: fullApp.repo_url,
+      build_kind: 'dockerfile',
+      node_id: NODE_ID,
+      cluster_id: null,
+      k8s_namespace: null,
+      dockerfile_path: 'Dockerfile',
+      compose_path: null,
+      manifest_path: null,
+      build_context_dir: '.',
+      allow_bind_mounts: false,
+      target_port: 8080,
+      host_port: 8443,
+      allow_existing_volumes: true,
+      nginx_auto_proxy: true,
+      public_domain: 'pay.example.com',
+      volume_bindings: [{ source: 'payments-data', target: '/data', read_only: false }],
+      docker_network: 'App-Net',
+      memory_mb: 512,
+      cpu_millicores: 1000,
+      healthcheck_kind: 'http',
+      healthcheck_path: '/readyz',
+      healthcheck_timeout_secs: 25,
+    });
+
+    const defaultApp = makeApp({
+      target_port: null,
+      host_port: null,
+      public_domain: null,
+      healthcheck_kind: DEPLOY_HEALTHCHECK_KIND.TCP,
+      healthcheck_path: '/healthz',
+      healthcheck_timeout_secs: 15,
+      nginx_auto_proxy: false,
+      memory_mb: null,
+      cpu_millicores: null,
+      docker_network: null,
+      volume_bindings: [],
+      allow_existing_volumes: false,
+    });
+    const defaultTrigger = buildDeployTriggerApprovalPayload(defaultApp);
+    expect(defaultTrigger).toEqual({
+      app_id: APP_ID,
+      repo_url: defaultApp.repo_url,
+      branch: 'main',
+      commit_sha: null,
+      build_kind: 'dockerfile',
+      node_id: NODE_ID,
+      cluster_id: null,
+      k8s_namespace: null,
+      dockerfile_path: 'Dockerfile',
+      compose_path: null,
+      manifest_path: null,
+      build_context_dir: '.',
+      allow_bind_mounts: false,
+      target_port: null,
+      host_port: null,
+      registry_ids: [],
+    });
+    const defaultRollback = buildDeployRollbackApprovalPayload(defaultApp, rel);
+    expect(defaultRollback).toEqual({
+      app_id: APP_ID,
+      release_id: REL_ID,
+      commit_sha: rel.commit_sha,
+      image_tag: rel.image_tag,
+      repo_url: defaultApp.repo_url,
+      build_kind: 'dockerfile',
+      node_id: NODE_ID,
+      cluster_id: null,
+      k8s_namespace: null,
+      dockerfile_path: 'Dockerfile',
+      compose_path: null,
+      manifest_path: null,
+      build_context_dir: '.',
+      allow_bind_mounts: false,
+      target_port: null,
+      host_port: null,
+    });
+
+    // 6. Real-DOM DeployAppModal Team 4-Eyes create & edit approval requests emit exact synced Stage 6 fields & clear_* flags
+    const auth = useAuthStore();
+    auth.setSession(
+      'jwt-t3a-team',
+      makeProfile({
+        role: 'admin',
+        governance_mode: GOVERNANCE_MODE.TEAM_FOUR_EYES,
+        active_admin_count: 2,
+      }),
+    );
+
+    const capturedApprovals: Record<string, unknown>[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes('/api/v1/approvals') && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body ?? '{}')) as { payload?: Record<string, unknown> };
+        if (body.payload) capturedApprovals.push(body.payload);
+        return jsonRes(
+          {
+            data: { id: 'ffff1111-2222-4333-8444-555555555599', status: 'pending' },
+            meta: { request_id: 'ap-req' },
+          },
+          201,
+        );
+      }
+      return jsonRes({ data: [], meta: { request_id: 'def' } });
+    });
+
+    const setIn = (sel: string, val: string) => {
+      const el = document.body.querySelector<HTMLInputElement | HTMLSelectElement>(sel)!;
+      expect(el, `missing ${sel}`).toBeTruthy();
+      el.value = val;
+      el.dispatchEvent(new Event(el.tagName === 'SELECT' ? 'change' : 'input'));
+    };
+    const setChk = (sel: string, checked: boolean) => {
+      const el = document.body.querySelector<HTMLInputElement>(sel)!;
+      expect(el, `missing ${sel}`).toBeTruthy();
+      el.checked = checked;
+      el.dispatchEvent(new Event('change'));
+    };
+
+    const createModal = mount(DeployAppModal, {
+      props: { open: true, app: null, hosts: [makeHost()], clusters: [] },
+      global: { plugins: [ui] },
+      attachTo: document.body,
+    });
+    await flushPromises();
+    setIn('[data-testid="deploy-app-name-input"]', 'Payments API');
+    setIn('[data-testid="deploy-app-repo-input"]', 'https://example.com/org/payments.git');
+    setIn('[data-testid="deploy-app-target-port-input"]', '8080');
+    setIn('[data-testid="deploy-app-domain-input"]', 'Pay.Example.COM');
+    setChk('[data-testid="deploy-nginx-auto-proxy-toggle"]', true);
+    setIn('[data-testid="deploy-hc-kind-select"]', DEPLOY_HEALTHCHECK_KIND.HTTP);
+    setIn('[data-testid="deploy-hc-path-input"]', '/readyz');
+    setIn('[data-testid="deploy-hc-timeout-input"]', '25');
+    setIn('[data-testid="deploy-memory-mb-input"]', '512');
+    setIn('[data-testid="deploy-cpu-mcores-input"]', '1000');
+    setIn('[data-testid="deploy-docker-network-input"]', 'App-Net');
+    document.body.querySelector<HTMLButtonElement>('[data-testid="deploy-add-volume-btn"]')!.click();
+    await nextTick();
+    setIn('[data-testid="deploy-vol-source-0"]', 'payments-data');
+    setIn('[data-testid="deploy-vol-target-0"]', '/data');
+    setChk('[data-testid="deploy-allow-existing-volumes-checkbox"]', true);
+    await flushPromises();
+
+    document.body.querySelector<HTMLButtonElement>('[data-testid="four-eyes-request-btn"]')!.click();
+    await flushPromises();
+    expect(capturedApprovals[0]).toEqual({
+      slug: 'payments-api',
+      build_kind: 'dockerfile',
+      node_id: NODE_ID,
+      cluster_id: null,
+      k8s_namespace: null,
+      repo_url: 'https://example.com/org/payments.git',
+      branch: 'main',
+      dockerfile_path: 'Dockerfile',
+      compose_path: null,
+      manifest_path: null,
+      build_context_dir: '.',
+      allow_bind_mounts: false,
+      auto_deploy: false,
+      require_approval: false,
+      target_port: 8080,
+      host_port: null,
+      allow_existing_volumes: true,
+      nginx_auto_proxy: true,
+      public_domain: 'pay.example.com',
+      volume_bindings: [{ source: 'payments-data', target: '/data', read_only: false }],
+      docker_network: 'App-Net',
+      memory_mb: 512,
+      cpu_millicores: 1000,
+      healthcheck_kind: 'http',
+      healthcheck_path: '/readyz',
+      healthcheck_timeout_secs: 25,
+    });
+    createModal.unmount();
+
+    const editModal = mount(DeployAppModal, {
+      props: {
+        open: true,
+        app: makeApp({
+          healthcheck_kind: DEPLOY_HEALTHCHECK_KIND.HTTP,
+          healthcheck_path: '/readyz',
+          healthcheck_timeout_secs: 25,
+          memory_mb: 512,
+          cpu_millicores: 1000,
+          docker_network: 'app-net',
+        }),
+        hosts: [makeHost()],
+        clusters: [],
+      },
+      global: { plugins: [ui] },
+      attachTo: document.body,
+    });
+    await flushPromises();
+    setIn('[data-testid="deploy-memory-mb-input"]', '');
+    setIn('[data-testid="deploy-cpu-mcores-input"]', '');
+    setIn('[data-testid="deploy-docker-network-input"]', '');
+    await flushPromises();
+
+    document.body.querySelector<HTMLButtonElement>('[data-testid="four-eyes-request-btn"]')!.click();
+    await flushPromises();
+    expect(capturedApprovals[1]).toEqual({
+      app_id: APP_ID,
+      slug: 'payments-api',
+      build_kind: 'dockerfile',
+      node_id: NODE_ID,
+      cluster_id: null,
+      k8s_namespace: null,
+      repo_url: 'https://example.com/org/payments.git',
+      branch: 'main',
+      dockerfile_path: 'Dockerfile',
+      compose_path: null,
+      manifest_path: null,
+      build_context_dir: '.',
+      allow_bind_mounts: false,
+      auto_deploy: true,
+      require_approval: false,
+      target_port: 8080,
+      host_port: null,
+      allow_existing_volumes: true,
+      nginx_auto_proxy: true,
+      public_domain: 'pay.example.com',
+      volume_bindings: [{ source: 'payments-data', target: '/data', read_only: false }],
+      healthcheck_kind: 'http',
+      healthcheck_path: '/readyz',
+      healthcheck_timeout_secs: 25,
+      clear_memory_mb: true,
+      clear_cpu_millicores: true,
+      clear_docker_network: true,
+    });
+    expect('memory_mb' in (capturedApprovals[1] ?? {})).toBe(false);
+    expect('cpu_millicores' in (capturedApprovals[1] ?? {})).toBe(false);
+    expect('docker_network' in (capturedApprovals[1] ?? {})).toBe(false);
+    editModal.unmount();
   });
 });

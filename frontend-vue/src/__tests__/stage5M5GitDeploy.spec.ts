@@ -329,7 +329,10 @@ describe('Stage 5 M5 Wave 5C — Pillar A: Coolify Git-to-Deploy CI/CD UI (3-Cla
       manifest_path: null,
       build_context_dir: '.',
       allow_bind_mounts: false,
+      target_port: 8080,
+      host_port: 8080,
       registry_ids: ['reg-a', 'reg-b'],
+      public_domain: 'api.example.com',
     });
 
     const rel = makeRelease();
@@ -348,6 +351,9 @@ describe('Stage 5 M5 Wave 5C — Pillar A: Coolify Git-to-Deploy CI/CD UI (3-Cla
       manifest_path: null,
       build_context_dir: '.',
       allow_bind_mounts: false,
+      target_port: 8080,
+      host_port: 8080,
+      public_domain: 'api.example.com',
     });
   });
 

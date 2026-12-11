@@ -172,6 +172,29 @@ const approvalPayload = computed<Record<string, unknown> | null>(() => {
   const effDomain = clearPublicDomain.value
     ? null
     : publicDomain.value.trim() || ex?.public_domain || null;
+  const parsedHcTimeout = parseOptIntInRange(
+    healthcheckTimeoutSecs.value,
+    MIN_DEPLOY_HEALTHCHECK_TIMEOUT_SECS,
+    MAX_DEPLOY_HEALTHCHECK_TIMEOUT_SECS,
+  );
+  const parsedMemoryMb = parseOptIntInRange(memoryMb.value, MIN_DEPLOY_MEMORY_MB, MAX_DEPLOY_MEMORY_MB);
+  const parsedCpuMillicores = parseOptIntInRange(
+    cpuMillicores.value,
+    MIN_DEPLOY_CPU_MILLICORES,
+    MAX_DEPLOY_CPU_MILLICORES,
+  );
+  const cleanDockerNetwork = dockerNetwork.value.trim();
+  const clearMemoryMb = Boolean(
+    !isK8sKind.value && ex && parsedMemoryMb === null && ex.memory_mb !== null && ex.memory_mb !== undefined,
+  );
+  const clearCpuMillicores = Boolean(
+    !isK8sKind.value &&
+      ex &&
+      parsedCpuMillicores === null &&
+      ex.cpu_millicores !== null &&
+      ex.cpu_millicores !== undefined,
+  );
+  const clearDockerNetwork = Boolean(!isK8sKind.value && ex && !cleanDockerNetwork && ex.docker_network);
   const cleanVols: DeployVolumeBinding[] = isDockerfileKind.value
     ? volumeBindings.value.map((v) => ({
         source: v.source.trim(),
@@ -196,13 +219,29 @@ const approvalPayload = computed<Record<string, unknown> | null>(() => {
     nginx_auto_proxy: !isK8sKind.value && nginxAutoProxy.value,
     public_domain: effDomain,
     volume_bindings: cleanVols,
+    docker_network: !isK8sKind.value ? cleanDockerNetwork || null : null,
+    memory_mb: !isK8sKind.value ? parsedMemoryMb : null,
+    cpu_millicores: !isK8sKind.value ? parsedCpuMillicores : null,
+    healthcheck_kind: !isK8sKind.value
+      ? healthcheckKind.value
+      : (ex?.healthcheck_kind ?? DEPLOY_HEALTHCHECK_KIND.TCP),
+    healthcheck_path: !isK8sKind.value
+      ? healthcheckPath.value.trim() || DEFAULT_DEPLOY_HEALTHCHECK_PATH
+      : (ex?.healthcheck_path || DEFAULT_DEPLOY_HEALTHCHECK_PATH),
+    healthcheck_timeout_secs: !isK8sKind.value
+      ? (parsedHcTimeout ?? ex?.healthcheck_timeout_secs ?? DEFAULT_DEPLOY_HEALTHCHECK_TIMEOUT_SECS)
+      : (ex?.healthcheck_timeout_secs ?? DEFAULT_DEPLOY_HEALTHCHECK_TIMEOUT_SECS),
     auto_deploy: autoDeploy.value,
     require_approval: requireApproval.value,
-    target_port: clearPorts.value ? null : parseOptPort(targetPort.value) ?? ex?.target_port ?? null,
-    host_port: clearPorts.value ? null : parseOptPort(hostPort.value) ?? ex?.host_port ?? null,
+    target_port: isK8sKind.value ? null : clearPorts.value ? null : parseOptPort(targetPort.value) ?? ex?.target_port ?? null,
+    host_port: isK8sKind.value ? null : clearPorts.value ? null : parseOptPort(hostPort.value) ?? ex?.host_port ?? null,
   };
   return ex
-    ? buildDeployAppUpdateApprovalPayload(ex.id, specInput)
+    ? buildDeployAppUpdateApprovalPayload(ex.id, specInput, {
+        clear_memory_mb: clearMemoryMb,
+        clear_cpu_millicores: clearCpuMillicores,
+        clear_docker_network: clearDockerNetwork,
+      })
     : buildDeployAppCreateApprovalPayload(specInput);
 });
 

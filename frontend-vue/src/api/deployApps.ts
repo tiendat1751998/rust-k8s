@@ -81,7 +81,7 @@ export interface DeployRuntimeContainerDto {
   state: string;
   status: string;
   ports: string[];
-  created_at?: number | null;
+  created_at?: string | null;
   labels?: Record<string, string>;
 }
 
@@ -214,8 +214,20 @@ export interface DeployAppSpecInput {
   compose_path?: string | null; manifest_path?: string | null; build_context_dir?: string | null;
   allow_bind_mounts?: boolean; allow_existing_volumes?: boolean; nginx_auto_proxy?: boolean;
   public_domain?: string | null; volume_bindings?: DeployVolumeBinding[];
+  docker_network?: string | null;
+  memory_mb?: number | null;
+  cpu_millicores?: number | null;
+  healthcheck_kind?: HealthcheckKind | null;
+  healthcheck_path?: string | null;
+  healthcheck_timeout_secs?: number | null;
   auto_deploy?: boolean; require_approval?: boolean;
   target_port?: number | null; host_port?: number | null;
+}
+
+export interface DeployAppUpdateClearFlags {
+  clear_memory_mb?: boolean;
+  clear_cpu_millicores?: boolean;
+  clear_docker_network?: boolean;
 }
 
 export const deriveDeploySlug = (name: string): string =>
@@ -282,6 +294,12 @@ function insertStage6ApprovalFields(
     nginx_auto_proxy?: boolean;
     public_domain?: string | null;
     volume_bindings?: readonly DeployVolumeBinding[];
+    docker_network?: string | null;
+    memory_mb?: number | null;
+    cpu_millicores?: number | null;
+    healthcheck_kind?: HealthcheckKind | null;
+    healthcheck_path?: string | null;
+    healthcheck_timeout_secs?: number | null;
   },
 ): void {
   if (spec.allow_existing_volumes) {
@@ -289,7 +307,10 @@ function insertStage6ApprovalFields(
   }
   if (spec.nginx_auto_proxy) {
     obj.nginx_auto_proxy = true;
-    obj.public_domain = spec.public_domain?.trim() || null;
+  }
+  const normalizedDomain = spec.public_domain?.trim().toLowerCase() || null;
+  if (normalizedDomain) {
+    obj.public_domain = normalizedDomain;
   }
   if (spec.volume_bindings && spec.volume_bindings.length > 0) {
     obj.volume_bindings = spec.volume_bindings.map((v) => ({
@@ -297,6 +318,31 @@ function insertStage6ApprovalFields(
       target: v.target.trim(),
       read_only: Boolean(v.read_only),
     }));
+  }
+  const normalizedNetwork = spec.docker_network?.trim() || null;
+  if (normalizedNetwork) {
+    obj.docker_network = normalizedNetwork;
+  }
+  if (typeof spec.memory_mb === 'number' && Number.isFinite(spec.memory_mb)) {
+    obj.memory_mb = spec.memory_mb;
+  }
+  if (typeof spec.cpu_millicores === 'number' && Number.isFinite(spec.cpu_millicores)) {
+    obj.cpu_millicores = spec.cpu_millicores;
+  }
+  const hcKind = spec.healthcheck_kind ?? DEPLOY_HEALTHCHECK_KIND.TCP;
+  if (hcKind !== DEPLOY_HEALTHCHECK_KIND.TCP) {
+    obj.healthcheck_kind = hcKind;
+  }
+  const hcPath = spec.healthcheck_path?.trim() || DEFAULT_DEPLOY_HEALTHCHECK_PATH;
+  if (hcPath !== DEFAULT_DEPLOY_HEALTHCHECK_PATH) {
+    obj.healthcheck_path = hcPath;
+  }
+  const hcTimeout =
+    typeof spec.healthcheck_timeout_secs === 'number' && Number.isFinite(spec.healthcheck_timeout_secs)
+      ? spec.healthcheck_timeout_secs
+      : DEFAULT_DEPLOY_HEALTHCHECK_TIMEOUT_SECS;
+  if (hcTimeout !== DEFAULT_DEPLOY_HEALTHCHECK_TIMEOUT_SECS) {
+    obj.healthcheck_timeout_secs = hcTimeout;
   }
 }
 
@@ -319,28 +365,48 @@ function normalizeSpecFields(input: DeployAppSpecInput): Record<string, unknown>
     allow_bind_mounts: isK8s ? false : Boolean(input.allow_bind_mounts),
     auto_deploy: Boolean(input.auto_deploy),
     require_approval: Boolean(input.require_approval),
-    target_port: input.target_port ?? null,
-    host_port: input.host_port ?? null,
+    target_port: isK8s ? null : (input.target_port ?? null),
+    host_port: isK8s ? null : (input.host_port ?? null),
   };
-  if (!isK8s) {
-    insertStage6ApprovalFields(obj, {
-      allow_existing_volumes: input.allow_existing_volumes,
-      nginx_auto_proxy: input.nginx_auto_proxy,
-      public_domain: input.public_domain,
-      volume_bindings: isDf ? input.volume_bindings : undefined,
-    });
-  }
+  insertStage6ApprovalFields(obj, {
+    allow_existing_volumes: isK8s ? false : input.allow_existing_volumes,
+    nginx_auto_proxy: isK8s ? false : input.nginx_auto_proxy,
+    public_domain: input.public_domain,
+    volume_bindings: isK8s ? undefined : input.volume_bindings,
+    docker_network: isK8s ? null : input.docker_network,
+    memory_mb: isK8s ? null : input.memory_mb,
+    cpu_millicores: isK8s ? null : input.cpu_millicores,
+    healthcheck_kind: input.healthcheck_kind,
+    healthcheck_path: input.healthcheck_path,
+    healthcheck_timeout_secs: input.healthcheck_timeout_secs,
+  });
   return obj;
 }
 
-/** 1:1 parity with `crates/control-plane/src/deploy/spec.rs:582-686` & `apps.rs:571,645`. */
+/** 1:1 parity with `crates/control-plane/src/deploy/spec.rs:759-986` & `apps.rs:434,610`. */
 export const buildDeployAppCreateApprovalPayload = (input: DeployAppSpecInput): Record<string, unknown> =>
   normalizeSpecFields(input);
 
-export const buildDeployAppUpdateApprovalPayload = (appId: string, input: DeployAppSpecInput): Record<string, unknown> => ({
-  app_id: appId.trim(),
-  ...normalizeSpecFields(input),
-});
+export function buildDeployAppUpdateApprovalPayload(
+  appId: string,
+  input: DeployAppSpecInput,
+  clear?: DeployAppUpdateClearFlags,
+): Record<string, unknown> {
+  const payload: Record<string, unknown> = {
+    app_id: appId.trim(),
+    ...normalizeSpecFields(input),
+  };
+  if (clear?.clear_memory_mb) {
+    payload.clear_memory_mb = true;
+  }
+  if (clear?.clear_cpu_millicores) {
+    payload.clear_cpu_millicores = true;
+  }
+  if (clear?.clear_docker_network) {
+    payload.clear_docker_network = true;
+  }
+  return payload;
+}
 
 export function isDeployVolumeBindMount(source: string): boolean {
   const s = source.trim();
@@ -442,7 +508,8 @@ export function buildDeployTriggerApprovalPayload(
     commit_sha: commitSha?.trim() || null, build_kind: app.build_kind, node_id: app.node_id,
     cluster_id: app.cluster_id, k8s_namespace: app.k8s_namespace, dockerfile_path: app.dockerfile_path,
     compose_path: app.compose_path, manifest_path: app.manifest_path,
-    build_context_dir: app.build_context_dir, allow_bind_mounts: app.allow_bind_mounts, registry_ids: sortedRegs,
+    build_context_dir: app.build_context_dir, allow_bind_mounts: app.allow_bind_mounts,
+    target_port: app.target_port ?? null, host_port: app.host_port ?? null, registry_ids: sortedRegs,
   };
   insertStage6ApprovalFields(payload, app);
   return payload;
@@ -458,6 +525,7 @@ export function buildDeployRollbackApprovalPayload(
     node_id: app.node_id, cluster_id: app.cluster_id, k8s_namespace: app.k8s_namespace,
     dockerfile_path: app.dockerfile_path, compose_path: app.compose_path, manifest_path: app.manifest_path,
     build_context_dir: app.build_context_dir, allow_bind_mounts: app.allow_bind_mounts,
+    target_port: app.target_port ?? null, host_port: app.host_port ?? null,
   };
   insertStage6ApprovalFields(payload, app);
   return payload;

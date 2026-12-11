@@ -241,8 +241,9 @@ async function buildPayloadForVector(v: GoldenVector): Promise<Record<string, un
     case 'v06_host_nginx_wizard_apply': {
       const rendered = optStr(inp, 'rendered_content', 'content', 'renderedContent');
       const contentSha =
-        optStr(inp, 'content_sha256', 'contentSha256') ??
-        (rendered !== null ? await sha256HexUtf8(rendered) : null);
+        rendered !== null
+          ? await sha256HexUtf8(rendered)
+          : optStr(inp, 'content_sha256', 'contentSha256');
       if (!contentSha) {
         throw new Error('v06_host_nginx_wizard_apply requires content_sha256 or rendered_content');
       }

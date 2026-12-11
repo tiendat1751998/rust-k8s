@@ -23,6 +23,7 @@ import {
   FIREWALL_DIRECTION,
   FIREWALL_PROTOCOL,
 } from '@/api/sysops';
+import rawGoldenFixture from '../../../tests/fixtures/stage7_wire_golden_vectors.json';
 import {
   evaluateGoldenVector,
   STAGE7_GOLDEN_VECTOR_IDS,
@@ -537,4 +538,36 @@ describe('Stage 7 Wave 7B — Canonical 4-Eyes / Step-Up Wire Golden Vector Runn
       /Unsupported Stage 7 golden vector id/,
     );
   });
+});
+
+const sharedGoldenFixture = rawGoldenFixture as unknown as GoldenVectorsFile;
+
+describe('Stage 7 Wave 7C — Shared Rust-Generated Golden Fixture Parity (v01..v10)', () => {
+  it('Class 1: Shared fixture has schema_version === 1 and all 10 canonical vector IDs with zero silent skips', () => {
+    expect(sharedGoldenFixture.schema_version).toBe(1);
+    expect(sharedGoldenFixture.canonicalization_rules).toEqual({
+      object_key_order: 'utf8_lexicographical_recursive',
+      whitespace: 'compact_none',
+      null_handling: 'preserve_explicit_null_drop_undefined',
+      digest: 'sha256_lowercase_hex_64',
+    });
+    expect(sharedGoldenFixture.vectors).toHaveLength(10);
+    expect(sharedGoldenFixture.vectors.map((v) => v.id)).toEqual([...STAGE7_GOLDEN_VECTOR_IDS]);
+  });
+
+  it.each(sharedGoldenFixture.vectors)(
+    'Class 1: Rust↔TS wire parity for $id ($action_kind)',
+    async (vector) => {
+      const result = await evaluateGoldenVector(vector);
+      expect(result.payload, `payload mismatch for ${vector.id}`).toEqual(vector.expected_payload);
+      expect(result.canonical_json, `canonical JSON mismatch for ${vector.id}`).toBe(
+        vector.expected_canonical_json,
+      );
+      expect(result.sha256_hex, `SHA-256 format mismatch for ${vector.id}`).toMatch(SHA256_HEX_RE);
+      expect(result.sha256_hex, `SHA-256 mismatch for ${vector.id}`).toBe(
+        vector.expected_sha256_hex,
+      );
+      expect(result.canonical_json).not.toMatch(/":\s/);
+    },
+  );
 });

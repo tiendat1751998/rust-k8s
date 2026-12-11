@@ -4,10 +4,12 @@
 
 pub mod backup_contracts;
 pub mod compose_guard;
+mod compose_yaml_parser;
 pub mod db_ops;
 pub mod db_ops_ext;
 pub mod devsecops;
 pub mod docker_ops_contracts;
+mod docker_ops_wire;
 pub mod docker_stacks;
 pub mod error;
 pub mod git_deploy;

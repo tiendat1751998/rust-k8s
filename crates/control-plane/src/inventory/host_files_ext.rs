@@ -34,7 +34,7 @@ use crate::inventory::host_files::{
     map_query_rejection, record_host_file_audit,
 };
 use crate::workloads::docker_exec::unexpected_resp_err;
-use crate::workloads::rbac_scope::{RequestAuditCtx, check_docker_node_scope};
+use crate::workloads::rbac_scope::RequestAuditCtx;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -64,8 +64,7 @@ pub async fn read_host_file_chunk(
         .length
         .unwrap_or(HOST_FILE_CHUNK_BYTES as u32)
         .clamp(1, HOST_FILE_CHUNK_BYTES as u32);
-    ensure_node_in_workspace_pg(&state, ctx.ws.workspace_id, node_id).await?;
-    check_docker_node_scope(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
+    ensure_node_in_workspace_pg(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
 
     let chunk = dispatch_read_chunk_with_mode(
         &state,
@@ -92,8 +91,7 @@ pub async fn move_host_path(
     let node_id: NodeId = raw_id.parse()?;
     let req = map_json_rejection(payload)?;
     req.validate()?;
-    ensure_node_in_workspace_pg(&state, ctx.ws.workspace_id, node_id).await?;
-    check_docker_node_scope(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
+    ensure_node_in_workspace_pg(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
 
     let authz = authorize_host_file_mutation(
         &state,
@@ -153,8 +151,7 @@ pub async fn copy_host_path(
     let node_id: NodeId = raw_id.parse()?;
     let req = map_json_rejection(payload)?;
     req.validate()?;
-    ensure_node_in_workspace_pg(&state, ctx.ws.workspace_id, node_id).await?;
-    check_docker_node_scope(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
+    ensure_node_in_workspace_pg(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
 
     let authz = authorize_host_file_mutation(
         &state,
@@ -217,8 +214,7 @@ pub async fn chmod_host_path(
     let node_id: NodeId = raw_id.parse()?;
     let req = map_json_rejection(payload)?;
     req.validate()?;
-    ensure_node_in_workspace_pg(&state, ctx.ws.workspace_id, node_id).await?;
-    check_docker_node_scope(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
+    ensure_node_in_workspace_pg(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
 
     let authz = authorize_host_file_mutation(
         &state,
@@ -275,8 +271,7 @@ pub async fn search_host_files(
     let node_id: NodeId = raw_id.parse()?;
     let req = map_json_rejection(payload)?;
     req.validate()?;
-    ensure_node_in_workspace_pg(&state, ctx.ws.workspace_id, node_id).await?;
-    check_docker_node_scope(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
+    ensure_node_in_workspace_pg(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
 
     match dispatch_file_rpc(
         &state,
@@ -304,8 +299,7 @@ pub async fn compress_host_paths(
     let node_id: NodeId = raw_id.parse()?;
     let req = map_json_rejection(payload)?;
     req.validate()?;
-    ensure_node_in_workspace_pg(&state, ctx.ws.workspace_id, node_id).await?;
-    check_docker_node_scope(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
+    ensure_node_in_workspace_pg(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
 
     let authz = authorize_host_file_mutation(
         &state,
@@ -369,8 +363,7 @@ pub async fn extract_host_archive(
     let node_id: NodeId = raw_id.parse()?;
     let req = map_json_rejection(payload)?;
     req.validate()?;
-    ensure_node_in_workspace_pg(&state, ctx.ws.workspace_id, node_id).await?;
-    check_docker_node_scope(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
+    ensure_node_in_workspace_pg(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
 
     let authz = authorize_host_file_mutation(
         &state,

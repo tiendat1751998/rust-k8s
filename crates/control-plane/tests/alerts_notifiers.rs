@@ -44,6 +44,12 @@ fn ssrf_validator_blocks_loopback_metadata_mapped_v6_private_and_userinfo() {
         "https://224.0.0.1/mcast",
         "https://localhost/alert",
         "https://localhost./alert",
+        "https://localhost.localdomain/alert",
+        "https://ip6-localhost/alert",
+        "https://kubernetes.default.svc/alert",
+        "https://api.prod.svc/alert",
+        "https://api.prod.svc.cluster.local/alert",
+        "https://metadata.google.internal/computeMetadata/v1/",
     ] {
         let res = prod.validate_url_syntax(bad_url).and_then(|u| {
             if let Some(host) = u.host_str()

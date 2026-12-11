@@ -426,6 +426,7 @@ pub(crate) struct ComposeDeployOpts<'a> {
     pub(crate) compose_abs_in_clone: &'a Path,
     pub(crate) allow_bind_mounts: bool,
     pub(crate) allow_existing_volumes: bool,
+    pub(crate) allow_privileged_ports: bool,
     pub(crate) env_vars: &'a [DeployRuntimeEnvSecret],
     pub(crate) registries: &'a [EphemeralRegistryAuth],
     pub(crate) deadline: Instant,
@@ -448,6 +449,7 @@ pub(crate) async fn deploy_compose_from_clone(
         compose_abs_in_clone,
         allow_bind_mounts,
         allow_existing_volumes,
+        allow_privileged_ports,
         env_vars,
         registries,
         deadline,
@@ -468,6 +470,15 @@ pub(crate) async fn deploy_compose_from_clone(
                 message: err.to_string(),
             })
         })?;
+        if report.has_privileged_ports() && !allow_privileged_ports {
+            return Err(Box::new(AgentResponse::Error {
+                code: ErrorCode::Forbidden,
+                message: format!(
+                    "compose exposes privileged host port(s) {:?} (< 1024); requires allow_privileged_ports=true",
+                    report.privileged_ports
+                ),
+            }));
+        }
         for src in &report.bind_sources {
             if !allow_bind_mounts {
                 return Err(Box::new(AgentResponse::Error {

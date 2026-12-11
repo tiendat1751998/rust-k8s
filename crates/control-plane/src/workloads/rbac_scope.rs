@@ -164,6 +164,65 @@ pub async fn check_docker_node_scope(
     Ok(())
 }
 
+/// Batched `MemberRbacScope` (`allowed_cluster_ids`) check across multiple `NodeId`s (`<= 2` PG queries total).
+pub async fn check_docker_nodes_scope(
+    state: &AppState,
+    workspace_id: WorkspaceId,
+    auth: &AuthUser,
+    node_ids: &[NodeId],
+) -> Result<(), AppError> {
+    let scope = load_member_rbac_scope(state, workspace_id, auth).await?;
+    verify_nodes_against_scope(state, workspace_id, &scope, node_ids, false).await
+}
+
+/// Batched `MemberRbacScope` check for historical target rows whose `node_id` may be `NULL` (`ON DELETE SET NULL`).
+/// Cluster-scoped members fail closed (`403 FORBIDDEN`) if any target has a deleted (`None`) node or zero targets.
+pub async fn check_docker_target_nodes_scope(
+    state: &AppState,
+    workspace_id: WorkspaceId,
+    auth: &AuthUser,
+    target_nodes: &[Option<NodeId>],
+) -> Result<(), AppError> {
+    let scope = load_member_rbac_scope(state, workspace_id, auth).await?;
+    if scope.allowed_cluster_ids.is_none() {
+        return Ok(());
+    }
+    let has_deleted = target_nodes.is_empty() || target_nodes.iter().any(Option::is_none);
+    let node_ids: Vec<NodeId> = target_nodes.iter().flatten().copied().collect();
+    verify_nodes_against_scope(state, workspace_id, &scope, &node_ids, has_deleted).await
+}
+
+async fn verify_nodes_against_scope(
+    state: &AppState,
+    workspace_id: WorkspaceId,
+    scope: &MemberRbacScope,
+    node_ids: &[NodeId],
+    has_deleted_nodes: bool,
+) -> Result<(), AppError> {
+    if scope.allowed_cluster_ids.is_none() {
+        return Ok(());
+    }
+    if has_deleted_nodes {
+        return Err(AppError::new(
+            ErrorCode::Forbidden,
+            "target includes deleted node outside member allowed_cluster_ids scope",
+        ));
+    }
+    if node_ids.is_empty() {
+        return Ok(());
+    }
+    let Some(allowed_nodes) = load_allowed_node_ids(state, workspace_id, scope).await? else {
+        return Ok(());
+    };
+    if node_ids.iter().any(|nid| !allowed_nodes.contains(nid)) {
+        return Err(AppError::new(
+            ErrorCode::Forbidden,
+            "node is outside member allowed_cluster_ids scope",
+        ));
+    }
+    Ok(())
+}
+
 /// Resolves optional allowed `NodeId` filter for Docker/Swarm reads and checks any explicit `node_id`.
 pub async fn resolve_allowed_docker_read_nodes(
     state: &AppState,

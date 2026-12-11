@@ -522,6 +522,7 @@ impl DockerOps {
         runtime_unavailable()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn deploy_docker_stack(
         &self,
         stack_name: &str,
@@ -530,6 +531,7 @@ impl DockerOps {
         registries: Vec<EphemeralRegistryAuth>,
         allowed_volume_roots: &[PathBuf],
         allow_existing_volumes: bool,
+        allow_privileged_ports: bool,
     ) -> AgentResponse {
         #[cfg(any(unix, test, feature = "test-support"))]
         if let Some(docker) = &self.client {
@@ -542,6 +544,7 @@ impl DockerOps {
                 registries,
                 allowed_volume_roots,
                 allow_existing_volumes,
+                allow_privileged_ports,
             )
             .await;
         }
@@ -552,6 +555,7 @@ impl DockerOps {
             registries,
             allowed_volume_roots,
             allow_existing_volumes,
+            allow_privileged_ports,
         );
         runtime_unavailable()
     }

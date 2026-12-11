@@ -521,6 +521,7 @@ pub struct DeployDockerStackArgs {
     pub spec: DockerStackSpec,
     pub registries: Vec<EphemeralRegistryAuth>,
     pub allow_existing_volumes: bool,
+    pub allow_privileged_ports: bool,
 }
 
 impl DockerWorkloadsAdapter {
@@ -538,6 +539,7 @@ impl DockerWorkloadsAdapter {
                     spec: args.spec,
                     registries: args.registries,
                     allow_existing_volumes: args.allow_existing_volumes,
+                    allow_privileged_ports: args.allow_privileged_ports,
                 },
                 LONG_OPS_RPC_TIMEOUT,
             )

@@ -4,6 +4,7 @@ pub mod certbot;
 pub mod firewall;
 pub mod nginx;
 pub mod nginx_dns;
+mod nginx_fs;
 pub mod nginx_parse;
 pub mod packages;
 pub mod process;

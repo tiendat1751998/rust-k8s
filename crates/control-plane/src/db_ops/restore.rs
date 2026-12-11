@@ -39,7 +39,7 @@ use crate::error::AppError;
 use crate::http::ok_json;
 use crate::inventory::host_files::ensure_node_in_workspace_pg;
 use crate::workloads::docker_exec::unexpected_resp_err;
-use crate::workloads::rbac_scope::{RequestAuditCtx, check_docker_node_scope};
+use crate::workloads::rbac_scope::RequestAuditCtx;
 
 fn restore_binding_token_key(ws: WorkspaceId, node_id: NodeId, restore_id: Uuid) -> String {
     format!("db_restore:{ws}:{node_id}:{restore_id}")
@@ -229,8 +229,7 @@ pub async fn append_pg_restore_chunk(
     let node_id: NodeId = raw_id.parse()?;
     let req = map_json_rejection(payload)?;
     req.validate()?;
-    ensure_node_in_workspace_pg(&state, ctx.ws.workspace_id, node_id).await?;
-    check_docker_node_scope(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
+    ensure_node_in_workspace_pg(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
 
     let binding_key = restore_binding_token_key(ctx.ws.workspace_id, node_id, req.restore_id);
     let binding = state
@@ -280,8 +279,7 @@ pub async fn commit_pg_restore(
     let expected_sha256 = require_normalized_expected_sha256(req.expected_sha256.take())?;
     req.expected_sha256 = Some(expected_sha256.clone());
     req.validate()?;
-    ensure_node_in_workspace_pg(&state, ctx.ws.workspace_id, node_id).await?;
-    check_docker_node_scope(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
+    ensure_node_in_workspace_pg(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
 
     let binding_key = restore_binding_token_key(ctx.ws.workspace_id, node_id, req.restore_id);
     let peeked_binding = state
@@ -526,8 +524,7 @@ pub async fn abort_pg_restore(
     let node_id: NodeId = raw_id.parse()?;
     let req = map_json_rejection(payload)?;
     req.validate()?;
-    ensure_node_in_workspace_pg(&state, ctx.ws.workspace_id, node_id).await?;
-    check_docker_node_scope(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
+    ensure_node_in_workspace_pg(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
 
     let restore_id = req.restore_id;
     let binding_key = restore_binding_token_key(ctx.ws.workspace_id, node_id, restore_id);

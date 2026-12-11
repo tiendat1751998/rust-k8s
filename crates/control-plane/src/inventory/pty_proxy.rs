@@ -167,6 +167,13 @@ async fn host_pty_ws_with_timeout(
         .await?;
     let expected_target = node_id.to_string();
     verify_ws_ticket_target(ticket_target.as_deref(), &[&expected_target])?;
+    crate::workloads::rbac_scope::check_docker_node_scope(
+        &state,
+        workspace_id,
+        &auth_user,
+        node_id,
+    )
+    .await?;
 
     // Gate 1: Target host must exist in workspace AND opt in via AGENT_ENABLE_HOST_SHELL=true
     // (plus host_shell_approved in team_four_eyes, or solo_devops 1-click admin mode).

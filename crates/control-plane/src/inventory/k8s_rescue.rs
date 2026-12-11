@@ -25,13 +25,13 @@ use crate::approvals::{
     consume_four_eyes_defer_audit_in_tx_with_governance,
     consume_mandatory_four_eyes_defer_audit_in_tx_with_governance,
 };
-use crate::auth::rbac::{StepUpVerified, WorkspaceRole};
+use crate::auth::rbac::{AuthUser, StepUpVerified, WorkspaceRole};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::ephemeral::{release_lease_async, try_acquire_lease_async};
 use crate::error::AppError;
 use crate::http::ok_json;
 use crate::workloads::docker_exec::{map_agent_err, unexpected_resp_err};
-use crate::workloads::rbac_scope::RequestAuditCtx;
+use crate::workloads::rbac_scope::{RequestAuditCtx, check_docker_node_scope};
 
 const ACTION_HOST_SYSTEMD_STEP_UP: &str = "host.systemd_op";
 const DEFAULT_JOURNAL_LINES: u16 = 50;
@@ -160,11 +160,13 @@ async fn load_node_hostname_in_tx(
 async fn load_node_hostname(
     state: &AppState,
     workspace_id: WorkspaceId,
+    auth: &AuthUser,
     node_id: NodeId,
 ) -> Result<String, AppError> {
     let mut tx = begin_workspace_tx(&state.pool, workspace_id).await?;
     let hostname = load_node_hostname_in_tx(&mut tx, workspace_id, node_id).await?;
     tx.commit().await?;
+    check_docker_node_scope(state, workspace_id, auth, node_id).await?;
     Ok(hostname)
 }
 
@@ -207,6 +209,7 @@ async fn begin_leased_mutation_tx(
     start_metadata: Value,
 ) -> Result<AcquiredLease, AppError> {
     let node_str = node_id.to_string();
+    let _ = load_node_hostname(state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
     let peeked = StepUpVerified::peek_with_governance(
         state,
         &ctx.headers,
@@ -380,7 +383,7 @@ pub async fn read_host_journal(
         ));
     }
 
-    let hostname = load_node_hostname(&state, ctx.ws.workspace_id, node_id).await?;
+    let hostname = load_node_hostname(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
     let cmd = AgentCommand::ReadJournal {
         unit: unit.clone(),
         lines,
@@ -471,7 +474,7 @@ pub async fn stream_host_journal(
         ));
     }
     let follow = query.follow.unwrap_or(true);
-    let hostname = load_node_hostname(&state, ctx.ws.workspace_id, node_id).await?;
+    let hostname = load_node_hostname(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
 
     let cmd = AgentCommand::StreamHostJournal {
         unit: unit.clone(),
@@ -542,7 +545,7 @@ pub async fn host_systemd_op(
     cmd.validate()?;
 
     if req.action == SystemdAction::Status {
-        let hostname = load_node_hostname(&state, ctx.ws.workspace_id, node_id).await?;
+        let hostname = load_node_hostname(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
         let resp = state
             .tunnel_hub
             .dispatch_rpc_in_workspace(
@@ -714,7 +717,7 @@ pub async fn inspect_k8s_node_health(
         };
     req.validate()?;
 
-    let hostname = load_node_hostname(&state, ctx.ws.workspace_id, node_id).await?;
+    let hostname = load_node_hostname(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
     let cmd = AgentCommand::InspectK8sNodeHealth(req);
     cmd.validate()?;
 

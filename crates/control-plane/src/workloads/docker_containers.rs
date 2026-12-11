@@ -80,21 +80,25 @@ pub struct DockerContainerLogsDto {
     pub truncated: bool,
 }
 
-/// Supports both `?node_id=<uuid>` (existing convention) and `<node_uuid>:<container_id>` path form.
+/// Supports both `?node_id=<uuid>` (existing convention) and `<node_uuid>:<container_id>` path form,
+/// rejecting conflicting explicit `query_node_id` vs composite path prefix fail-closed (`400 INVALID_INPUT`).
 fn parse_container_and_node(
     raw_id: &str,
     query_node_id: Option<NodeId>,
-) -> (Option<NodeId>, String) {
-    if query_node_id.is_some() {
-        return (query_node_id, raw_id.to_owned());
-    }
+) -> Result<(Option<NodeId>, String), AppError> {
     if let Some((prefix, rest)) = raw_id.split_once(':')
-        && let Ok(parsed_nid) = prefix.parse::<NodeId>()
+        && let Ok(path_node) = prefix.parse::<NodeId>()
         && !rest.trim().is_empty()
     {
-        return (Some(parsed_nid), rest.to_owned());
+        if query_node_id.is_some_and(|q| q != path_node) {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "node_id conflicts with composite container id",
+            ));
+        }
+        return Ok((Some(path_node), rest.to_owned()));
     }
-    (None, raw_id.to_owned())
+    Ok((query_node_id, raw_id.to_owned()))
 }
 
 async fn write_container_audit(
@@ -141,7 +145,7 @@ pub async fn start_docker_container(
             format!("invalid start container query: {}", rej.body_text()),
         )
     })?;
-    let (explicit_node, container_id) = parse_container_and_node(&raw_id, query.node_id);
+    let (explicit_node, container_id) = parse_container_and_node(&raw_id, query.node_id)?;
     let cmd = AgentCommand::StartContainer {
         container_id: container_id.clone(),
     };
@@ -191,7 +195,7 @@ pub async fn pause_docker_container(
             format!("invalid pause container query: {}", rej.body_text()),
         )
     })?;
-    let (explicit_node, container_id) = parse_container_and_node(&raw_id, query.node_id);
+    let (explicit_node, container_id) = parse_container_and_node(&raw_id, query.node_id)?;
     let cmd = AgentCommand::PauseContainer {
         container_id: container_id.clone(),
     };
@@ -244,7 +248,7 @@ pub async fn unpause_docker_container(
             format!("invalid unpause container query: {}", rej.body_text()),
         )
     })?;
-    let (explicit_node, container_id) = parse_container_and_node(&raw_id, query.node_id);
+    let (explicit_node, container_id) = parse_container_and_node(&raw_id, query.node_id)?;
     let cmd = AgentCommand::UnpauseContainer {
         container_id: container_id.clone(),
     };
@@ -299,7 +303,7 @@ pub async fn get_docker_container_stats(
             format!("invalid container stats query: {}", rej.body_text()),
         )
     })?;
-    let (explicit_node, container_id) = parse_container_and_node(&raw_id, query.node_id);
+    let (explicit_node, container_id) = parse_container_and_node(&raw_id, query.node_id)?;
     let cmd = AgentCommand::InspectContainerLiveStats {
         container_id: Some(container_id.clone()),
     };
@@ -361,7 +365,7 @@ pub async fn stop_docker_container(
             format!("invalid stop container query: {}", rej.body_text()),
         )
     })?;
-    let (explicit_node, container_id) = parse_container_and_node(&raw_id, query.node_id);
+    let (explicit_node, container_id) = parse_container_and_node(&raw_id, query.node_id)?;
     let timeout_secs = query
         .timeout_secs
         .unwrap_or(DEFAULT_CONTAINER_STOP_TIMEOUT_SECS);
@@ -422,7 +426,7 @@ pub async fn remove_docker_container(
             format!("invalid remove container query: {}", rej.body_text()),
         )
     })?;
-    let (explicit_node, container_id) = parse_container_and_node(&raw_id, query.node_id);
+    let (explicit_node, container_id) = parse_container_and_node(&raw_id, query.node_id)?;
     let cmd = AgentCommand::RemoveContainer {
         container_id: container_id.clone(),
         force: query.force,
@@ -493,7 +497,7 @@ pub async fn get_docker_container_logs(
             format!("invalid container logs query: {}", rej.body_text()),
         )
     })?;
-    let (explicit_node, container_id) = parse_container_and_node(&raw_id, query.node_id);
+    let (explicit_node, container_id) = parse_container_and_node(&raw_id, query.node_id)?;
     let tail_lines = query.tail.unwrap_or(DEFAULT_CONTAINER_LOG_TAIL_LINES);
     let cmd = AgentCommand::ReadContainerLogs {
         container_id: container_id.clone(),
@@ -554,7 +558,7 @@ pub async fn stream_docker_container_logs(
             format!("invalid container log stream query: {}", rej.body_text()),
         )
     })?;
-    let (explicit_node, container_id) = parse_container_and_node(&raw_id, query.node_id);
+    let (explicit_node, container_id) = parse_container_and_node(&raw_id, query.node_id)?;
     let cmd = AgentCommand::StreamDockerLogs {
         container_id,
         tail: query.tail.unwrap_or(DEFAULT_STREAM_DOCKER_LOGS_TAIL),
@@ -590,13 +594,24 @@ mod tests {
     #[test]
     fn parse_container_and_node_supports_query_and_composite_path() {
         let nid = NodeId::new_v4();
-        let (parsed_n, cid) = parse_container_and_node(&format!("{nid}:abc123def"), None);
+        let (parsed_n, cid) = parse_container_and_node(&format!("{nid}:abc123def"), None).unwrap();
         assert_eq!(parsed_n, Some(nid));
         assert_eq!(cid, "abc123def");
 
         let other = NodeId::new_v4();
-        let (parsed_n2, cid2) = parse_container_and_node("abc123def", Some(other));
+        let (parsed_n2, cid2) = parse_container_and_node("abc123def", Some(other)).unwrap();
         assert_eq!(parsed_n2, Some(other));
         assert_eq!(cid2, "abc123def");
+
+        // Matching query node_id + composite prefix succeeds idempotently (strips prefix).
+        let (parsed_same, cid_same) =
+            parse_container_and_node(&format!("{nid}:abc123def"), Some(nid)).unwrap();
+        assert_eq!(parsed_same, Some(nid));
+        assert_eq!(cid_same, "abc123def");
+
+        // Mismatched query node_id vs composite prefix fails closed with 400 INVALID_INPUT.
+        let conflict =
+            parse_container_and_node(&format!("{nid}:abc123def"), Some(other)).unwrap_err();
+        assert_eq!(conflict.code(), ErrorCode::InvalidInput);
     }
 }

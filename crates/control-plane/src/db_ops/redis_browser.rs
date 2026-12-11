@@ -257,6 +257,7 @@ pub async fn mutate_redis_key(
         .map(|v| hex::encode(Sha256::digest(v.expose_secret().as_bytes())));
     let value_for_scrub = req.value.clone();
     let redis_db = target.redis_db;
+    let target_sha256 = crate::db_ops::compute_db_target_sha256(node_id, &target);
     let key_name = req.key.clone();
     let action = req.action;
     let ttl_secs = req.ttl_secs;
@@ -279,6 +280,7 @@ pub async fn mutate_redis_key(
         "action": action,
         "value_sha256": &value_sha256,
         "ttl_secs": ttl_secs,
+        "target_sha256": &target_sha256,
     }));
     let mut tx1 = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
     let (step_up_used, approval_audit) = match consume_db_mandatory_gov_in_tx(

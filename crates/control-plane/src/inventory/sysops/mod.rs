@@ -27,11 +27,11 @@ use crate::AppState;
 use crate::approvals::{
     canonical_payload_sha256, consume_mandatory_four_eyes_defer_audit_in_tx_with_governance,
 };
-use crate::auth::rbac::StepUpVerified;
+use crate::auth::rbac::{AuthUser, StepUpVerified};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::ephemeral::{release_lease_async, try_acquire_lease_async};
 use crate::error::AppError;
-use crate::workloads::rbac_scope::RequestAuditCtx;
+use crate::workloads::rbac_scope::{RequestAuditCtx, check_docker_node_scope};
 
 /// Closed set of distributed PG16 `ephemeral_tokens` lease domains for SysOps long mutations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,11 +149,13 @@ pub(crate) async fn load_node_hostname_in_tx(
 pub(crate) async fn load_node_hostname(
     state: &AppState,
     workspace_id: WorkspaceId,
+    auth: &AuthUser,
     node_id: NodeId,
 ) -> Result<String, AppError> {
     let mut tx = begin_workspace_tx(&state.pool, workspace_id).await?;
     let hostname = load_node_hostname_in_tx(&mut tx, workspace_id, node_id).await?;
     tx.commit().await?;
+    check_docker_node_scope(state, workspace_id, auth, node_id).await?;
     Ok(hostname)
 }
 
@@ -233,7 +235,7 @@ pub(crate) async fn authorize_sysops_mutation(
     approval_payload: &Value,
 ) -> Result<AuthorizedSysOpsMutation, AppError> {
     let target = node_id.to_string();
-    let hostname = load_node_hostname(state, ctx.ws.workspace_id, node_id).await?;
+    let hostname = load_node_hostname(state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
     let peeked = StepUpVerified::peek_with_governance(
         state,
         &ctx.headers,
@@ -304,7 +306,7 @@ pub(crate) async fn begin_leased_sysops_mutation(
 ) -> Result<AcquiredSysOpsLease, AppError> {
     let node_id = spec.node_id;
     let node_str = node_id.to_string();
-    let _ = load_node_hostname(state, ctx.ws.workspace_id, node_id).await?;
+    let _ = load_node_hostname(state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
     let peeked = StepUpVerified::peek_with_governance(
         state,
         &ctx.headers,

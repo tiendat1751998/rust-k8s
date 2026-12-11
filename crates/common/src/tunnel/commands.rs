@@ -193,6 +193,8 @@ pub enum AgentCommand {
         registries: Vec<EphemeralRegistryAuth>,
         #[serde(default)]
         allow_existing_volumes: bool,
+        #[serde(default)]
+        allow_privileged_ports: bool,
     },
     InspectDockerStack {
         stack_name: String,
@@ -513,6 +515,8 @@ enum AgentCommandDef {
         registries: Vec<EphemeralRegistryAuth>,
         #[serde(default)]
         allow_existing_volumes: bool,
+        #[serde(default)]
+        allow_privileged_ports: bool,
     },
     InspectDockerStack {
         stack_name: String,

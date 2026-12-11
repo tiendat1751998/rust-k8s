@@ -84,7 +84,7 @@ pub async fn list_host_nginx_revisions(
         validate_nginx_vhost_name(vhost)?;
     }
     let limit = i64::from(clamp_limit(query.limit)?);
-    let _ = load_node_hostname(&state, ctx.ws.workspace_id, node_id).await?;
+    let _ = load_node_hostname(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
     let items = list_revision_summaries(
         &state,
         ctx.ws.workspace_id,
@@ -108,6 +108,7 @@ pub async fn get_host_nginx_revision(
     let node_id: NodeId = raw_id.parse()?;
     let rev_id = Uuid::parse_str(raw_rev_id.trim())
         .map_err(|_| AppError::new(ErrorCode::InvalidInput, "invalid revision id UUID"))?;
+    let _ = load_node_hostname(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
     Ok(ok_json(
         &ctx.req_id,
         load_revision_detail(&state, ctx.ws.workspace_id, node_id, rev_id).await?,
@@ -141,6 +142,7 @@ pub async fn rollback_host_nginx_revision(
         validate_sha256_hex(sha)?;
     }
 
+    let _ = load_node_hostname(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
     let rev = load_revision_detail(&state, ctx.ws.workspace_id, node_id, rev_id).await?;
     if rev.header.change_kind == NginxStoredRevisionKind::Delete || rev.content_utf8.is_empty() {
         return Err(AppError::new(

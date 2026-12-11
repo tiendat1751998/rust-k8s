@@ -326,7 +326,7 @@ fn decode_input_entries(
     Ok(decoded)
 }
 
-fn compute_entries_sha256(
+pub fn compute_entries_sha256(
     mode: SecretUpdateMode,
     entries: &BTreeMap<String, Zeroizing<Vec<u8>>>,
     remove_keys: &BTreeSet<String>,

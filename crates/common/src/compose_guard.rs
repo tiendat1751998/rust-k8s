@@ -5,22 +5,23 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
+use std::net::IpAddr;
 
-use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
-use serde_json::{Map, Number, Value};
+use serde_json::{Map, Value};
 
+pub use crate::compose_yaml_parser::parse_compose_yaml_subset;
 use crate::docker_stacks::{
-    FORBIDDEN_BIND_PREFIXES, FORBIDDEN_SOCKET_SUFFIXES, MAX_COMPOSE_YAML_BYTES,
-    is_reserved_network_name, is_valid_docker_name, validate_container_target_path,
-    validate_network_driver, validate_safe_bind_source, validate_volume_driver,
+    FORBIDDEN_BIND_PREFIXES, FORBIDDEN_SOCKET_SUFFIXES, is_reserved_network_name,
+    is_valid_docker_name, validate_container_target_path, validate_network_driver,
+    validate_safe_bind_source, validate_volume_driver,
 };
 use crate::error::DomainError;
 
-const MAX_YAML_DEPTH: usize = 32;
 const MAX_COMPOSE_GUARD_SERVICES: usize = 64;
 const MAX_COMPOSE_GUARD_VOLUMES: usize = 64;
 const MAX_COMPOSE_GUARD_NETWORKS: usize = 32;
+const MAX_COMPOSE_GUARD_PORTS: usize = 128;
+const PRIVILEGED_PORT_CEILING: u16 = 1024;
 
 /// Named Docker volume declared in top-level `volumes:` or referenced by a Compose service.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +45,8 @@ pub struct ValidatedComposeReport {
     pub bind_sources: Vec<String>,
     /// Sorted unique named volume declarations/references extracted from top-level `volumes:` and services.
     pub named_volumes: Vec<ComposeNamedVolumeRef>,
+    /// Sorted unique privileged host ports (`< 1024`) published across services.
+    pub privileged_ports: Vec<u16>,
 }
 
 impl ValidatedComposeReport {
@@ -52,6 +55,11 @@ impl ValidatedComposeReport {
         self.named_volumes
             .iter()
             .any(|v| v.is_external || v.explicit_name.is_some())
+    }
+
+    /// Returns `true` if any service publishes a privileged host port (`< 1024`).
+    pub fn has_privileged_ports(&self) -> bool {
+        !self.privileged_ports.is_empty()
     }
 }
 
@@ -122,6 +130,17 @@ pub fn validate_compose_yaml_security(yaml: &str) -> Result<ValidatedComposeRepo
             "compose top-level 'include' directive is permanently forbidden",
         ));
     }
+    for key in root_map.keys() {
+        let allowed = matches!(
+            key.as_str(),
+            "version" | "name" | "services" | "volumes" | "networks" | "configs" | "secrets"
+        ) || key.starts_with("x-");
+        if !allowed {
+            return Err(bad_compose(format!(
+                "compose top-level key '{key}' is forbidden"
+            )));
+        }
+    }
 
     if let Some(configs_val) = root_map.get("configs") {
         validate_top_level_file_backed_map("configs", configs_val)?;
@@ -152,6 +171,7 @@ pub fn validate_compose_yaml_security(yaml: &str) -> Result<ValidatedComposeRepo
     let mut service_names = BTreeSet::new();
     let mut images = BTreeSet::new();
     let mut bind_sources = BTreeSet::new();
+    let mut privileged_ports = BTreeSet::new();
 
     for (svc_name, svc_val) in services_map {
         if !is_valid_docker_name(svc_name) {
@@ -170,6 +190,7 @@ pub fn validate_compose_yaml_security(yaml: &str) -> Result<ValidatedComposeRepo
             &mut images,
             &mut bind_sources,
             &mut named_volumes_map,
+            &mut privileged_ports,
         )?;
         service_names.insert(svc_name.clone());
     }
@@ -179,6 +200,7 @@ pub fn validate_compose_yaml_security(yaml: &str) -> Result<ValidatedComposeRepo
         images: images.into_iter().collect(),
         bind_sources: bind_sources.into_iter().collect(),
         named_volumes: named_volumes_map.into_values().collect(),
+        privileged_ports: privileged_ports.into_iter().collect(),
     })
 }
 
@@ -343,6 +365,34 @@ fn validate_top_level_volumes(
     Ok(())
 }
 
+fn is_invalid_or_reserved_compose_network_name(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    contains_forbidden_dollar(raw)
+        || !is_valid_docker_name(raw)
+        || is_reserved_network_name(raw)
+        || lower.starts_with("container:")
+        || lower.starts_with("ns:")
+        || lower.starts_with("host:")
+}
+
+fn validate_explicit_network_name(
+    net_key: &str,
+    field: &str,
+    val: &Value,
+) -> Result<(), DomainError> {
+    let Some(name_str) = val.as_str() else {
+        return Err(bad_compose(format!(
+            "compose network '{net_key}' {field} must be a string"
+        )));
+    };
+    if is_invalid_or_reserved_compose_network_name(name_str) {
+        return Err(bad_compose(format!(
+            "compose network '{net_key}' {field} '{name_str}' is invalid or reserved"
+        )));
+    }
+    Ok(())
+}
+
 fn validate_top_level_networks(val: &Value) -> Result<(), DomainError> {
     if val.is_null() {
         return Ok(());
@@ -358,13 +408,20 @@ fn validate_top_level_networks(val: &Value) -> Result<(), DomainError> {
         )));
     }
     for (net_name, net_val) in map {
-        if !is_valid_docker_name(net_name) || is_reserved_network_name(net_name) {
+        if is_invalid_or_reserved_compose_network_name(net_name) {
             return Err(bad_compose(format!(
                 "compose network name '{net_name}' is invalid or reserved"
             )));
         }
-        if let Some(obj) = net_val.as_object()
-            && let Some(drv_val) = obj.get("driver")
+        if net_val.is_null() {
+            continue;
+        }
+        let Some(obj) = net_val.as_object() else {
+            return Err(bad_compose(format!(
+                "compose network '{net_name}' must be null or a YAML mapping"
+            )));
+        };
+        if let Some(drv_val) = obj.get("driver")
             && !drv_val.is_null()
         {
             let Some(drv_str) = drv_val.as_str() else {
@@ -379,8 +436,99 @@ fn validate_top_level_networks(val: &Value) -> Result<(), DomainError> {
             }
             validate_network_driver(Some(drv_str)).map_err(bad_compose)?;
         }
+        if let Some(opts_val) = obj.get("driver_opts")
+            && !opts_val.is_null()
+        {
+            let is_empty = opts_val.as_object().is_some_and(Map::is_empty);
+            if !is_empty {
+                return Err(bad_compose(format!(
+                    "compose network '{net_name}' forbids non-empty driver_opts"
+                )));
+            }
+        }
+        if let Some(name_val) = obj.get("name")
+            && !name_val.is_null()
+        {
+            validate_explicit_network_name(net_name, "name", name_val)?;
+        }
+        if let Some(ext_val) = obj.get("external")
+            && !ext_val.is_null()
+        {
+            match ext_val {
+                Value::Bool(_) => {}
+                Value::String(s) if !contains_forbidden_dollar(s) => {
+                    let norm = s.trim().to_ascii_lowercase();
+                    if !matches!(norm.as_str(), "true" | "false") {
+                        return Err(bad_compose(format!(
+                            "compose network '{net_name}' external must be boolean or mapping"
+                        )));
+                    }
+                }
+                Value::Object(ext_obj) => {
+                    if let Some(ext_name_val) = ext_obj.get("name")
+                        && !ext_name_val.is_null()
+                    {
+                        validate_explicit_network_name(net_name, "external.name", ext_name_val)?;
+                    }
+                }
+                _ => {
+                    return Err(bad_compose(format!(
+                        "compose network '{net_name}' external must be boolean or mapping without '$'"
+                    )));
+                }
+            }
+        }
     }
     Ok(())
+}
+
+fn validate_service_networks(svc_name: &str, val: &Value) -> Result<(), DomainError> {
+    match val {
+        Value::Null => Ok(()),
+        Value::Array(items) => {
+            if items.len() > MAX_COMPOSE_GUARD_NETWORKS {
+                return Err(bad_compose(format!(
+                    "compose service '{svc_name}' exceeds max {MAX_COMPOSE_GUARD_NETWORKS} networks"
+                )));
+            }
+            for item in items {
+                let Some(net_name) = item.as_str() else {
+                    return Err(bad_compose(format!(
+                        "compose service '{svc_name}' networks sequence entries must be strings"
+                    )));
+                };
+                if is_invalid_or_reserved_compose_network_name(net_name) {
+                    return Err(bad_compose(format!(
+                        "compose service '{svc_name}' references invalid or reserved network '{net_name}'"
+                    )));
+                }
+            }
+            Ok(())
+        }
+        Value::Object(map) => {
+            if map.len() > MAX_COMPOSE_GUARD_NETWORKS {
+                return Err(bad_compose(format!(
+                    "compose service '{svc_name}' exceeds max {MAX_COMPOSE_GUARD_NETWORKS} networks"
+                )));
+            }
+            for (net_name, cfg) in map {
+                if is_invalid_or_reserved_compose_network_name(net_name) {
+                    return Err(bad_compose(format!(
+                        "compose service '{svc_name}' references invalid or reserved network '{net_name}'"
+                    )));
+                }
+                if !cfg.is_null() && !cfg.is_object() {
+                    return Err(bad_compose(format!(
+                        "compose service '{svc_name}' network '{net_name}' config must be null or mapping"
+                    )));
+                }
+            }
+            Ok(())
+        }
+        _ => Err(bad_compose(format!(
+            "compose service '{svc_name}' networks must be a YAML sequence or mapping"
+        ))),
+    }
 }
 
 fn validate_service_security(
@@ -389,6 +537,7 @@ fn validate_service_security(
     images: &mut BTreeSet<String>,
     bind_sources: &mut BTreeSet<String>,
     named_volumes: &mut BTreeMap<String, ComposeNamedVolumeRef>,
+    privileged_ports: &mut BTreeSet<u16>,
 ) -> Result<(), DomainError> {
     for forbidden_key in [
         "build",
@@ -457,6 +606,7 @@ fn validate_service_security(
             if matches!(norm.as_str(), "host")
                 || norm.starts_with("host:")
                 || norm.starts_with("container:")
+                || norm.starts_with("ns:")
             {
                 return Err(bad_compose(format!(
                     "compose service '{svc_name}' forbids {ns_field} '{ns_str}'"
@@ -553,6 +703,20 @@ fn validate_service_security(
         for entry in vols {
             validate_service_volume_entry(svc_name, entry, bind_sources, named_volumes)?;
         }
+    }
+
+    // Service networks: validate sequence items or mapping keys against interpolation and reserved names.
+    if let Some(nets_val) = svc.get("networks")
+        && !nets_val.is_null()
+    {
+        validate_service_networks(svc_name, nets_val)?;
+    }
+
+    // Ports: short string, integer, or long mapping; reject '$' interpolation and track `< 1024` privileged host ports.
+    if let Some(ports_val) = svc.get("ports")
+        && !ports_val.is_null()
+    {
+        validate_service_ports(svc_name, ports_val, privileged_ports)?;
     }
 
     Ok(())
@@ -910,595 +1074,325 @@ fn validate_compose_bind_source(svc_name: &str, src: &str) -> Result<(), DomainE
         .map_err(|msg| bad_compose(format!("compose service '{svc_name}': {msg}")))
 }
 
-// ---------------------------------------------------------------------------
-// Strict Pure-Rust YAML 1.2 Subset & Duplicate-Key-Rejecting JSON Parser
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone)]
-struct Line<'a> {
-    indent: usize,
-    text: &'a str,
-}
-
-/// Parses a single-document Compose YAML subset or JSON document (`<= MAX_COMPOSE_YAML_BYTES`),
-/// rejecting NUL bytes, tabs, multi-doc streams, anchors/aliases/merge keys/tags, and duplicate mapping keys.
-pub fn parse_compose_yaml_subset(raw: &str) -> Result<Value, DomainError> {
-    if raw.len() > MAX_COMPOSE_YAML_BYTES {
+fn validate_service_ports(
+    svc_name: &str,
+    ports_val: &Value,
+    privileged_ports: &mut BTreeSet<u16>,
+) -> Result<(), DomainError> {
+    let Some(items) = ports_val.as_array() else {
         return Err(bad_compose(format!(
-            "compose YAML exceeds maximum {MAX_COMPOSE_YAML_BYTES} byte limit"
+            "compose service '{svc_name}' ports must be an array"
+        )));
+    };
+    if items.len() > MAX_COMPOSE_GUARD_PORTS {
+        return Err(bad_compose(format!(
+            "compose service '{svc_name}' exceeds max {MAX_COMPOSE_GUARD_PORTS} port entries"
         )));
     }
-    if raw.contains('\0') {
-        return Err(bad_compose("compose YAML must not contain NUL bytes"));
-    }
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(bad_compose("compose YAML must not be empty"));
-    }
-    if trimmed.starts_with('{') || trimmed.starts_with('[') {
-        return parse_json_no_duplicate_keys(trimmed);
-    }
-
-    let lines = preprocess_lines(raw)?;
-    if lines.is_empty() {
-        return Err(bad_compose("compose YAML document contains no entries"));
-    }
-    let (val, next_idx) = parse_block(&lines, 0, lines[0].indent, 0)?;
-    if next_idx < lines.len() {
-        return Err(bad_compose(format!(
-            "unexpected trailing YAML content near '{}'",
-            lines[next_idx].text
-        )));
-    }
-    Ok(val)
-}
-
-fn parse_json_no_duplicate_keys(raw: &str) -> Result<Value, DomainError> {
-    let mut de = serde_json::Deserializer::from_str(raw);
-    let value = UniqueJsonValueSeed
-        .deserialize(&mut de)
-        .map_err(|err| bad_compose(format!("invalid JSON compose document: {err}")))?;
-    de.end()
-        .map_err(|err| bad_compose(format!("trailing JSON compose content: {err}")))?;
-    Ok(value)
-}
-
-struct UniqueJsonValueSeed;
-
-impl<'de> DeserializeSeed<'de> for UniqueJsonValueSeed {
-    type Value = Value;
-
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
-        deserializer.deserialize_any(UniqueJsonVisitor)
-    }
-}
-
-struct UniqueJsonVisitor;
-
-impl<'de> Visitor<'de> for UniqueJsonVisitor {
-    type Value = Value;
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("valid JSON value without duplicate object keys")
-    }
-
-    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
-        Ok(Value::Bool(v))
-    }
-
-    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
-        Ok(Value::Number(Number::from(v)))
-    }
-
-    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
-        Ok(Value::Number(Number::from(v)))
-    }
-
-    fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Value, E> {
-        Number::from_f64(v)
-            .map(Value::Number)
-            .ok_or_else(|| E::custom("non-finite JSON number"))
-    }
-
-    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
-        Ok(Value::String(v.to_owned()))
-    }
-
-    fn visit_string<E>(self, v: String) -> Result<Value, E> {
-        Ok(Value::String(v))
-    }
-
-    fn visit_unit<E>(self) -> Result<Value, E> {
-        Ok(Value::Null)
-    }
-
-    fn visit_none<E>(self) -> Result<Value, E> {
-        Ok(Value::Null)
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
-        let mut out = Vec::new();
-        while let Some(elem) = seq.next_element_seed(UniqueJsonValueSeed)? {
-            out.push(elem);
-        }
-        Ok(Value::Array(out))
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Value, A::Error> {
-        let mut map = Map::new();
-        while let Some(key) = access.next_key::<String>()? {
-            if key == "<<" {
-                return Err(serde::de::Error::custom(
-                    "YAML/JSON merge key '<<' is forbidden",
-                ));
+    for item in items {
+        match item {
+            Value::Number(n) => {
+                parse_compose_port_u64(svc_name, n.as_u64(), "port")?;
             }
-            if map.contains_key(&key) {
-                return Err(serde::de::Error::custom(format!(
-                    "duplicate compose key '{key}' is forbidden"
+            Value::String(spec) => {
+                validate_short_port_spec(svc_name, spec, privileged_ports)?;
+            }
+            Value::Object(obj) => {
+                validate_long_port_spec(svc_name, obj, privileged_ports)?;
+            }
+            _ => {
+                return Err(bad_compose(format!(
+                    "compose service '{svc_name}' port entry must be a string, integer, or mapping"
                 )));
             }
-            let val = access.next_value_seed(UniqueJsonValueSeed)?;
-            map.insert(key, val);
         }
-        Ok(Value::Object(map))
-    }
-}
-
-fn preprocess_lines(raw: &str) -> Result<Vec<Line<'_>>, DomainError> {
-    let mut out = Vec::new();
-    let mut started_doc = false;
-    let mut saw_doc_end = false;
-
-    for raw_line in raw.lines() {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        let leading = line
-            .bytes()
-            .take_while(|b| *b == b' ' || *b == b'\t')
-            .count();
-        if line[..leading].contains('\t') {
-            return Err(bad_compose(
-                "YAML indentation cannot contain tab characters",
-            ));
-        }
-        let cleaned = strip_yaml_comment(line).trim_end();
-        let trimmed = cleaned.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if trimmed.starts_with('%') {
-            return Err(bad_compose("YAML directives (%YAML/%TAG) are not allowed"));
-        }
-        if trimmed == "---" || trimmed.starts_with("--- ") {
-            if started_doc || !out.is_empty() {
-                return Err(bad_compose(
-                    "multi-document YAML streams are not supported; supply one compose document",
-                ));
-            }
-            started_doc = true;
-            let rest = trimmed.strip_prefix("---").unwrap_or("").trim();
-            if !rest.is_empty() {
-                out.push(Line {
-                    indent: leading,
-                    text: rest,
-                });
-            }
-            continue;
-        }
-        if trimmed == "..." {
-            saw_doc_end = true;
-            continue;
-        }
-        if saw_doc_end {
-            return Err(bad_compose(
-                "multi-document YAML streams are not supported; trailing document found",
-            ));
-        }
-        started_doc = true;
-        out.push(Line {
-            indent: leading,
-            text: &cleaned[leading..],
-        });
-    }
-    Ok(out)
-}
-
-fn strip_yaml_comment(line: &str) -> &str {
-    let bytes = line.as_bytes();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    for (idx, &b) in bytes.iter().enumerate() {
-        if in_double {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_double = false;
-            }
-            continue;
-        }
-        if in_single {
-            if b == b'\'' {
-                in_single = false;
-            }
-            continue;
-        }
-        match b {
-            b'"' => in_double = true,
-            b'\'' => in_single = true,
-            b'#' if idx == 0 || bytes[idx - 1].is_ascii_whitespace() => return &line[..idx],
-            _ => {}
-        }
-    }
-    line
-}
-
-fn reject_yaml_anchor_or_tag(raw: &str) -> Result<(), DomainError> {
-    let t = raw.trim();
-    if t.starts_with('&') || t.starts_with('*') || t.starts_with('!') {
-        return Err(bad_compose(
-            "YAML anchors (&), aliases (*), and custom tags (!) are forbidden in compose files",
-        ));
     }
     Ok(())
 }
 
-fn parse_block(
-    lines: &[Line<'_>],
-    idx: usize,
-    expected_indent: usize,
-    depth: usize,
-) -> Result<(Value, usize), DomainError> {
-    if depth >= MAX_YAML_DEPTH {
-        return Err(bad_compose("YAML nesting depth exceeds limit"));
-    }
-    if idx >= lines.len() {
-        return Ok((Value::Null, idx));
-    }
-    let cur = &lines[idx];
-    if is_seq_item(cur.text) {
-        parse_sequence(lines, idx, expected_indent, depth + 1)
-    } else if !cur.text.starts_with('{')
-        && !cur.text.starts_with('[')
-        && split_map_entry(cur.text).is_some()
-    {
-        parse_mapping(lines, idx, expected_indent, depth + 1)
-    } else {
-        let val = parse_inline_value(cur.text, depth + 1)?;
-        Ok((val, idx + 1))
-    }
+fn parse_compose_port_u64(
+    svc_name: &str,
+    raw: Option<u64>,
+    field: &str,
+) -> Result<u16, DomainError> {
+    let port = raw
+        .and_then(|v| u16::try_from(v).ok())
+        .filter(|&p| p >= 1)
+        .ok_or_else(|| {
+            bad_compose(format!(
+                "compose service '{svc_name}' {field} must be an integer within 1..=65535"
+            ))
+        })?;
+    Ok(port)
 }
 
-fn is_seq_item(text: &str) -> bool {
-    text == "-" || text.starts_with("- ")
-}
-
-fn insert_unique_key(
-    obj: &mut Map<String, Value>,
-    key: String,
-    val: Value,
-) -> Result<(), DomainError> {
-    if key == "<<" {
-        return Err(bad_compose(
-            "YAML merge key '<<' is permanently forbidden in compose files",
-        ));
-    }
-    if obj.contains_key(&key) {
+fn parse_compose_port_or_range(svc_name: &str, raw: &str) -> Result<(u16, u16), DomainError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
         return Err(bad_compose(format!(
-            "duplicate YAML mapping key '{key}' is forbidden"
+            "compose service '{svc_name}' has empty port specification"
         )));
     }
-    obj.insert(key, val);
+    if let Some((start_s, end_s)) = trimmed.split_once('-') {
+        let start = start_s
+            .trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p >= 1)
+            .ok_or_else(|| {
+                bad_compose(format!(
+                    "compose service '{svc_name}' has invalid port range '{raw}'"
+                ))
+            })?;
+        let end = end_s
+            .trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p >= start)
+            .ok_or_else(|| {
+                bad_compose(format!(
+                    "compose service '{svc_name}' has invalid port range '{raw}'"
+                ))
+            })?;
+        Ok((start, end))
+    } else {
+        let p = trimmed
+            .parse::<u16>()
+            .ok()
+            .filter(|&v| v >= 1)
+            .ok_or_else(|| {
+                bad_compose(format!(
+                    "compose service '{svc_name}' has invalid port '{raw}'"
+                ))
+            })?;
+        Ok((p, p))
+    }
+}
+
+fn record_privileged_port_range(start: u16, end: u16, privileged_ports: &mut BTreeSet<u16>) {
+    if start < PRIVILEGED_PORT_CEILING {
+        let hi = end.min(PRIVILEGED_PORT_CEILING - 1);
+        for port in start..=hi {
+            privileged_ports.insert(port);
+        }
+    }
+}
+
+fn validate_port_protocol(svc_name: &str, proto: &str) -> Result<(), DomainError> {
+    let lower = proto.trim().to_ascii_lowercase();
+    if !matches!(lower.as_str(), "tcp" | "udp" | "sctp") {
+        return Err(bad_compose(format!(
+            "compose service '{svc_name}' has unsupported port protocol '{proto}'"
+        )));
+    }
     Ok(())
 }
 
-fn parse_sequence(
-    lines: &[Line<'_>],
-    mut idx: usize,
-    seq_indent: usize,
-    depth: usize,
-) -> Result<(Value, usize), DomainError> {
-    if depth >= MAX_YAML_DEPTH {
-        return Err(bad_compose("YAML nesting depth exceeds limit"));
+fn validate_short_port_spec(
+    svc_name: &str,
+    spec: &str,
+    privileged_ports: &mut BTreeSet<u16>,
+) -> Result<(), DomainError> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 || trimmed.chars().any(char::is_control) {
+        return Err(bad_compose(format!(
+            "compose service '{svc_name}' has invalid port entry '{spec}'"
+        )));
     }
-    let mut items = Vec::new();
-    while idx < lines.len() {
-        let line = &lines[idx];
-        if line.indent < seq_indent || !is_seq_item(line.text) {
-            break;
-        }
-        if line.indent > seq_indent {
-            return Err(bad_compose("unexpected YAML sequence indentation"));
-        }
-        let rest = line.text.strip_prefix('-').unwrap_or("").trim_start();
-        if rest.is_empty() {
-            idx += 1;
-            if idx < lines.len() && lines[idx].indent > seq_indent {
-                let child_indent = lines[idx].indent;
-                let (val, next) = parse_block(lines, idx, child_indent, depth + 1)?;
-                items.push(val);
-                idx = next;
-            } else {
-                items.push(Value::Null);
-            }
-        } else if rest.starts_with('{') || rest.starts_with('[') {
-            items.push(parse_inline_value(rest, depth + 1)?);
-            idx += 1;
-        } else if let Some((k, v)) = split_map_entry(rest) {
-            reject_yaml_anchor_or_tag(&k)?;
-            let item_indent = seq_indent + (line.text.len() - rest.len());
-            let (first_val, next) = parse_map_value(lines, idx, item_indent, v, depth + 1)?;
-            let mut obj = Map::new();
-            insert_unique_key(&mut obj, k, first_val)?;
-            idx = next;
-            if idx < lines.len()
-                && lines[idx].indent >= item_indent
-                && !is_seq_item(lines[idx].text)
-            {
-                let (rest_val, after) = parse_mapping(lines, idx, lines[idx].indent, depth + 1)?;
-                if let Value::Object(extra) = rest_val {
-                    for (ek, ev) in extra {
-                        insert_unique_key(&mut obj, ek, ev)?;
-                    }
-                }
-                idx = after;
-            }
-            items.push(Value::Object(obj));
-        } else {
-            items.push(parse_inline_value(rest, depth + 1)?);
-            idx += 1;
-        }
+    if contains_forbidden_dollar(trimmed) {
+        return Err(bad_compose(format!(
+            "compose service '{svc_name}' forbids '$' or variable interpolation in port '{spec}'"
+        )));
     }
-    Ok((Value::Array(items), idx))
-}
+    let body = match trimmed.rsplit_once('/') {
+        Some((before, proto)) => {
+            validate_port_protocol(svc_name, proto)?;
+            before
+        }
+        None => trimmed,
+    };
 
-fn parse_mapping(
-    lines: &[Line<'_>],
-    mut idx: usize,
-    map_indent: usize,
-    depth: usize,
-) -> Result<(Value, usize), DomainError> {
-    if depth >= MAX_YAML_DEPTH {
-        return Err(bad_compose("YAML nesting depth exceeds limit"));
-    }
-    let mut obj = Map::new();
-    while idx < lines.len() {
-        let line = &lines[idx];
-        if line.indent < map_indent || is_seq_item(line.text) {
-            break;
-        }
-        if line.indent > map_indent {
+    if let Some(after_open) = body.strip_prefix('[') {
+        let Some((ip_part, after_close)) = after_open.split_once(']') else {
             return Err(bad_compose(format!(
-                "unexpected indentation at YAML line '{}'",
-                line.text
-            )));
-        }
-        let Some((key, rest)) = split_map_entry(line.text) else {
-            return Err(bad_compose(format!(
-                "expected YAML key: value pair near '{}'",
-                line.text
+                "compose service '{svc_name}' has unterminated IPv6 host in port '{spec}'"
             )));
         };
-        reject_yaml_anchor_or_tag(&key)?;
-        let (val, next) = parse_map_value(lines, idx, map_indent, rest, depth + 1)?;
-        insert_unique_key(&mut obj, key, val)?;
-        idx = next;
+        if ip_part.parse::<IpAddr>().is_err() {
+            return Err(bad_compose(format!(
+                "compose service '{svc_name}' has invalid IPv6 host_ip '{ip_part}' in port '{spec}'"
+            )));
+        }
+        let Some(rest) = after_close.strip_prefix(':') else {
+            return Err(bad_compose(format!(
+                "compose service '{svc_name}' has invalid IPv6 port mapping '{spec}'"
+            )));
+        };
+        let Some((hp, cp)) = rest.split_once(':') else {
+            return Err(bad_compose(format!(
+                "compose service '{svc_name}' IPv6 port mapping '{spec}' must include host and container port"
+            )));
+        };
+        if cp.contains(':') {
+            return Err(bad_compose(format!(
+                "compose service '{svc_name}' has malformed port mapping '{spec}'"
+            )));
+        }
+        parse_compose_port_or_range(svc_name, cp)?;
+        if !hp.trim().is_empty() {
+            let (start, end) = parse_compose_port_or_range(svc_name, hp)?;
+            record_privileged_port_range(start, end, privileged_ports);
+        }
+        return Ok(());
     }
-    Ok((Value::Object(obj), idx))
-}
 
-fn parse_map_value(
-    lines: &[Line<'_>],
-    idx: usize,
-    key_indent: usize,
-    rest: &str,
-    depth: usize,
-) -> Result<(Value, usize), DomainError> {
-    let trimmed = rest.trim();
-    if matches!(trimmed, "|" | "|-" | "|+" | ">" | ">-" | ">+") {
-        return parse_block_scalar(lines, idx + 1, key_indent, trimmed.starts_with('>'));
-    }
-    if trimmed.is_empty() {
-        let next_idx = idx + 1;
-        if next_idx >= lines.len() {
-            return Ok((Value::Null, next_idx));
+    let parts: Vec<&str> = body.split(':').collect();
+    match parts.as_slice() {
+        [cp] => {
+            parse_compose_port_or_range(svc_name, cp)?;
         }
-        let next = &lines[next_idx];
-        if is_seq_item(next.text) && next.indent >= key_indent {
-            return parse_sequence(lines, next_idx, next.indent, depth + 1);
-        }
-        if next.indent > key_indent {
-            return parse_block(lines, next_idx, next.indent, depth + 1);
-        }
-        return Ok((Value::Null, next_idx));
-    }
-    Ok((parse_inline_value(trimmed, depth + 1)?, idx + 1))
-}
-
-fn parse_block_scalar(
-    lines: &[Line<'_>],
-    mut idx: usize,
-    parent_indent: usize,
-    folded: bool,
-) -> Result<(Value, usize), DomainError> {
-    let mut parts = Vec::new();
-    let mut block_indent: Option<usize> = None;
-    while idx < lines.len() {
-        let line = &lines[idx];
-        if line.indent <= parent_indent {
-            break;
-        }
-        let base = *block_indent.get_or_insert(line.indent);
-        let pad = " ".repeat(line.indent.saturating_sub(base));
-        parts.push(format!("{pad}{}", line.text));
-        idx += 1;
-    }
-    let sep = if folded { " " } else { "\n" };
-    Ok((Value::String(parts.join(sep)), idx))
-}
-
-fn split_map_entry(text: &str) -> Option<(String, &str)> {
-    let bytes = text.as_bytes();
-    let (mut in_single, mut in_double, mut escaped) = (false, false, false);
-    let (mut brace_d, mut brack_d) = (0usize, 0usize);
-    for (idx, &b) in bytes.iter().enumerate() {
-        if in_double {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_double = false;
+        [hp, cp] => {
+            parse_compose_port_or_range(svc_name, cp)?;
+            if !hp.trim().is_empty() {
+                let (start, end) = parse_compose_port_or_range(svc_name, hp)?;
+                record_privileged_port_range(start, end, privileged_ports);
             }
-            continue;
         }
-        if in_single {
-            if b == b'\'' {
-                in_single = false;
+        [ip, hp, cp] => {
+            let clean_ip = ip.trim();
+            if !clean_ip.is_empty() && clean_ip.parse::<IpAddr>().is_err() {
+                return Err(bad_compose(format!(
+                    "compose service '{svc_name}' has invalid host_ip '{ip}' in port '{spec}'"
+                )));
             }
-            continue;
-        }
-        match b {
-            b'"' => in_double = true,
-            b'\'' => in_single = true,
-            b'{' => brace_d += 1,
-            b'}' => brace_d = brace_d.saturating_sub(1),
-            b'[' => brack_d += 1,
-            b']' => brack_d = brack_d.saturating_sub(1),
-            b':' if brace_d == 0
-                && brack_d == 0
-                && (idx + 1 == bytes.len() || bytes[idx + 1].is_ascii_whitespace()) =>
-            {
-                let raw_key = text[..idx].trim();
-                let key = unquote_scalar(raw_key)?;
-                let rest = text[idx + 1..].trim_start();
-                return Some((key, rest));
+            parse_compose_port_or_range(svc_name, cp)?;
+            if !hp.trim().is_empty() {
+                let (start, end) = parse_compose_port_or_range(svc_name, hp)?;
+                record_privileged_port_range(start, end, privileged_ports);
             }
-            _ => {}
         }
-    }
-    None
-}
-
-fn unquote_scalar(raw: &str) -> Option<String> {
-    if raw.is_empty() {
-        return None;
-    }
-    if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
-        return serde_json::from_str::<String>(raw).ok();
-    }
-    if raw.len() >= 2 && raw.starts_with('\'') && raw.ends_with('\'') {
-        return Some(raw[1..raw.len() - 1].replace("''", "'"));
-    }
-    Some(raw.to_owned())
-}
-
-fn parse_inline_value(raw: &str, depth: usize) -> Result<Value, DomainError> {
-    if depth >= MAX_YAML_DEPTH {
-        return Err(bad_compose("YAML inline nesting depth exceeds limit"));
-    }
-    let t = raw.trim();
-    if t.starts_with('{') && t.ends_with('}') {
-        return parse_flow_map(&t[1..t.len() - 1], depth + 1);
-    }
-    if t.starts_with('[') && t.ends_with(']') {
-        return parse_flow_array(&t[1..t.len() - 1], depth + 1);
-    }
-    if (t.starts_with('"') && t.ends_with('"') && t.len() >= 2)
-        || (t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2)
-    {
-        let s = unquote_scalar(t).ok_or_else(|| bad_compose("invalid quoted YAML string"))?;
-        return Ok(Value::String(s));
-    }
-    reject_yaml_anchor_or_tag(t)?;
-    match t {
-        "null" | "~" => Ok(Value::Null),
-        "true" | "True" | "TRUE" => Ok(Value::Bool(true)),
-        "false" | "False" | "FALSE" => Ok(Value::Bool(false)),
         _ => {
-            if let Ok(i) = t.parse::<i64>() {
-                return Ok(Value::Number(Number::from(i)));
-            }
-            if let Ok(f) = t.parse::<f64>()
-                && f.is_finite()
-                && let Some(num) = Number::from_f64(f)
-            {
-                return Ok(Value::Number(num));
-            }
-            Ok(Value::String(t.to_owned()))
+            return Err(bad_compose(format!(
+                "compose service '{svc_name}' has invalid port mapping '{spec}'"
+            )));
         }
     }
+    Ok(())
 }
 
-fn split_flow_items(inner: &str) -> Result<Vec<&str>, DomainError> {
-    let mut parts = Vec::new();
-    let (mut start, mut brace_d, mut brack_d) = (0usize, 0usize, 0usize);
-    let (mut in_s, mut in_d, mut esc) = (false, false, false);
-    for (idx, b) in inner.bytes().enumerate() {
-        if in_d {
-            if esc {
-                esc = false;
-            } else if b == b'\\' {
-                esc = true;
-            } else if b == b'"' {
-                in_d = false;
-            }
-            continue;
+fn validate_long_port_spec(
+    svc_name: &str,
+    obj: &Map<String, Value>,
+    privileged_ports: &mut BTreeSet<u16>,
+) -> Result<(), DomainError> {
+    let target_val = obj.get("target").ok_or_else(|| {
+        bad_compose(format!(
+            "compose service '{svc_name}' long port entry missing 'target'"
+        ))
+    })?;
+    match target_val {
+        Value::Number(n) => {
+            parse_compose_port_u64(svc_name, n.as_u64(), "port.target")?;
         }
-        if in_s {
-            if b == b'\'' {
-                in_s = false;
+        Value::String(s) => {
+            if contains_forbidden_dollar(s) {
+                return Err(bad_compose(format!(
+                    "compose service '{svc_name}' forbids '$' or variable interpolation in port.target"
+                )));
             }
-            continue;
+            parse_compose_port_or_range(svc_name, s)?;
         }
-        match b {
-            b'"' => in_d = true,
-            b'\'' => in_s = true,
-            b'{' => brace_d += 1,
-            b'}' => brace_d = brace_d.saturating_sub(1),
-            b'[' => brack_d += 1,
-            b']' => brack_d = brack_d.saturating_sub(1),
-            b',' if brace_d == 0 && brack_d == 0 => {
-                parts.push(inner[start..idx].trim());
-                start = idx + 1;
-            }
-            _ => {}
+        _ => {
+            return Err(bad_compose(format!(
+                "compose service '{svc_name}' port.target must be an integer or string"
+            )));
         }
     }
-    if in_s || in_d || brace_d != 0 || brack_d != 0 {
-        return Err(bad_compose("unterminated YAML flow collection"));
-    }
-    let tail = inner[start..].trim();
-    if !tail.is_empty() {
-        parts.push(tail);
-    }
-    Ok(parts)
-}
 
-fn parse_flow_array(inner: &str, depth: usize) -> Result<Value, DomainError> {
-    if inner.trim().is_empty() {
-        return Ok(Value::Array(Vec::new()));
+    if let Some(pub_val) = obj.get("published")
+        && !pub_val.is_null()
+    {
+        match pub_val {
+            Value::Number(n) => {
+                let p = parse_compose_port_u64(svc_name, n.as_u64(), "port.published")?;
+                record_privileged_port_range(p, p, privileged_ports);
+            }
+            Value::String(s) => {
+                if contains_forbidden_dollar(s) {
+                    return Err(bad_compose(format!(
+                        "compose service '{svc_name}' forbids '$' or variable interpolation in port.published"
+                    )));
+                }
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    let (start, end) = parse_compose_port_or_range(svc_name, trimmed)?;
+                    record_privileged_port_range(start, end, privileged_ports);
+                }
+            }
+            _ => {
+                return Err(bad_compose(format!(
+                    "compose service '{svc_name}' port.published must be an integer or string"
+                )));
+            }
+        }
     }
-    let mut items = Vec::new();
-    for part in split_flow_items(inner)? {
-        items.push(parse_inline_value(part, depth + 1)?);
-    }
-    Ok(Value::Array(items))
-}
 
-fn parse_flow_map(inner: &str, depth: usize) -> Result<Value, DomainError> {
-    if inner.trim().is_empty() {
-        return Ok(Value::Object(Map::new()));
-    }
-    let mut map = Map::new();
-    for part in split_flow_items(inner)? {
-        let Some((k, v)) = split_map_entry(part) else {
-            return Err(bad_compose("invalid entry inside YAML flow map"));
+    if let Some(ip_val) = obj.get("host_ip")
+        && !ip_val.is_null()
+    {
+        let Some(ip_str) = ip_val.as_str() else {
+            return Err(bad_compose(format!(
+                "compose service '{svc_name}' port.host_ip must be a string"
+            )));
         };
-        reject_yaml_anchor_or_tag(&k)?;
-        let val = parse_inline_value(v, depth + 1)?;
-        insert_unique_key(&mut map, k, val)?;
+        if contains_forbidden_dollar(ip_str) {
+            return Err(bad_compose(format!(
+                "compose service '{svc_name}' forbids '$' or variable interpolation in port.host_ip"
+            )));
+        }
+        let clean = ip_str.trim();
+        if !clean.is_empty() && clean.parse::<IpAddr>().is_err() {
+            return Err(bad_compose(format!(
+                "compose service '{svc_name}' has invalid port.host_ip '{ip_str}'"
+            )));
+        }
     }
-    Ok(Value::Object(map))
+
+    if let Some(proto_val) = obj.get("protocol")
+        && !proto_val.is_null()
+    {
+        let Some(proto_str) = proto_val.as_str() else {
+            return Err(bad_compose(format!(
+                "compose service '{svc_name}' port.protocol must be a string"
+            )));
+        };
+        if contains_forbidden_dollar(proto_str) {
+            return Err(bad_compose(format!(
+                "compose service '{svc_name}' forbids '$' or variable interpolation in port.protocol"
+            )));
+        }
+        validate_port_protocol(svc_name, proto_str)?;
+    }
+
+    if let Some(mode_val) = obj.get("mode")
+        && !mode_val.is_null()
+    {
+        let Some(mode_str) = mode_val.as_str() else {
+            return Err(bad_compose(format!(
+                "compose service '{svc_name}' port.mode must be a string"
+            )));
+        };
+        if contains_forbidden_dollar(mode_str)
+            || !matches!(
+                mode_str.trim().to_ascii_lowercase().as_str(),
+                "host" | "ingress"
+            )
+        {
+            return Err(bad_compose(format!(
+                "compose service '{svc_name}' has unsupported port.mode '{mode_str}'"
+            )));
+        }
+    }
+
+    Ok(())
 }

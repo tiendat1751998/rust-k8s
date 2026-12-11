@@ -268,9 +268,16 @@ pub(crate) async fn deploy_docker_stack(
     registries: Vec<EphemeralRegistryAuth>,
     allowed_volume_roots: &[PathBuf],
     allow_existing_volumes: bool,
+    allow_privileged_ports: bool,
 ) -> AgentResponse {
     if let Err(resp) = validate_deploy_inputs(stack_name, spec_sha256, &spec) {
         return *resp;
+    }
+    if spec.has_privileged_ports() && !allow_privileged_ports {
+        return AgentResponse::Error {
+            code: ErrorCode::Forbidden,
+            message: "stack exposes privileged host_port (< 1024); requires explicit allow_privileged_ports=true".to_owned(),
+        };
     }
     for reg in &registries {
         if let Err(resp) = validate_registry_auth(reg).await {

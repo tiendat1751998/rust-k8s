@@ -49,7 +49,7 @@ pub async fn preview_nginx_wizard(
 ) -> Result<impl IntoResponse, AppError> {
     ctx.ws.require(WorkspaceRole::Viewer)?;
     let node_id: NodeId = raw_id.parse()?;
-    let _ = load_node_hostname(&state, ctx.ws.workspace_id, node_id).await?;
+    let _ = load_node_hostname(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
     let spec = map_json_rejection(payload)?;
     let content = spec.render_nginx_vhost()?;
     let sha256 = sha256_hex(content.as_bytes());

@@ -33,7 +33,7 @@ use crate::error::AppError;
 use crate::http::ok_json;
 use crate::inventory::host_files::ensure_node_in_workspace_pg;
 use crate::workloads::docker_exec::unexpected_resp_err;
-use crate::workloads::rbac_scope::{RequestAuditCtx, check_docker_node_scope};
+use crate::workloads::rbac_scope::RequestAuditCtx;
 
 const MAX_AGENT_ERR_BYTES: usize = 512;
 
@@ -51,8 +51,7 @@ pub(crate) async fn resolve_host_db_target_and_creds(
     inline_target: Option<DbTargetSpec>,
     inline_credentials: Option<DbConnectionCredentials>,
 ) -> Result<(DbTargetSpec, DbConnectionCredentials), AppError> {
-    ensure_node_in_workspace_pg(state, ctx.ws.workspace_id, node_id).await?;
-    check_docker_node_scope(state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
+    ensure_node_in_workspace_pg(state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
 
     let (target, creds) = if let Some(conn_id) = connection_id {
         if inline_target.is_some() {
@@ -413,6 +412,7 @@ pub async fn signal_pg_session(
     .await?;
 
     let database = target.database.clone();
+    let target_sha256 = crate::db_ops::compute_db_target_sha256(node_id, &target);
     let wire = DbSignalSessionRequest {
         target,
         credentials: credentials.clone(),
@@ -427,6 +427,7 @@ pub async fn signal_pg_session(
         "database": &database,
         "pid": req.pid,
         "signal": req.signal,
+        "target_sha256": &target_sha256,
     }));
     let mut tx1 = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
     let (step_up_used, approval_audit) = match consume_db_mandatory_gov_in_tx(

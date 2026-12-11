@@ -870,6 +870,7 @@ impl CommandHandler for AgentDispatcher {
                 spec,
                 registries,
                 allow_existing_volumes,
+                allow_privileged_ports,
             } => {
                 self.docker
                     .deploy_docker_stack(
@@ -879,6 +880,7 @@ impl CommandHandler for AgentDispatcher {
                         registries,
                         &self.backup_cfg.allowed_volume_roots,
                         allow_existing_volumes,
+                        allow_privileged_ports,
                     )
                     .await
             }

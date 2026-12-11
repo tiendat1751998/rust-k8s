@@ -45,7 +45,9 @@ use crate::ha::event_bus::publish_cancel_job_stream;
 use crate::http::middleware::RequestId;
 use crate::http::{ok_json, paginated_json};
 use crate::inventory::JobStreamKind;
-use crate::workloads::rbac_scope::RequestAuditCtx;
+use crate::workloads::rbac_scope::{
+    RequestAuditCtx, check_docker_nodes_scope, check_docker_target_nodes_scope,
+};
 
 const MAX_TEMPLATE_NAME_LEN: usize = 128;
 const MAX_RUN_NAME_LEN: usize = 160;
@@ -729,6 +731,7 @@ pub async fn run_script(
     ctx.ws.require(WorkspaceRole::Admin)?;
     let req = map_json_rejection(payload)?;
     let node_ids = dedup_target_nodes(&req.node_ids)?;
+    check_docker_nodes_scope(&state, ctx.ws.workspace_id, &ctx.auth, &node_ids).await?;
     let global_permit = Arc::clone(&state.script_run_sem)
         .try_acquire_owned()
         .map_err(|_| AppError::rate_limited(RATE_LIMIT_RETRY_AFTER_SECS))?;
@@ -1034,10 +1037,10 @@ pub async fn get_script_run(
     if let Err(err) = reconcile_stale_runs_in_workspace(&state, ws.workspace_id).await {
         tracing::warn!(workspace_id = %ws.workspace_id, error = ?err, "on-read script stale reconcile failed");
     }
-    Ok(ok_json(
-        &req_id,
-        load_script_run_detail_pg(&state, ws.workspace_id, id).await?,
-    ))
+    let detail = load_script_run_detail_pg(&state, ws.workspace_id, id).await?;
+    let target_nodes: Vec<Option<NodeId>> = detail.targets.iter().map(|t| t.node_id).collect();
+    check_docker_target_nodes_scope(&state, ws.workspace_id, &auth, &target_nodes).await?;
+    Ok(ok_json(&req_id, detail))
 }
 
 /// `POST /api/v1/automation/scripts/runs/{id}/cancel` (`admin`, HA cross-replica via `TunnelHub`).
@@ -1048,6 +1051,32 @@ pub async fn cancel_script_run(
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, AppError> {
     ctx.ws.require(WorkspaceRole::Admin)?;
+    let target_nodes: Vec<Option<NodeId>> = {
+        let mut rtx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
+        let exists: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM script_runs WHERE id = $1 AND workspace_id = $2")
+                .bind(id)
+                .bind(ctx.ws.workspace_id.as_uuid())
+                .fetch_optional(&mut *rtx)
+                .await?;
+        if exists.is_none() {
+            rtx.commit().await?;
+            return Err(AppError::new(ErrorCode::NotFound, "script run not found"));
+        }
+        let nids: Vec<Option<Uuid>> = sqlx::query_scalar(
+            "SELECT node_id FROM script_run_targets \
+             WHERE run_id = $1 AND workspace_id = $2",
+        )
+        .bind(id)
+        .bind(ctx.ws.workspace_id.as_uuid())
+        .fetch_all(&mut *rtx)
+        .await?;
+        rtx.commit().await?;
+        nids.into_iter()
+            .map(|opt| opt.map(NodeId::from_uuid))
+            .collect()
+    };
+    check_docker_target_nodes_scope(&state, ctx.ws.workspace_id, &ctx.auth, &target_nodes).await?;
     let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
     let status_raw: Option<String> = sqlx::query_scalar(
         "SELECT status FROM script_runs WHERE id = $1 AND workspace_id = $2 FOR UPDATE",

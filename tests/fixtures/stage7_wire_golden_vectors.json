@@ -1,0 +1,358 @@
+{
+  "canonicalization_rules": {
+    "digest": "sha256_lowercase_hex_64",
+    "null_handling": "preserve_explicit_null_drop_undefined",
+    "object_key_order": "utf8_lexicographical_recursive",
+    "whitespace": "compact_none"
+  },
+  "schema_version": 1,
+  "vectors": [
+    {
+      "action_kind": "pg.promote",
+      "builder_inputs": {
+        "cluster_id": "33333333-3333-4333-8333-333333333301",
+        "dsn_secret_ref": "env:PG_HA_PRIMARY_DSN",
+        "pg_data_dir": null,
+        "standby_node_id": "11111111-1111-4111-8111-111111111102"
+      },
+      "expected_canonical_json": "{\"cluster_id\":\"33333333-3333-4333-8333-333333333301\",\"dsn_secret_ref\":\"env:PG_HA_PRIMARY_DSN\",\"pg_data_dir\":null,\"standby_node_id\":\"11111111-1111-4111-8111-111111111102\"}",
+      "expected_payload": {
+        "cluster_id": "33333333-3333-4333-8333-333333333301",
+        "dsn_secret_ref": "env:PG_HA_PRIMARY_DSN",
+        "pg_data_dir": null,
+        "standby_node_id": "11111111-1111-4111-8111-111111111102"
+      },
+      "expected_sha256_hex": "515a574fb340df552c775cf133d8ff10dd25ac278c3502453852361da79bbf6e",
+      "id": "v01_pg_promote_nullable_dir",
+      "rust_handler_ref": "crates/control-plane/src/inventory/pg_ha.rs::promote_pg_ha_cluster",
+      "stage": "stage3",
+      "target_id": "33333333-3333-4333-8333-333333333301",
+      "ts_builder_fn": "buildPgPromoteApprovalPayload"
+    },
+    {
+      "action_kind": "docker.container.remove",
+      "builder_inputs": {
+        "containerId": "web-app-01",
+        "force": true,
+        "nodeId": "11111111-1111-4111-8111-111111111101"
+      },
+      "expected_canonical_json": "{\"container_id\":\"web-app-01\",\"force\":true,\"node_id\":\"11111111-1111-4111-8111-111111111101\"}",
+      "expected_payload": {
+        "container_id": "web-app-01",
+        "force": true,
+        "node_id": "11111111-1111-4111-8111-111111111101"
+      },
+      "expected_sha256_hex": "91a6dbcf18d601e0f5be97a0012e9bbd5e57a2954d70782c4596101cafb82044",
+      "id": "v02_docker_container_remove",
+      "rust_handler_ref": "crates/control-plane/src/workloads/docker_containers.rs::remove_docker_container",
+      "stage": "stage3",
+      "target_id": "11111111-1111-4111-8111-111111111101:web-app-01",
+      "ts_builder_fn": "buildDockerContainerRemovePayload"
+    },
+    {
+      "action_kind": "docker.container.bind_mount",
+      "builder_inputs": {
+        "allowBindMounts": true,
+        "allowExistingVolumes": true,
+        "allowPrivilegedPorts": true,
+        "containerId": "edge-proxy-01",
+        "cpuMillicores": 1000,
+        "envOverrideKeys": [
+          "APP_ENV",
+          "LOG_LEVEL"
+        ],
+        "envOverridesSha256": "8472600ee2cbfc32bd2dc6fbab9c77237e97a3c3048c54b258da862027fc2e7d",
+        "memoryMb": 512,
+        "newImage": "nginx:1.27-alpine",
+        "nodeId": "11111111-1111-4111-8111-111111111101",
+        "portBindings": [
+          {
+            "container_port": 8080,
+            "host_ip": "127.0.0.1",
+            "host_port": 80,
+            "protocol": "tcp"
+          }
+        ],
+        "pullImage": true,
+        "registryId": "44444444-4444-4444-8444-444444444401",
+        "restartPolicy": "unless_stopped",
+        "stopTimeoutSecs": 15
+      },
+      "expected_canonical_json": "{\"allow_bind_mounts\":true,\"allow_existing_volumes\":true,\"allow_privileged_ports\":true,\"container_id\":\"edge-proxy-01\",\"cpu_millicores\":1000,\"env_override_keys\":[\"APP_ENV\",\"LOG_LEVEL\"],\"env_overrides_sha256\":\"8472600ee2cbfc32bd2dc6fbab9c77237e97a3c3048c54b258da862027fc2e7d\",\"memory_mb\":512,\"new_image\":\"nginx:1.27-alpine\",\"node_id\":\"11111111-1111-4111-8111-111111111101\",\"port_bindings\":[{\"container_port\":8080,\"host_ip\":\"127.0.0.1\",\"host_port\":80,\"protocol\":\"tcp\"}],\"pull_image\":true,\"registry_id\":\"44444444-4444-4444-8444-444444444401\",\"restart_policy\":\"unless_stopped\",\"stop_timeout_secs\":15}",
+      "expected_payload": {
+        "allow_bind_mounts": true,
+        "allow_existing_volumes": true,
+        "allow_privileged_ports": true,
+        "container_id": "edge-proxy-01",
+        "cpu_millicores": 1000,
+        "env_override_keys": [
+          "APP_ENV",
+          "LOG_LEVEL"
+        ],
+        "env_overrides_sha256": "8472600ee2cbfc32bd2dc6fbab9c77237e97a3c3048c54b258da862027fc2e7d",
+        "memory_mb": 512,
+        "new_image": "nginx:1.27-alpine",
+        "node_id": "11111111-1111-4111-8111-111111111101",
+        "port_bindings": [
+          {
+            "container_port": 8080,
+            "host_ip": "127.0.0.1",
+            "host_port": 80,
+            "protocol": "tcp"
+          }
+        ],
+        "pull_image": true,
+        "registry_id": "44444444-4444-4444-8444-444444444401",
+        "restart_policy": "unless_stopped",
+        "stop_timeout_secs": 15
+      },
+      "expected_sha256_hex": "acf30551b14eeed4399d215b646bac0fa78950c56bfac70511944217ccfa6021",
+      "id": "v03_docker_recreate_bind_nested",
+      "rust_handler_ref": "crates/control-plane/src/workloads/docker_container_ops.rs::recreate_docker_container",
+      "stage": "stage5",
+      "target_id": "11111111-1111-4111-8111-111111111101:edge-proxy-01",
+      "ts_builder_fn": "buildRecreateContainerBindApprovalPayload"
+    },
+    {
+      "action_kind": "host.file_mutate",
+      "builder_inputs": {
+        "archive_path": "/var/log/app/bundle.tar.gz",
+        "node_id": "11111111-1111-4111-8111-111111111101",
+        "overwrite": false,
+        "source_paths": [
+          "/var/log/app/access.log",
+          "/var/log/app/error.log"
+        ]
+      },
+      "expected_canonical_json": "{\"archive_path\":\"/var/log/app/bundle.tar.gz\",\"node_id\":\"11111111-1111-4111-8111-111111111101\",\"op\":\"compress\",\"overwrite\":false,\"source_paths\":[\"/var/log/app/access.log\",\"/var/log/app/error.log\"]}",
+      "expected_payload": {
+        "archive_path": "/var/log/app/bundle.tar.gz",
+        "node_id": "11111111-1111-4111-8111-111111111101",
+        "op": "compress",
+        "overwrite": false,
+        "source_paths": [
+          "/var/log/app/access.log",
+          "/var/log/app/error.log"
+        ]
+      },
+      "expected_sha256_hex": "f8c78286fc480d3910d03000780bfcc7ddc82bdf19a2654dd14160faf66a43c8",
+      "id": "v04_host_file_compress",
+      "rust_handler_ref": "crates/control-plane/src/inventory/host_files_ext.rs::compress_host_paths",
+      "stage": "stage6",
+      "target_id": "11111111-1111-4111-8111-111111111101",
+      "ts_builder_fn": "buildHostFileCompressApprovalPayload"
+    },
+    {
+      "action_kind": "host.firewall_mutate",
+      "builder_inputs": {
+        "action": "allow",
+        "comment": null,
+        "direction": "in",
+        "from_cidr": "10.20.0.0/16",
+        "node_id": "11111111-1111-4111-8111-111111111101",
+        "port_spec": "443",
+        "protocol": "tcp"
+      },
+      "expected_canonical_json": "{\"action\":\"allow\",\"comment\":null,\"direction\":\"in\",\"from_cidr\":\"10.20.0.0/16\",\"node_id\":\"11111111-1111-4111-8111-111111111101\",\"op\":\"add\",\"port_spec\":\"443\",\"protocol\":\"tcp\"}",
+      "expected_payload": {
+        "action": "allow",
+        "comment": null,
+        "direction": "in",
+        "from_cidr": "10.20.0.0/16",
+        "node_id": "11111111-1111-4111-8111-111111111101",
+        "op": "add",
+        "port_spec": "443",
+        "protocol": "tcp"
+      },
+      "expected_sha256_hex": "d34d53bdc634c7161d07b1f6c5cf2e56d8e684f26de3462107491b4707a3a4ea",
+      "id": "v05_host_firewall_add",
+      "rust_handler_ref": "crates/control-plane/src/inventory/sysops/firewall.rs::add_firewall_rule",
+      "stage": "stage5",
+      "target_id": "11111111-1111-4111-8111-111111111101",
+      "ts_builder_fn": "buildFirewallAddApprovalPayload"
+    },
+    {
+      "action_kind": "host.nginx_mutate",
+      "builder_inputs": {
+        "client_max_body_size_mb": 10,
+        "content_sha256": "df5d3a827e9256cd8a58429aca91decb3ece1184ede9452ec05fabfafae4592c",
+        "enable_tls": true,
+        "enable_websocket": true,
+        "extra_security_headers": true,
+        "force_https_redirect": true,
+        "node_id": "11111111-1111-4111-8111-111111111101",
+        "rendered_content": "server {\n    listen 80;\n    listen [::]:80;\n    server_name api.example.com www.api.example.com;\n    return 301 https://$host$request_uri;\n}\n\nserver {\n    listen 443 ssl http2;\n    listen [::]:443 ssl http2;\n    server_name api.example.com www.api.example.com;\n\n    ssl_certificate /etc/letsencrypt/live/api.example.com/fullchain.pem;\n    ssl_certificate_key /etc/letsencrypt/live/api.example.com/privkey.pem;\n    ssl_protocols TLSv1.2 TLSv1.3;\n    ssl_prefer_server_ciphers on;\n    ssl_session_timeout 1d;\n    ssl_session_cache shared:SSL:10m;\n    ssl_session_tickets off;\n\n    client_max_body_size 10m;\n    add_header X-Frame-Options \"SAMEORIGIN\" always;\n    add_header X-Content-Type-Options \"nosniff\" always;\n    add_header Referrer-Policy \"strict-origin-when-cross-origin\" always;\n    add_header Strict-Transport-Security \"max-age=63072000; includeSubDomains\" always;\n\n    location / {\n        proxy_pass http://127.0.0.1:3000;\n        proxy_http_version 1.1;\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $remote_addr;\n        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n        proxy_set_header X-Forwarded-Proto $scheme;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection \"upgrade\";\n        proxy_read_timeout 60s;\n        proxy_connect_timeout 5s;\n        proxy_send_timeout 60s;\n        proxy_redirect off;\n    }\n}\n",
+        "server_names": [
+          "api.example.com",
+          "www.api.example.com"
+        ],
+        "upstream_url": "http://127.0.0.1:3000",
+        "vhost_filename": "api.example.com.conf"
+      },
+      "expected_canonical_json": "{\"content_sha256\":\"df5d3a827e9256cd8a58429aca91decb3ece1184ede9452ec05fabfafae4592c\",\"enable_tls\":true,\"name\":\"api.example.com.conf\",\"node_id\":\"11111111-1111-4111-8111-111111111101\",\"op\":\"wizard_apply\",\"server_names\":[\"api.example.com\",\"www.api.example.com\"],\"upstream_url\":\"http://127.0.0.1:3000\"}",
+      "expected_payload": {
+        "content_sha256": "df5d3a827e9256cd8a58429aca91decb3ece1184ede9452ec05fabfafae4592c",
+        "enable_tls": true,
+        "name": "api.example.com.conf",
+        "node_id": "11111111-1111-4111-8111-111111111101",
+        "op": "wizard_apply",
+        "server_names": [
+          "api.example.com",
+          "www.api.example.com"
+        ],
+        "upstream_url": "http://127.0.0.1:3000"
+      },
+      "expected_sha256_hex": "5a1422e48fedccfd7cc9e211e6180c42e706fb3ea40313ddfef3e2c84b87deda",
+      "id": "v06_host_nginx_wizard_apply",
+      "rust_handler_ref": "crates/control-plane/src/inventory/sysops/certbot.rs::apply_nginx_wizard",
+      "stage": "stage5",
+      "target_id": "11111111-1111-4111-8111-111111111101",
+      "ts_builder_fn": "buildNginxWizardApplyApprovalPayload"
+    },
+    {
+      "action_kind": "k8s.kube_system.mutate",
+      "builder_inputs": {
+        "clusterId": "22222222-2222-4222-8222-222222222201",
+        "expectedResourceVersion": "41209",
+        "kind": "config_map",
+        "name": "coredns",
+        "namespace": "kube-system",
+        "yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: coredns\n  namespace: kube-system\ndata:\n  Corefile: \".:53 { forward . 1.1.1.1 }\"\n"
+      },
+      "expected_canonical_json": "{\"action\":\"apply_yaml\",\"cluster_id\":\"22222222-2222-4222-8222-222222222201\",\"expected_resource_version\":\"41209\",\"kind\":\"config_map\",\"name\":\"coredns\",\"namespace\":\"kube-system\",\"yaml_sha256\":\"4ade350a0d5cd3dc5c9311afc104746aacb354d87b3a372e62119f58a1f1a47c\"}",
+      "expected_payload": {
+        "action": "apply_yaml",
+        "cluster_id": "22222222-2222-4222-8222-222222222201",
+        "expected_resource_version": "41209",
+        "kind": "config_map",
+        "name": "coredns",
+        "namespace": "kube-system",
+        "yaml_sha256": "4ade350a0d5cd3dc5c9311afc104746aacb354d87b3a372e62119f58a1f1a47c"
+      },
+      "expected_sha256_hex": "f5329f94908e51155250f469fae03f600a6cba7d9beda262ec2c3dbb0ad5466a",
+      "id": "v07_k8s_yaml_apply_kube_system",
+      "rust_handler_ref": "crates/control-plane/src/workloads/k8s_yaml_editor.rs::apply_k8s_resource_yaml",
+      "stage": "stage5",
+      "target_id": "22222222-2222-4222-8222-222222222201:config_map:kube-system:coredns",
+      "ts_builder_fn": "buildK8sYamlApplyApprovalPayload"
+    },
+    {
+      "action_kind": "k8s.secret.mutate",
+      "builder_inputs": {
+        "clusterId": "22222222-2222-4222-8222-222222222201",
+        "entries": [
+          {
+            "encoding": "utf8",
+            "key": "APP_ENV",
+            "value": "production"
+          },
+          {
+            "encoding": "utf8",
+            "key": "LOG_LEVEL",
+            "value": "info"
+          }
+        ],
+        "expectedResourceVersion": "8841",
+        "finalKeyNames": [
+          "APP_ENV",
+          "LOG_LEVEL"
+        ],
+        "mode": "merge",
+        "name": "api-config",
+        "namespace": "app-prod",
+        "removeKeys": [
+          "LEGACY_FLAG"
+        ],
+        "secretType": "Opaque"
+      },
+      "expected_canonical_json": "{\"cluster_id\":\"22222222-2222-4222-8222-222222222201\",\"entries_sha256\":\"4534cd02e0a7c53b1666f4ad4fe7adce7f612659656a83d56fe12bd61600bf4e\",\"expected_resource_version\":\"8841\",\"key_names\":[\"APP_ENV\",\"LOG_LEVEL\"],\"mode\":\"merge\",\"name\":\"api-config\",\"namespace\":\"app-prod\",\"remove_keys\":[\"LEGACY_FLAG\"],\"secret_type\":\"Opaque\"}",
+      "expected_payload": {
+        "cluster_id": "22222222-2222-4222-8222-222222222201",
+        "entries_sha256": "4534cd02e0a7c53b1666f4ad4fe7adce7f612659656a83d56fe12bd61600bf4e",
+        "expected_resource_version": "8841",
+        "key_names": [
+          "APP_ENV",
+          "LOG_LEVEL"
+        ],
+        "mode": "merge",
+        "name": "api-config",
+        "namespace": "app-prod",
+        "remove_keys": [
+          "LEGACY_FLAG"
+        ],
+        "secret_type": "Opaque"
+      },
+      "expected_sha256_hex": "fdda6e639bcaba8550f3d188829d6eabc638bd739b8a22505194d6818d1ed051",
+      "id": "v08_k8s_secret_mutate_merge",
+      "rust_handler_ref": "crates/control-plane/src/workloads/k8s_secrets.rs::update_k8s_secret",
+      "stage": "stage5",
+      "target_id": "22222222-2222-4222-8222-222222222201:app-prod:api-config",
+      "ts_builder_fn": "buildK8sSecretUpdateApprovalPayload"
+    },
+    {
+      "action_kind": "helm.install",
+      "builder_inputs": {
+        "chart": "demo-web",
+        "clusterId": "22222222-2222-4222-8222-222222222201",
+        "name": "demo-web",
+        "namespace": "apps",
+        "op": "install",
+        "rawManifest": "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: demo-web\n  namespace: apps\n",
+        "valuesYaml": "replicaCount: 2\nimage:\n  tag: \"1.2.3\"\n",
+        "version": "1.2.3"
+      },
+      "expected_canonical_json": "{\"chart\":\"demo-web\",\"cluster_id\":\"22222222-2222-4222-8222-222222222201\",\"manifest_sha256\":\"d3e74f20edf64330d99d28429a7d87c0a54f05e34297b85663964c37cb5df6e9\",\"name\":\"demo-web\",\"namespace\":\"apps\",\"op\":\"install\",\"values_sha256\":\"bf6dde2f88651b5a57ef023b40e2033bb4a6635b70db962dc0fde4db8ceaeca1\",\"version\":\"1.2.3\"}",
+      "expected_payload": {
+        "chart": "demo-web",
+        "cluster_id": "22222222-2222-4222-8222-222222222201",
+        "manifest_sha256": "d3e74f20edf64330d99d28429a7d87c0a54f05e34297b85663964c37cb5df6e9",
+        "name": "demo-web",
+        "namespace": "apps",
+        "op": "install",
+        "values_sha256": "bf6dde2f88651b5a57ef023b40e2033bb4a6635b70db962dc0fde4db8ceaeca1",
+        "version": "1.2.3"
+      },
+      "expected_sha256_hex": "489be74bdeb031f0cb7e9c6f734eed0651df4ccec9b6928da3c2db1ab43c3aa0",
+      "id": "v09_helm_install_rendered",
+      "rust_handler_ref": "crates/control-plane/src/workloads/k8s_helm_install.rs::execute_helm_release_deploy",
+      "stage": "stage5",
+      "target_id": "22222222-2222-4222-8222-222222222201:apps:demo-web",
+      "ts_builder_fn": "buildHelmDeployApprovalPayload"
+    },
+    {
+      "action_kind": "db_ops.redis.mutate",
+      "builder_inputs": {
+        "action": "set",
+        "key": "cache:feature-flags",
+        "node_id": "11111111-1111-4111-8111-111111111101",
+        "redis_db": 2,
+        "target": {
+          "access_mode": "docker_container",
+          "container_name": "redis-cache-01",
+          "engine": "redis",
+          "redis_db": 2,
+          "tls_mode": "disable"
+        },
+        "target_sha256": "6b276d87aa0052895da0ee5a40bf956aee9e25bc91a75cf37f07a04f98bb2769",
+        "ttl_secs": 300,
+        "value_sha256": "433181234c6f1cd176a176e875145d6a7cec2597d07ca0a81feaf02a9e21c686"
+      },
+      "expected_canonical_json": "{\"action\":\"set\",\"key\":\"cache:feature-flags\",\"node_id\":\"11111111-1111-4111-8111-111111111101\",\"redis_db\":2,\"target_sha256\":\"6b276d87aa0052895da0ee5a40bf956aee9e25bc91a75cf37f07a04f98bb2769\",\"ttl_secs\":300,\"value_sha256\":\"433181234c6f1cd176a176e875145d6a7cec2597d07ca0a81feaf02a9e21c686\"}",
+      "expected_payload": {
+        "action": "set",
+        "key": "cache:feature-flags",
+        "node_id": "11111111-1111-4111-8111-111111111101",
+        "redis_db": 2,
+        "target_sha256": "6b276d87aa0052895da0ee5a40bf956aee9e25bc91a75cf37f07a04f98bb2769",
+        "ttl_secs": 300,
+        "value_sha256": "433181234c6f1cd176a176e875145d6a7cec2597d07ca0a81feaf02a9e21c686"
+      },
+      "expected_sha256_hex": "378dbbcc2cc935ea125bf036456061ea3d60d850803aeb4945e3efc8fecb9083",
+      "id": "v10_db_redis_mutate_set",
+      "rust_handler_ref": "crates/control-plane/src/db_ops/redis_browser.rs::mutate_redis_key",
+      "stage": "stage6",
+      "target_id": "11111111-1111-4111-8111-111111111101:cache:feature-flags",
+      "ts_builder_fn": "buildHostRedisMutateApprovalPayload"
+    }
+  ]
+}

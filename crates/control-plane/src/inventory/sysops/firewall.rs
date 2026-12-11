@@ -95,7 +95,7 @@ pub async fn inspect_host_firewall(
 ) -> Result<impl IntoResponse, AppError> {
     ctx.ws.require(WorkspaceRole::Viewer)?;
     let node_id: NodeId = raw_id.parse()?;
-    let _ = load_node_hostname(&state, ctx.ws.workspace_id, node_id).await?;
+    let _ = load_node_hostname(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
 
     let cmd = AgentCommand::InspectHostFirewall(InspectHostFirewallRequest {});
     let resp = state

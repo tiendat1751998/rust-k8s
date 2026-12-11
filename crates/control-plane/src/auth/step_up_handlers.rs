@@ -9,7 +9,7 @@ use axum::extract::{Extension, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use chrono::Utc;
-use common::{ErrorCode, GovernanceMode};
+use common::{ErrorCode, GovernanceMode, NodeId};
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -631,6 +631,14 @@ pub async fn ws_ticket(
                     )
                 })?
                 .to_owned();
+            let node_id: NodeId = tid.parse()?;
+            crate::workloads::rbac_scope::check_docker_node_scope(
+                &state,
+                ws.workspace_id,
+                &auth,
+                node_id,
+            )
+            .await?;
             let verified = StepUpVerified::consume_with_governance(
                 &state,
                 &headers,

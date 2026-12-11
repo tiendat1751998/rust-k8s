@@ -176,6 +176,7 @@ pub async fn stream_pg_dump(
     let db_name = target.database.clone();
     let access_mode = target.access_mode;
     let access_mode_str = crate::db_ops::db_access_mode_as_str(access_mode);
+    let target_sha256 = crate::db_ops::compute_db_target_sha256(node_id, &target);
     let wire = DbDumpPrepareRequest {
         dump_id,
         target,
@@ -201,6 +202,7 @@ pub async fn stream_pg_dump(
         "connection_id": req.connection_id,
         "database": &db_name,
         "access_mode": access_mode_str,
+        "target_sha256": &target_sha256,
     }));
 
     StepUpVerified::peek_with_governance(

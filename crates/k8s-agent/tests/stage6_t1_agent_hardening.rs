@@ -803,6 +803,7 @@ async fn sec_p1_2_named_volume_policy_enforced_across_create_stack_and_compose()
             }],
             allow_bind_mounts: false,
             allow_existing_volumes: allow_existing,
+            allow_privileged_ports: false,
             network: None,
             extra_networks: Vec::new(),
             cmd: Vec::new(),
@@ -888,6 +889,7 @@ async fn sec_p1_2_named_volume_policy_enforced_across_create_stack_and_compose()
             spec,
             registries: Vec::new(),
             allow_existing_volumes: allow_existing,
+            allow_privileged_ports: false,
         }
     };
     assert!(matches!(
@@ -910,6 +912,55 @@ async fn sec_p1_2_named_volume_policy_enforced_across_create_stack_and_compose()
             code: ErrorCode::Forbidden,
             ..
         }
+    ));
+
+    // 2b. Stage 7 P1: DeployDockerStack exposing privileged host port (< 1024) fails closed
+    //     Forbidden when allow_privileged_ports=false, and succeeds when allow_privileged_ports=true.
+    let mk_priv_stack = |allow_priv: bool| {
+        let mut spec = DockerStackSpec::default();
+        spec.services.insert(
+            "edge".to_owned(),
+            DockerStackServiceSpec {
+                image: "nginx:1.27".to_owned(),
+                replicas: 1,
+                command: Vec::new(),
+                environment: BTreeMap::new(),
+                ports: vec![common::DockerPortPublishSpec {
+                    host_ip: Some("0.0.0.0".to_owned()),
+                    host_port: Some(80),
+                    container_port: 8080,
+                    protocol: "tcp".to_owned(),
+                }],
+                volumes: Vec::new(),
+                networks: Vec::new(),
+                restart_policy: None,
+                labels: BTreeMap::new(),
+                memory_limit_bytes: None,
+                nano_cpus: None,
+            },
+        );
+        let sha = sha256_hex(&serde_json::to_vec(&spec).unwrap());
+        AgentCommand::DeployDockerStack {
+            stack_name: "privstack".to_owned(),
+            spec_sha256: sha,
+            spec,
+            registries: Vec::new(),
+            allow_existing_volumes: false,
+            allow_privileged_ports: allow_priv,
+        }
+    };
+    assert!(matches!(
+        disp.handle_command(8, mk_priv_stack(false), tx.clone())
+            .await,
+        AgentResponse::Error {
+            code: ErrorCode::Forbidden,
+            ..
+        }
+    ));
+    assert!(matches!(
+        disp.handle_command(9, mk_priv_stack(true), tx.clone())
+            .await,
+        AgentResponse::DockerStackDeployed(_)
     ));
 
     // 3. ComposeStackAction:
@@ -1596,6 +1647,28 @@ fn main() {{
         disp.handle_command(2, mk_git_comp(), tx.clone()).await,
         AgentResponse::GitDeployResult(ref o) if o.status == common::DeployReleaseStatus::Succeeded
     ));
+    //    (c) Stage 7 P1: git_deploy Compose exposing privileged port 80 with allow_privileged_ports=false
+    //        MUST fail closed Forbidden BEFORE running compose up; succeeds with allow_privileged_ports=true!
+    fs::write(
+        &compose_fixture,
+        "services:\n  web:\n    image: nginx:1.27\n    ports:\n      - \"80:8080\"\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        disp.handle_command(21, mk_git_comp(), tx.clone()).await,
+        AgentResponse::Error {
+            code: ErrorCode::Forbidden,
+            ..
+        }
+    ));
+    let mut allow_priv_git_comp = mk_git_comp();
+    if let AgentCommand::GitDeployBuild(ref mut req) = allow_priv_git_comp {
+        req.allow_privileged_ports = true;
+    }
+    assert!(matches!(
+        disp.handle_command(22, allow_priv_git_comp, tx.clone()).await,
+        AgentResponse::GitDeployResult(ref o) if o.status == common::DeployReleaseStatus::Succeeded
+    ));
 
     // 2. P1 SEC-P0-3 (container_swap preserved privileged port guard on rollback):
     //    Preserved host_port=80 MUST be rejected BEFORE renaming/stopping the container!
@@ -1691,6 +1764,7 @@ fn main() {{
                     mounts: Vec::new(),
                     allow_bind_mounts: false,
                     allow_existing_volumes: false,
+                    allow_privileged_ports: false,
                     network: None,
                     extra_networks: Vec::new(),
                     cmd: Vec::new(),

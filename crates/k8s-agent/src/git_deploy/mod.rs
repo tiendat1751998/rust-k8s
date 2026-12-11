@@ -507,6 +507,7 @@ impl GitDeployService {
                 compose_abs_in_clone: &compose_abs,
                 allow_bind_mounts: req.allow_bind_mounts,
                 allow_existing_volumes: req.allow_existing_volumes,
+                allow_privileged_ports: req.allow_privileged_ports,
                 env_vars: &req.env_vars,
                 registries: &req.registries,
                 deadline: ctx.deadline,

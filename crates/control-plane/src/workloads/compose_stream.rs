@@ -193,15 +193,16 @@ async fn execute_stream_compose_action(
     }
     check_docker_node_scope(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
 
-    let (up_bind_sources, up_has_ext_vols) = if action == ComposeActionKind::Up {
+    let (up_bind_sources, up_has_ext_vols, up_has_priv_ports) = if action == ComposeActionKind::Up {
         let up_rep = validate_compose_yaml_security(&compose_yaml)?;
         let ext = up_rep.has_external_or_explicit_volumes();
-        (up_rep.bind_sources, ext)
+        let priv_ports = up_rep.has_privileged_ports();
+        (up_rep.bind_sources, ext, priv_ports)
     } else {
-        (Vec::new(), false)
+        (Vec::new(), false, false)
     };
     let up_has_binds = !up_bind_sources.is_empty();
-    let up_requires_admin = up_has_binds || up_has_ext_vols;
+    let up_requires_admin = up_has_binds || up_has_ext_vols || up_has_priv_ports;
     if up_requires_admin {
         ctx.ws.require(WorkspaceRole::Admin)?;
     }

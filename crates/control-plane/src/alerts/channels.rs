@@ -752,17 +752,13 @@ pub(crate) fn validate_url_syntax(
     }
 
     let clean_host = strip_ipv6_brackets(host);
-    if clean_host.parse::<IpAddr>().is_err() && !config.allows_loopback() {
-        let lower = clean_host.trim_end_matches('.').to_ascii_lowercase();
-        if lower == "localhost"
-            || lower.ends_with(".localhost")
-            || lower.ends_with(".local")
-            || lower.ends_with(".internal")
-        {
-            return Err(NotifierError::SsrfBlocked(format!(
-                "internal hostname '{clean_host}' is blocked"
-            )));
-        }
+    if clean_host.parse::<IpAddr>().is_err()
+        && !config.allows_loopback()
+        && common::ssrf::is_blocked_domain(clean_host)
+    {
+        return Err(NotifierError::SsrfBlocked(format!(
+            "internal hostname '{clean_host}' is blocked"
+        )));
     }
 
     Ok(parsed)

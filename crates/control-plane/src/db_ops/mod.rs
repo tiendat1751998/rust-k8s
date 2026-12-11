@@ -514,6 +514,19 @@ pub(crate) fn db_dump_lease_key(ws: WorkspaceId, conn_id: Uuid) -> String {
     format!("db_dump_lease:{ws}:{conn_id}")
 }
 
+/// Computes deterministic lowercase hex SHA-256 binding an inline or saved DB workbench target.
+pub fn compute_db_target_sha256(node_id: NodeId, target: &DbTargetSpec) -> String {
+    hex::encode(canonical_payload_sha256(&json!({
+        "access_mode": db_access_mode_as_str(target.access_mode),
+        "container_name": target.container_name.as_deref().map(str::trim),
+        "database": target.database.as_deref().map(str::trim),
+        "host": target.host.as_deref().map(str::trim),
+        "node_id": node_id,
+        "port": target.port,
+        "redis_db": target.redis_db,
+    })))
+}
+
 /// Mandatory governance gate for DB ops: consumes Step-Up first (atomically inside `tx`) and
 /// passes the authoritative `step_up.used_totp` into 4-Eyes so `approval.consumed` records exact `step_up`.
 pub(crate) async fn consume_db_mandatory_gov_in_tx(

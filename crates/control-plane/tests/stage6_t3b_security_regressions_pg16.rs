@@ -558,11 +558,14 @@ async fn r2_db_dump_stream_rbac_premature_close_and_midstream_disconnect() {
 
             // Helper to start a governed dump
             let dump_bind = node_id.to_string();
+            let pg_target_spec: common::DbTargetSpec =
+                serde_json::from_value(pg_target.clone()).unwrap();
             let dump_payload = json!({
                 "node_id": node_id,
                 "connection_id": null,
                 "database": "appdb",
                 "access_mode": "docker_container",
+                "target_sha256": control_plane::db_ops::compute_db_target_sha256(node_id, &pg_target_spec),
             });
 
             // Premature close WITHOUT Done -> HTTP stream MUST error (not clean truncated EOF!)

@@ -654,6 +654,7 @@ fn build_recreate_snapshot(
         host_config.port_bindings = (!port_map.is_empty()).then_some(port_map);
         new_cfg.exposed_ports = (!exposed.is_empty()).then_some(exposed);
     }
+    enforce_recreate_privileged_ports(&orig_name, &host_config, req.allow_privileged_ports)?;
     if let Some(rp) = req.restart_policy {
         host_config.restart_policy = Some(match rp {
             DockerRestartPolicy::No => RestartPolicy {
@@ -1325,6 +1326,72 @@ fn build_create_host_config(
     verify_host_config_invariants(&req.name, &host_config)?;
     verify_extended_host_config_security(&req.name, &host_config)?;
     Ok(host_config)
+}
+
+fn enforce_recreate_privileged_ports(
+    orig_name: &str,
+    host_config: &HostConfig,
+    allow_privileged_ports: bool,
+) -> Result<(), Box<AgentResponse>> {
+    if allow_privileged_ports {
+        return Ok(());
+    }
+    let Some(ref port_bindings) = host_config.port_bindings else {
+        return Ok(());
+    };
+    for bindings in port_bindings.values().flatten() {
+        for pb in bindings {
+            let Some(raw_hp) = pb.host_port.as_deref() else {
+                continue;
+            };
+            let trimmed = raw_hp.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let min_port = if let Some((start_s, end_s)) = trimmed.split_once('-') {
+                let start = start_s
+                    .trim()
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|&p| p >= 1)
+                    .ok_or_else(|| {
+                        Box::new(invalid_in(format!(
+                            "container '{orig_name}' has invalid host_port range '{trimmed}'"
+                        )))
+                    })?;
+                let _end = end_s
+                    .trim()
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|&p| p >= start)
+                    .ok_or_else(|| {
+                        Box::new(invalid_in(format!(
+                            "container '{orig_name}' has invalid host_port range '{trimmed}'"
+                        )))
+                    })?;
+                start
+            } else {
+                trimmed
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|&p| p >= 1)
+                    .ok_or_else(|| {
+                        Box::new(invalid_in(format!(
+                            "container '{orig_name}' has invalid host_port '{trimmed}'"
+                        )))
+                    })?
+            };
+            if min_port < 1024 {
+                return Err(Box::new(AgentResponse::Error {
+                    code: ErrorCode::Forbidden,
+                    message: format!(
+                        "container '{orig_name}' host_port '{trimmed}' (< 1024) requires explicit allow_privileged_ports=true"
+                    ),
+                }));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn build_port_map(ports: &[ContainerPortBinding]) -> PortMap {

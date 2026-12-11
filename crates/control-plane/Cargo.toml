@@ -270,7 +270,11 @@ name = "stage5_m3_docker_ops_pg16"
 required-features = ["test-support"]
 
 [[test]]
-name = "stage5_m4_k8s_helm_pg16"
+name = "stage5_m4_k8s_ops_pg16"
+required-features = ["test-support"]
+
+[[test]]
+name = "stage5_m4_helm_adv_pg16"
 required-features = ["test-support"]
 
 [[test]]
@@ -302,9 +306,21 @@ name = "stage6_t3a_security_regressions_pg16"
 required-features = ["test-support"]
 
 [[test]]
-name = "stage6_t3b_devops_workbench_pg16"
+name = "stage6_t3b_host_docker_k8s_pg16"
+required-features = ["test-support"]
+
+[[test]]
+name = "stage6_t3b_db_alerts_audit_pg16"
 required-features = ["test-support"]
 
 [[test]]
 name = "stage6_t3b_security_regressions_pg16"
+required-features = ["test-support"]
+
+[[test]]
+name = "stage7_security_invariants_pg16"
+required-features = ["test-support"]
+
+[[test]]
+name = "stage7_wire_golden_pg16"
 required-features = ["test-support"]

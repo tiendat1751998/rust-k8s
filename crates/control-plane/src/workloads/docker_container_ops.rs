@@ -74,6 +74,8 @@ pub struct CreateContainerHttpRequest {
     #[serde(default)]
     pub allow_existing_volumes: bool,
     #[serde(default)]
+    pub allow_privileged_ports: bool,
+    #[serde(default)]
     pub network: Option<String>,
     #[serde(default)]
     pub extra_networks: Vec<String>,
@@ -393,8 +395,15 @@ pub async fn create_docker_container(
 ) -> Result<impl IntoResponse, AppError> {
     let req = map_json_rejection(payload)?;
     let has_binds = req.mounts.iter().any(|m| m.kind == DockerMountKind::Bind);
-    let require_privileged_mounts =
-        has_binds || req.allow_bind_mounts || req.allow_existing_volumes;
+    let has_privileged_port = req
+        .ports
+        .iter()
+        .any(|p| p.host_port.is_some_and(|hp| hp < 1024));
+    let require_privileged_mounts = has_binds
+        || req.allow_bind_mounts
+        || req.allow_existing_volumes
+        || has_privileged_port
+        || req.allow_privileged_ports;
     ctx.ws.require(if require_privileged_mounts {
         WorkspaceRole::Admin
     } else {
@@ -415,6 +424,7 @@ pub async fn create_docker_container(
         mounts: req.mounts,
         allow_bind_mounts: has_binds,
         allow_existing_volumes: req.allow_existing_volumes,
+        allow_privileged_ports: req.allow_privileged_ports,
         network: req.network,
         extra_networks: req.extra_networks,
         cmd: req.cmd,
@@ -450,6 +460,11 @@ pub async fn create_docker_container(
         && let Some(obj) = approval.as_object_mut()
     {
         obj.insert("allow_existing_volumes".to_owned(), json!(true));
+    }
+    if req.allow_privileged_ports
+        && let Some(obj) = approval.as_object_mut()
+    {
+        obj.insert("allow_privileged_ports".to_owned(), json!(true));
     }
     let (lease_owner, used_totp) = acquire_lease_and_bind_gov(
         &state,

@@ -174,7 +174,7 @@ pub async fn inspect_host_nginx(
 ) -> Result<impl IntoResponse, AppError> {
     ctx.ws.require(WorkspaceRole::Viewer)?;
     let node_id: NodeId = raw_id.parse()?;
-    let _ = load_node_hostname(&state, ctx.ws.workspace_id, node_id).await?;
+    let _ = load_node_hostname(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
     let cmd = AgentCommand::InspectHostNginx(InspectHostNginxRequest {});
     match state
         .tunnel_hub
@@ -230,7 +230,7 @@ pub async fn read_host_nginx_vhost(
     let node_id: NodeId = raw_id.parse()?;
     let layout: NginxVhostLayout = raw_layout.parse()?;
     validate_nginx_vhost_for_layout(&name, Some(layout))?;
-    let _ = load_node_hostname(&state, ctx.ws.workspace_id, node_id).await?;
+    let _ = load_node_hostname(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
     let content = dispatch_read_vhost(&state, ctx.ws.workspace_id, node_id, name, layout).await?;
     Ok(ok_json(&ctx.req_id, content))
 }

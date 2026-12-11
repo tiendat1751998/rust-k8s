@@ -35,12 +35,12 @@ use crate::approvals::{
     ACTION_HOST_FILE_MUTATE, canonical_payload_sha256,
     consume_mandatory_four_eyes_defer_audit_in_tx_with_governance,
 };
-use crate::auth::rbac::{StepUpVerified, WorkspaceRole};
+use crate::auth::rbac::{AuthUser, StepUpVerified, WorkspaceRole};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
 use crate::http::ok_json;
 use crate::workloads::docker_exec::unexpected_resp_err;
-use crate::workloads::rbac_scope::RequestAuditCtx;
+use crate::workloads::rbac_scope::{RequestAuditCtx, check_docker_node_scope};
 
 const MAX_DOWNLOAD_FILENAME_BYTES: usize = 180;
 const SHA256_BLOCKING_OFFLOAD_BYTES: usize = 256 * 1024;
@@ -158,6 +158,7 @@ fn validate_write_opts(expected_sha256: Option<&str>, mode: Option<u32>) -> Resu
 pub(crate) async fn ensure_node_in_workspace_pg(
     state: &AppState,
     workspace_id: WorkspaceId,
+    auth: &AuthUser,
     node_id: NodeId,
 ) -> Result<(), AppError> {
     let mut tx = begin_workspace_tx(&state.pool, workspace_id).await?;
@@ -168,9 +169,8 @@ pub(crate) async fn ensure_node_in_workspace_pg(
             .fetch_optional(&mut *tx)
             .await?;
     tx.commit().await?;
-    found
-        .map(|_| ())
-        .ok_or_else(|| AppError::new(ErrorCode::NotFound, "node not found"))
+    found.ok_or_else(|| AppError::new(ErrorCode::NotFound, "node not found"))?;
+    check_docker_node_scope(state, workspace_id, auth, node_id).await
 }
 
 pub(crate) async fn dispatch_file_rpc(
@@ -553,7 +553,7 @@ pub async fn list_host_dir(
     let node_id: NodeId = raw_id.parse()?;
     let query = map_query_rejection(query)?;
     validate_host_file_path(&query.path)?;
-    ensure_node_in_workspace_pg(&state, ctx.ws.workspace_id, node_id).await?;
+    ensure_node_in_workspace_pg(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
 
     let cmd = AgentCommand::ListHostDir(ListHostDirRequest { path: query.path });
     let listing: HostDirListing =
@@ -579,7 +579,7 @@ pub async fn read_host_file_content(
     let node_id: NodeId = raw_id.parse()?;
     let query = map_query_rejection(query)?;
     validate_host_file_path(&query.path)?;
-    ensure_node_in_workspace_pg(&state, ctx.ws.workspace_id, node_id).await?;
+    ensure_node_in_workspace_pg(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
 
     let first = dispatch_read_chunk_with_mode(
         &state,
@@ -700,7 +700,7 @@ pub async fn write_host_file_content(
         ));
     }
     validate_write_opts(req.expected_sha256.as_deref(), req.mode)?;
-    ensure_node_in_workspace_pg(&state, ctx.ws.workspace_id, node_id).await?;
+    ensure_node_in_workspace_pg(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
 
     let content_bytes = Bytes::from(req.content_utf8.into_bytes());
     let content_sha256 = compute_sha256_hex(content_bytes.clone()).await?;
@@ -784,7 +784,7 @@ pub async fn create_host_dir(
     let node_id: NodeId = raw_id.parse()?;
     let req = map_json_rejection(payload)?;
     req.validate()?;
-    ensure_node_in_workspace_pg(&state, ctx.ws.workspace_id, node_id).await?;
+    ensure_node_in_workspace_pg(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
 
     let authz = authorize_host_file_mutation(
         &state,
@@ -834,7 +834,7 @@ pub async fn delete_host_path(
     let node_id: NodeId = raw_id.parse()?;
     let query = map_query_rejection(query)?;
     validate_host_file_path(&query.path)?;
-    ensure_node_in_workspace_pg(&state, ctx.ws.workspace_id, node_id).await?;
+    ensure_node_in_workspace_pg(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
 
     let authz = authorize_host_file_mutation(
         &state,
@@ -897,7 +897,7 @@ pub async fn download_host_file(
         ));
     }
     validate_host_file_path(&query.path)?;
-    ensure_node_in_workspace_pg(&state, ctx.ws.workspace_id, node_id).await?;
+    ensure_node_in_workspace_pg(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
 
     let first = dispatch_read_chunk(
         &state,
@@ -1018,7 +1018,7 @@ pub async fn upload_host_file(
         ));
     }
     validate_write_opts(query.expected_sha256.as_deref(), query.mode)?;
-    ensure_node_in_workspace_pg(&state, ctx.ws.workspace_id, node_id).await?;
+    ensure_node_in_workspace_pg(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
 
     let content_sha256 = compute_sha256_hex(body.clone()).await?;
     let authz = authorize_host_file_mutation(

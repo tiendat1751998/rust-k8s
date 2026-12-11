@@ -197,7 +197,11 @@ async fn lock_and_check_existing_compose_in_tx(
     let existing_sha: String = r.try_get("spec_sha256")?;
     let has_env: bool = r.try_get("has_env")?;
     let existing_has_privileged_mounts = validate_compose_yaml_security(&existing_yaml)
-        .map(|rep| !rep.bind_sources.is_empty() || rep.has_external_or_explicit_volumes())
+        .map(|rep| {
+            !rep.bind_sources.is_empty()
+                || rep.has_external_or_explicit_volumes()
+                || rep.has_privileged_ports()
+        })
         .unwrap_or(true);
     let env_redirect =
         has_env && env_mode != ComposeEnvUpdateMode::Clear && new_spec_sha256 != existing_sha;
@@ -222,12 +226,14 @@ pub async fn upsert_compose_stack(
     let report = validate_compose_yaml_security(&req.compose_yaml)?;
     let has_binds = !report.bind_sources.is_empty();
     let has_ext_vols = report.has_external_or_explicit_volumes();
+    let has_priv_ports = report.has_privileged_ports();
     let spec_sha256 = sha256_hex(req.compose_yaml.as_bytes());
-    ctx.ws.require(if has_binds || has_ext_vols {
-        WorkspaceRole::Admin
-    } else {
-        WorkspaceRole::Operator
-    })?;
+    ctx.ws
+        .require(if has_binds || has_ext_vols || has_priv_ports {
+            WorkspaceRole::Admin
+        } else {
+            WorkspaceRole::Operator
+        })?;
 
     let node_id = req.node_id;
     check_docker_node_scope(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
@@ -262,7 +268,9 @@ pub async fn upsert_compose_stack(
                 let env_keys: Vec<String> = r.try_get("env_keys")?;
                 let existing_priv = validate_compose_yaml_security(&existing_yaml)
                     .map(|rep| {
-                        !rep.bind_sources.is_empty() || rep.has_external_or_explicit_volumes()
+                        !rep.bind_sources.is_empty()
+                            || rep.has_external_or_explicit_volumes()
+                            || rep.has_privileged_ports()
                     })
                     .unwrap_or(true);
                 let env_redirect = env_enc.is_some()
@@ -278,7 +286,8 @@ pub async fn upsert_compose_stack(
         }
     };
 
-    let pre_requires_gov = has_binds || has_ext_vols || pre_existing_priv || pre_env_redirect;
+    let pre_requires_gov =
+        has_binds || has_ext_vols || has_priv_ports || pre_existing_priv || pre_env_redirect;
     if pre_requires_gov {
         ctx.ws.require(WorkspaceRole::Admin)?;
     }
@@ -338,7 +347,8 @@ pub async fn upsert_compose_stack(
                 return Err(err);
             }
         };
-        let locked_requires_gov = has_binds || has_ext_vols || locked_priv || locked_env_redirect;
+        let locked_requires_gov =
+            has_binds || has_ext_vols || has_priv_ports || locked_priv || locked_env_redirect;
         if locked_requires_gov && let Err(err) = ctx.ws.require(WorkspaceRole::Admin) {
             rollback_with_warn(tx, "compose save rbac").await;
             return Err(err);
@@ -372,7 +382,7 @@ pub async fn upsert_compose_stack(
         let meta = json!({
             "node_id": node_id, "name": &stack_name, "spec_sha256": &spec_sha256,
             "services_count": services_count, "has_bind_mounts": has_binds,
-            "has_external_volumes": has_ext_vols,
+            "has_external_volumes": has_ext_vols, "has_privileged_ports": has_priv_ports,
             "env_keys": &resolved.env_keys, "env_count": resolved.env_keys.len(),
         });
         let _used_totp =
@@ -423,7 +433,8 @@ pub async fn upsert_compose_stack(
             return Err(err);
         }
     };
-    let locked_requires_gov = has_binds || has_ext_vols || locked_priv || locked_env_redirect;
+    let locked_requires_gov =
+        has_binds || has_ext_vols || has_priv_ports || locked_priv || locked_env_redirect;
     if locked_requires_gov && let Err(err) = ctx.ws.require(WorkspaceRole::Admin) {
         rollback_with_warn(tx1, "compose deploy rbac").await;
         release_docker_lease_with_warn(&state.pool, &lease_key, lease_owner).await;
@@ -578,15 +589,16 @@ pub async fn run_compose_stack_action(
     }
     check_docker_node_scope(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
 
-    let (up_bind_sources, up_has_ext_vols) = if action == ComposeActionKind::Up {
+    let (up_bind_sources, up_has_ext_vols, up_has_priv_ports) = if action == ComposeActionKind::Up {
         let up_rep = validate_compose_yaml_security(&compose_yaml)?;
         let ext = up_rep.has_external_or_explicit_volumes();
-        (up_rep.bind_sources, ext)
+        let priv_ports = up_rep.has_privileged_ports();
+        (up_rep.bind_sources, ext, priv_ports)
     } else {
-        (Vec::new(), false)
+        (Vec::new(), false, false)
     };
     let up_has_binds = !up_bind_sources.is_empty();
-    let up_requires_admin = up_has_binds || up_has_ext_vols;
+    let up_requires_admin = up_has_binds || up_has_ext_vols || up_has_priv_ports;
     if up_requires_admin {
         ctx.ws.require(WorkspaceRole::Admin)?;
     }

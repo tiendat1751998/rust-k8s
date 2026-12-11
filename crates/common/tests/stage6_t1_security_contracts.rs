@@ -579,6 +579,7 @@ volumes:
         mounts: Vec::new(),
         allow_bind_mounts: false,
         allow_existing_volumes: true,
+        allow_privileged_ports: false,
         network: None,
         extra_networks: Vec::new(),
         cmd: Vec::new(),
@@ -672,6 +673,7 @@ volumes:
         spec,
         registries: Vec::new(),
         allow_existing_volumes: true,
+        allow_privileged_ports: true,
     };
     let f4 = TunnelFrame::encode_rpc_request(&RpcRequest {
         id: Uuid::new_v4(),
@@ -682,6 +684,7 @@ volumes:
         f4.decode_rpc_request().unwrap().cmd,
         AgentCommand::DeployDockerStack {
             allow_existing_volumes: true,
+            allow_privileged_ports: true,
             ..
         }
     ));
@@ -902,4 +905,309 @@ volumes:
         validate_compose_yaml_security(valid_labels).is_ok(),
         "ordinary non-reserved compose labels must remain allowed"
     );
+}
+
+#[test]
+fn stage7_compose_guard_blocks_network_name_external_driver_opts_and_ns_escape() {
+    let escape_cases = [
+        // Top-level network explicit name aliasing host/none/bridge/container
+        r#"
+services:
+  app:
+    image: nginx:1.27-alpine
+    networks:
+      - escape
+networks:
+  escape:
+    name: host
+    external: true
+"#,
+        r#"
+services:
+  app:
+    image: nginx:1.27-alpine
+networks:
+  escape:
+    name: none
+"#,
+        r#"
+services:
+  app:
+    image: nginx:1.27-alpine
+networks:
+  escape:
+    name: ${HOST_NET}
+"#,
+        r#"
+services:
+  app:
+    image: nginx:1.27-alpine
+networks:
+  escape:
+    name: 12345
+"#,
+        r#"
+services:
+  app:
+    image: nginx:1.27-alpine
+networks:
+  escape:
+    external:
+      name: host
+"#,
+        r#"
+services:
+  app:
+    image: nginx:1.27-alpine
+networks:
+  escape:
+    external:
+      name: container:target
+"#,
+        r#"
+services:
+  app:
+    image: nginx:1.27-alpine
+networks:
+  escape:
+    external: "${EXT_NET}"
+"#,
+        r#"
+services:
+  app:
+    image: nginx:1.27-alpine
+networks:
+  escape:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.name: docker0
+"#,
+        // Linux ns: namespace escape
+        r#"
+services:
+  app:
+    image: nginx:1.27-alpine
+    network_mode: "ns:1"
+"#,
+        r#"
+services:
+  app:
+    image: nginx:1.27-alpine
+    pid: "ns:/proc/1/ns/pid"
+"#,
+    ];
+
+    for yaml in escape_cases {
+        assert!(
+            validate_compose_yaml_security(yaml).is_err(),
+            "expected compose network/namespace escape to be rejected:\n{yaml}"
+        );
+    }
+
+    // Valid custom external/named network and empty driver_opts remain permitted.
+    let valid_net = r#"
+services:
+  app:
+    image: nginx:1.27-alpine
+    networks:
+      - app_net
+networks:
+  app_net:
+    name: prod_frontend_net
+    external: true
+    driver: bridge
+    driver_opts: {}
+"#;
+    assert!(
+        validate_compose_yaml_security(valid_net).is_ok(),
+        "ordinary named external network with empty driver_opts must be allowed"
+    );
+}
+
+#[test]
+fn stage7_compose_guard_flags_privileged_ports_and_rejects_port_interpolation() {
+    let priv_yaml = r#"
+services:
+  web:
+    image: nginx:1.27-alpine
+    ports:
+      - "80:8080"
+      - "0.0.0.0:443:8443/tcp"
+      - "[::1]:81:8081"
+      - target: 53
+        published: 53
+        protocol: udp
+      - target: 8080
+        published: "8080"
+"#;
+    let rep = validate_compose_yaml_security(priv_yaml).unwrap();
+    assert!(rep.has_privileged_ports());
+    assert_eq!(rep.privileged_ports, vec![53, 80, 81, 443]);
+
+    let unpriv_yaml = r#"
+services:
+  web:
+    image: nginx:1.27-alpine
+    ports:
+      - "8080:80"
+      - "127.0.0.1:8443:443"
+      - "[::1]:9000:80"
+      - "80"
+      - 443
+      - target: 80
+        published: 8081
+"#;
+    let unpriv = validate_compose_yaml_security(unpriv_yaml).unwrap();
+    assert!(!unpriv.has_privileged_ports());
+    assert!(unpriv.privileged_ports.is_empty());
+
+    let bad_ports = [
+        "services:\n  web:\n    image: nginx:1.27\n    ports:\n      - \"${HOST_PORT}:80\"\n",
+        "services:\n  web:\n    image: nginx:1.27\n    ports:\n      - \"$PORT:8080\"\n",
+        "services:\n  web:\n    image: nginx:1.27\n    ports:\n      - target: 80\n        published: \"${PORT}\"\n",
+    ];
+    for yaml in bad_ports {
+        assert!(
+            validate_compose_yaml_security(yaml).is_err(),
+            "expected interpolated compose port to be rejected:\n{yaml}"
+        );
+    }
+}
+
+#[test]
+fn stage7_create_container_request_gates_privileged_host_ports_and_roundtrips() {
+    let mut req = CreateContainerRequest {
+        name: "priv-port-web".to_owned(),
+        image: "nginx:1.27-alpine".to_owned(),
+        pull_policy: DockerPullPolicy::Missing,
+        restart_policy: DockerRestartPolicy::No,
+        restart_max_retries: None,
+        env: Vec::new(),
+        ports: vec![common::ContainerPortBinding {
+            host_ip: Some("0.0.0.0".to_owned()),
+            host_port: Some(80),
+            container_port: 8080,
+            protocol: common::DockerPortProtocol::Tcp,
+        }],
+        mounts: Vec::new(),
+        allow_bind_mounts: false,
+        allow_existing_volumes: false,
+        allow_privileged_ports: false,
+        network: None,
+        extra_networks: Vec::new(),
+        cmd: Vec::new(),
+        entrypoint: Vec::new(),
+        working_dir: None,
+        hostname: None,
+        labels: BTreeMap::new(),
+        memory_limit_bytes: None,
+        nano_cpus: None,
+        start: true,
+        registry: None,
+    };
+    let err = req.validate().unwrap_err();
+    assert_eq!(err.error_code(), common::ErrorCode::Forbidden);
+
+    req.allow_privileged_ports = true;
+    assert!(req.validate().is_ok());
+
+    let frame = TunnelFrame::encode_rpc_request(&RpcRequest {
+        id: Uuid::new_v4(),
+        cmd: AgentCommand::CreateContainer(Box::new(req)),
+    })
+    .unwrap();
+    assert!(matches!(
+        frame.decode_rpc_request().unwrap().cmd,
+        AgentCommand::CreateContainer(decoded) if decoded.allow_privileged_ports
+    ));
+}
+
+#[test]
+fn stage7_p0_compose_line_break_bom_top_level_and_service_networks_smuggling() {
+    // 1. Bare CR (\r not followed by \n) comment smuggling MUST fail closed
+    let bare_cr =
+        "services:\n  web:\n    image: nginx:1.27\n    # comment\r    network_mode: host\n";
+    assert!(validate_compose_yaml_security(bare_cr).is_err());
+
+    // 2. Unicode line breaks (NEL U+0085, LS U+2028, PS U+2029) MUST fail closed
+    for (label, brk) in [("NEL", '\u{0085}'), ("LS", '\u{2028}'), ("PS", '\u{2029}')] {
+        let smuggled = format!(
+            "services:\n  web:\n    image: nginx:1.27\n    # c{brk}    network_mode: host\n"
+        );
+        assert!(
+            validate_compose_yaml_security(&smuggled).is_err(),
+            "compose unicode line break {label} MUST fail closed"
+        );
+    }
+
+    // 3. UTF-8 BOM (U+FEFF) at start or inside document MUST fail closed
+    let bom_smuggle =
+        "\u{FEFF}networks:\n  esc:\n    name: host\nservices:\n  web:\n    image: nginx:1.27\n";
+    assert!(validate_compose_yaml_security(bom_smuggle).is_err());
+
+    // 4. Unknown top-level keys rejected; standard keys & x-* extension keys allowed
+    let unknown_top = "mystery:\n  k: v\nservices:\n  web:\n    image: nginx:1.27\n";
+    assert!(validate_compose_yaml_security(unknown_top).is_err());
+    let valid_ext = "x-meta:\n  owner: sre\nservices:\n  web:\n    image: nginx:1.27\n";
+    assert!(validate_compose_yaml_security(valid_ext).is_ok());
+
+    // 5. Non-null/non-object top-level networks entry MUST fail closed
+    let bad_net_scalar = "services:\n  web:\n    image: nginx:1.27\nnetworks:\n  esc: host\n";
+    assert!(validate_compose_yaml_security(bad_net_scalar).is_err());
+
+    // 6. Service-level networks sequence & mapping reject reserved/interpolated network names
+    for bad_svc_nets in [
+        "services:\n  web:\n    image: nginx:1.27\n    networks:\n      - host\n",
+        "services:\n  web:\n    image: nginx:1.27\n    networks:\n      - none\n",
+        "services:\n  web:\n    image: nginx:1.27\n    networks:\n      - container:other\n",
+        "services:\n  web:\n    image: nginx:1.27\n    networks:\n      - ns:1\n",
+        "services:\n  web:\n    image: nginx:1.27\n    networks:\n      - host:net\n",
+        "services:\n  web:\n    image: nginx:1.27\n    networks:\n      - ${NET_NAME}\n",
+        "services:\n  web:\n    image: nginx:1.27\n    networks:\n      host:\n",
+        "services:\n  web:\n    image: nginx:1.27\n    networks:\n      ns:1:\n",
+    ] {
+        assert!(
+            validate_compose_yaml_security(bad_svc_nets).is_err(),
+            "service networks bypass MUST fail closed: {bad_svc_nets}"
+        );
+    }
+
+    // Valid custom service network & CRLF remain accepted
+    let valid_crlf = "services:\r\n  web:\r\n    image: nginx:1.27\r\n    networks:\r\n      - app_net\r\nnetworks:\r\n  app_net:\r\n";
+    assert!(validate_compose_yaml_security(valid_crlf).is_ok());
+}
+
+#[test]
+fn stage7_p1_docker_stack_spec_privileged_ports_detection() {
+    let mk = |host_port: Option<u16>| {
+        let mut spec = DockerStackSpec::default();
+        spec.services.insert(
+            "web".to_owned(),
+            common::DockerStackServiceSpec {
+                image: "nginx:1.27".to_owned(),
+                replicas: 1,
+                command: Vec::new(),
+                environment: BTreeMap::new(),
+                ports: vec![common::DockerPortPublishSpec {
+                    host_ip: None,
+                    host_port,
+                    container_port: 8080,
+                    protocol: "tcp".to_owned(),
+                }],
+                volumes: Vec::new(),
+                networks: Vec::new(),
+                restart_policy: None,
+                labels: BTreeMap::new(),
+                memory_limit_bytes: None,
+                nano_cpus: None,
+            },
+        );
+        spec
+    };
+    assert!(mk(Some(80)).has_privileged_ports());
+    assert!(mk(Some(443)).has_privileged_ports());
+    assert!(mk(Some(1023)).has_privileged_ports());
+    assert!(!mk(Some(1024)).has_privileged_ports());
+    assert!(!mk(Some(8080)).has_privileged_ports());
+    assert!(!mk(None).has_privileged_ports());
 }

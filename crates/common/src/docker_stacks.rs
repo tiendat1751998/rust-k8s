@@ -256,6 +256,15 @@ impl DockerStackSpec {
             .any(|svc| svc.volumes.iter().any(|m| m.kind == DockerMountKind::Bind))
     }
 
+    /// Returns `true` when any service declares a privileged host port binding (`< 1024`).
+    pub fn has_privileged_ports(&self) -> bool {
+        self.services.values().any(|svc| {
+            svc.ports
+                .iter()
+                .any(|p| p.host_port.is_some_and(|hp| hp < 1024))
+        })
+    }
+
     /// Enforces service/volume/network cardinality, replica, port, name, and bind-mount safety bounds.
     pub fn validate_bounds(&self) -> Result<(), String> {
         if self.services.len() > MAX_STACK_SERVICES {
@@ -845,6 +854,7 @@ mod tests {
                 tls_verify: true,
             }],
             allow_existing_volumes: false,
+            allow_privileged_ports: false,
         };
         let dbg = format!("{cmd:?}");
         assert!(

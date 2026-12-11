@@ -115,6 +115,7 @@ fn wire_cmd_redacts_create_container_secrets_in_debug_and_json_yet_roundtrips_tu
         }],
         allow_bind_mounts: false,
         allow_existing_volumes: false,
+        allow_privileged_ports: false,
         network: Some("backend".to_owned()),
         extra_networks: vec!["metrics".to_owned()],
         cmd: vec!["serve".to_owned()],

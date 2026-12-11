@@ -149,6 +149,8 @@ pub struct DeployStackRequest {
     pub registry_ids: Vec<Uuid>,
     #[serde(default)]
     pub allow_existing_volumes: bool,
+    #[serde(default)]
+    pub allow_privileged_ports: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -158,6 +160,8 @@ pub struct ReconcileStackRequest {
     pub registry_ids: Vec<Uuid>,
     #[serde(default)]
     pub allow_existing_volumes: bool,
+    #[serde(default)]
+    pub allow_privileged_ports: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -482,12 +486,21 @@ pub async fn deploy_stack(
     let parsed = parse_and_validate_compose(&stack_name, &req.compose_yaml)?;
     let has_bind_mounts = parsed.spec.has_bind_mounts();
     let has_external_volumes = parsed.spec.volumes.values().any(|v| v.external);
+    let has_privileged_ports = parsed.spec.has_privileged_ports();
     let allow_existing_volumes = has_external_volumes || req.allow_existing_volumes;
-    let requires_privileged_gov = has_bind_mounts || allow_existing_volumes;
+    let allow_privileged_ports = req.allow_privileged_ports;
+    let requires_privileged_gov =
+        has_bind_mounts || allow_existing_volumes || has_privileged_ports || allow_privileged_ports;
     let bind_target = format!("{}:{stack_name}", req.node_id);
 
     let peek_totp = if requires_privileged_gov {
         ctx.ws.require(WorkspaceRole::Admin)?;
+        if has_privileged_ports && !allow_privileged_ports {
+            return Err(AppError::new(
+                ErrorCode::Forbidden,
+                "stack exposes privileged host_port (< 1024); explicit allow_privileged_ports=true is required",
+            ));
+        }
         StepUpVerified::peek_with_governance(
             &state,
             &ctx.headers,
@@ -560,6 +573,9 @@ pub async fn deploy_stack(
         });
         if allow_existing_volumes && let Some(obj) = approval_payload.as_object_mut() {
             obj.insert("allow_existing_volumes".to_owned(), json!(true));
+        }
+        if allow_privileged_ports && let Some(obj) = approval_payload.as_object_mut() {
+            obj.insert("allow_privileged_ports".to_owned(), json!(true));
         }
         let approval_sha = canonical_payload_sha256(&approval_payload);
         let audit = match consume_four_eyes_defer_audit_in_tx_with_governance(
@@ -640,6 +656,7 @@ pub async fn deploy_stack(
                 spec: spawn_spec,
                 registries,
                 allow_existing_volumes,
+                allow_privileged_ports,
             })
             .await;
         finalize_stack_reconcile(&spawn_state, fin_args, rpc_res).await
@@ -828,11 +845,20 @@ pub async fn reconcile_stack(
 
     let has_bind_mounts = existing_spec.has_bind_mounts();
     let has_external_volumes = existing_spec.volumes.values().any(|v| v.external);
+    let has_privileged_ports = existing_spec.has_privileged_ports();
     let allow_existing_volumes = has_external_volumes || req.allow_existing_volumes;
-    let requires_privileged_gov = has_bind_mounts || allow_existing_volumes;
+    let allow_privileged_ports = req.allow_privileged_ports;
+    let requires_privileged_gov =
+        has_bind_mounts || allow_existing_volumes || has_privileged_ports || allow_privileged_ports;
     let target_binding = id.to_string();
     let peek_totp = if requires_privileged_gov {
         ctx.ws.require(WorkspaceRole::Admin)?;
+        if has_privileged_ports && !allow_privileged_ports {
+            return Err(AppError::new(
+                ErrorCode::Forbidden,
+                "stack exposes privileged host_port (< 1024); explicit allow_privileged_ports=true is required",
+            ));
+        }
         StepUpVerified::peek_with_governance(
             &state,
             &ctx.headers,
@@ -883,6 +909,9 @@ pub async fn reconcile_stack(
         });
         if allow_existing_volumes && let Some(obj) = approval_payload.as_object_mut() {
             obj.insert("allow_existing_volumes".to_owned(), json!(true));
+        }
+        if allow_privileged_ports && let Some(obj) = approval_payload.as_object_mut() {
+            obj.insert("allow_privileged_ports".to_owned(), json!(true));
         }
         let approval_sha = canonical_payload_sha256(&approval_payload);
         let audit = match consume_four_eyes_defer_audit_in_tx_with_governance(
@@ -963,6 +992,7 @@ pub async fn reconcile_stack(
                 spec,
                 registries,
                 allow_existing_volumes,
+                allow_privileged_ports,
             })
             .await;
         finalize_stack_reconcile(&spawn_state, fin_args, rpc_res).await

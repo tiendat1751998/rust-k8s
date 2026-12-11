@@ -1266,4 +1266,213 @@ describe('Stage 6 Track 2 — Wave 2C Core Shell, Logs, Overview, Workloads & Ho
     expect(seenTraceUrls.at(-1)).toContain('include_internal=true');
     traceWrap.unmount();
   });
+
+  it('Class 1, 2 & 3 (Track 2 Live QA DEFECT-1 VirtualWindow + LogsView): defaults unwrapped on mobile, syncs wrapped rowHeight across mobile/desktop resizes, clamps scrollTop on mode/filter shrink, and disconnects ResizeObserver', async () => {
+    seedAdminSession();
+    vi.stubGlobal('WebSocket', ControlledWebSocket as unknown as typeof WebSocket);
+    const origInnerWidth = window.innerWidth;
+    Object.defineProperty(window, 'innerWidth', { value: 375, configurable: true, writable: true });
+    vi.stubGlobal(
+      'matchMedia',
+      vi.fn().mockImplementation((query: string) => ({
+        matches: query.includes('767.98'),
+        media: query,
+        onchange: null,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      })),
+    );
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/api/v1/auth/ws-ticket')) {
+        return jsonRes({ data: { ticket: 'tk-mobile-wrap' }, meta: { request_id: 'r-tk' } });
+      }
+      if (url.includes('/api/v1/hosts')) {
+        return jsonRes({ data: [makeHost(NODE_1, 'log-node-01')], meta: { request_id: 'r-h' } });
+      }
+      return jsonRes({ data: [], meta: { request_id: 'r-x' } });
+    });
+
+    try {
+      // 1. LogsView on 375px mobile MUST default wrapLines=false (unwrapped fixed 24px rows)
+      const router = createAppRouter(createMemoryHistory());
+      await router.push('/logs');
+      await router.isReady();
+      const logsWrap = mount(LogsView, { global: { plugins: [router, ui] } });
+      await flushPromises();
+      const wrapToggleBtn = logsWrap
+        .findAll('button')
+        .find((b) => b.text().trim() === 'Wrap');
+      expect(wrapToggleBtn?.attributes('aria-pressed')).toBe('false');
+      logsWrap.unmount();
+
+      // 2. VirtualWindow keeps rowHeight, .is-compact, spacer height, and translateY mathematically synchronized
+      let disconnectCount = 0;
+      const observerBox: { cb: ResizeObserverCallback | null } = { cb: null };
+      vi.stubGlobal(
+        'ResizeObserver',
+        class MockVirtualRO {
+          constructor(cb: ResizeObserverCallback) {
+            observerBox.cb = cb;
+          }
+          observe() {}
+          unobserve() {}
+          disconnect() {
+            disconnectCount += 1;
+          }
+        },
+      );
+
+      const items200 = Array.from({ length: 200 }, (_, i) => ({
+        id: i + 1,
+        ts: '2026-12-10T10:00:00.123Z',
+        node: 'k8s-prod-worker-01',
+        source: '/var/log/containers/ingress-nginx-controller.log',
+        level: i % 5 === 0 ? 'ERROR' : 'INFO',
+        line: `request_id=req-${i + 1} upstream=edge-gateway status=200 payload=${'x'.repeat(160)}`,
+      }));
+
+      const vw = mount(VirtualWindow, {
+        props: {
+          items: items200,
+          viewportHeight: 468,
+          wrapLines: false,
+          autoScrollPaused: true,
+        },
+      });
+
+      const scrollerEl = vw.find('.virtual-scroller').element as HTMLDivElement;
+      const emitResize = async (width: number, height: number) => {
+        observerBox.cb?.(
+          [{ contentRect: { width, height } } as ResizeObserverEntry],
+          {} as ResizeObserver,
+        );
+        await nextTick();
+      };
+
+      // Mobile 339x468 unwrapped -> 24px fixed rows, .is-unwrapped & .is-compact
+      await emitResize(339, 468);
+      expect(vw.find('.virtual-window').classes()).toContain('is-unwrapped');
+      expect((vw.find('.virtual-spacer').element as HTMLElement).style.height).toBe(`${200 * 24}px`);
+      const unwrappedRows = vw.findAll('[data-testid="virtual-log-row"]');
+      expect(unwrappedRows.length).toBeGreaterThan(0);
+      expect(unwrappedRows[0].classes()).toContain('is-compact');
+      expect((unwrappedRows[0].element as HTMLElement).style.height).toBe('24px');
+
+      // Mobile 339x468 wrapped -> 68px deterministic height (header + 2-line full-width .log-msg), zero desync at bottom!
+      await vw.setProps({ wrapLines: true });
+      await nextTick();
+      expect(vw.find('.virtual-window').classes()).not.toContain('is-unwrapped');
+      expect((vw.find('.virtual-spacer').element as HTMLElement).style.height).toBe(`${200 * 68}px`);
+      const mobileWrappedRows = vw.findAll('[data-testid="virtual-log-row"]');
+      expect(mobileWrappedRows.length).toBeGreaterThan(0);
+      expect(mobileWrappedRows[0].classes()).toContain('is-wrapped');
+      expect(mobileWrappedRows[0].classes()).toContain('is-compact');
+      expect((mobileWrappedRows[0].element as HTMLElement).style.height).toBe('68px');
+
+      // Scroll to very bottom in mobile wrapped mode -> bottom log row (#200) MUST remain rendered (never blank black screen)
+      scrollerEl.scrollTop = 200 * 68 - 468;
+      await vw.find('.virtual-scroller').trigger('scroll');
+      await nextTick();
+      const bottomRows = vw.findAll('[data-testid="virtual-log-row"]');
+      expect(bottomRows.length).toBeGreaterThan(0);
+      expect(bottomRows.at(-1)?.text()).toContain('request_id=req-200');
+
+      // Desktop 1134x468 wrapped -> 48px deterministic height, drops .is-compact
+      await emitResize(1134, 468);
+      expect((vw.find('.virtual-spacer').element as HTMLElement).style.height).toBe(`${200 * 48}px`);
+      const desktopWrappedRows = vw.findAll('[data-testid="virtual-log-row"]');
+      expect(desktopWrappedRows.length).toBeGreaterThan(0);
+      expect(desktopWrappedRows[0].classes()).toContain('is-wrapped');
+      expect(desktopWrappedRows[0].classes()).not.toContain('is-compact');
+      expect((desktopWrappedRows[0].element as HTMLElement).style.height).toBe('48px');
+
+      // Class 2/3 adversarial: scroll to deep wrapped bottom, then toggle wrapLines=false -> scrollTop clamps, rows stay visible!
+      scrollerEl.scrollTop = 200 * 48 - 468;
+      await vw.find('.virtual-scroller').trigger('scroll');
+      await nextTick();
+      await vw.setProps({ wrapLines: false });
+      await nextTick();
+      expect((vw.find('.virtual-spacer').element as HTMLElement).style.height).toBe(`${200 * 24}px`);
+      const afterUnwrapRows = vw.findAll('[data-testid="virtual-log-row"]');
+      expect(afterUnwrapRows.length).toBeGreaterThan(0);
+
+      // Class 2/3 adversarial: filter shrinks 200 items -> 3 items while scrolled deep & paused -> clamps scrollTop, renders all 3 rows!
+      await vw.setProps({ items: items200.slice(0, 3) });
+      await nextTick();
+      expect(vw.findAll('[data-testid="virtual-log-row"]')).toHaveLength(3);
+      expect((vw.find('.virtual-window').element as HTMLElement).style.transform).toBe('translateY(0px)');
+
+      vw.unmount();
+      expect(disconnectCount).toBe(1);
+    } finally {
+      Object.defineProperty(window, 'innerWidth', {
+        value: origInnerWidth,
+        configurable: true,
+        writable: true,
+      });
+    }
+  });
+
+  it('Class 1 & 2 (Track 2 Live QA DEFECT-2 WorkloadsView): truncates long Swarm names and images with full :title tooltips while keeping td layout clean and actions compact', async () => {
+    seedAdminSession();
+    const longSwarmName = 'tiki_proxysql.1.lw0nwy3iss8etpy2zkan7o6jb';
+    const longImage =
+      'registry.internal.corp:5000/platform/proxysql-cluster:2.6.3-debian-bookworm-20261210';
+    const swarmRow: WorkloadSummary = {
+      ...makeDockerWorkload('swarm-long-01', longSwarmName, 'running', 'swarm'),
+      image: longImage,
+    };
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.startsWith('/api/v1/workloads?') || url === '/api/v1/workloads') {
+        return jsonRes({
+          data: { k8s_configured: false, items: [swarmRow] },
+          meta: { request_id: 'r-wl-long' },
+        });
+      }
+      if (url.includes('/api/v1/hosts')) {
+        return jsonRes({ data: [makeHost(NODE_1, 'swarm-mgr-01')], meta: { request_id: 'r-h' } });
+      }
+      return jsonRes({ data: [], meta: { request_id: 'r-x' } });
+    });
+
+    const router = createAppRouter(createMemoryHistory());
+    await router.push('/workloads');
+    await router.isReady();
+
+    const wlWrap = mount(WorkloadsView, {
+      global: { plugins: [router, ui] },
+      attachTo: document.body,
+    });
+    await flushPromises();
+
+    const nameEl = wlWrap.find('.workload-name');
+    expect(nameEl.exists()).toBe(true);
+    expect(nameEl.text().trim()).toBe(longSwarmName);
+    expect(nameEl.attributes('title')).toBe(longSwarmName);
+
+    const imageEl = wlWrap.find('.image-text');
+    expect(imageEl.exists()).toBe(true);
+    expect(imageEl.text().trim()).toBe(longImage);
+    expect(imageEl.attributes('title')).toBe(longImage);
+
+    // Zero flex-wrapper classes applied directly to <td> (preserve native table-cell layout)
+    for (const td of wlWrap.findAll('table.operational-table tbody td')) {
+      expect(td.classes()).not.toContain('wl-name-cell');
+      expect(td.classes()).not.toContain('wl-id-row');
+      expect(td.classes()).not.toContain('row-actions');
+    }
+
+    // Compact action column exposes Inspect + overflow menu button cleanly
+    const actionsWrap = wlWrap.find('.docker-compact-actions');
+    expect(actionsWrap.exists()).toBe(true);
+    expect(actionsWrap.find(`[data-testid="wl-actions-menu-${swarmRow.id}"]`).exists()).toBe(true);
+
+    wlWrap.unmount();
+  });
 });

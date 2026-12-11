@@ -687,7 +687,7 @@ onUnmounted(() => {
 .table-meter-cell-mem { width: 196px; }
 .meter-readout { min-width: 46px; font-size: 11.5px; color: var(--text-secondary); white-space: nowrap; text-align: right; }
 .meter-readout-mem { min-width: 98px; }
-.saturation-node-select { width: auto; min-width: 190px; max-width: 240px; }
+.saturation-node-select { width: auto; min-width: 252px; max-width: min(284px, 100%); }
 .row-actions, .m-card-actions { display: inline-flex; align-items: center; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
 .m-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
 .m-card-identity { display: flex; align-items: center; gap: 8px; min-width: 0; }

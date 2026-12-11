@@ -80,9 +80,7 @@ const customSince = ref<string>('');
 const customUntil = ref<string>('');
 const rangeError = ref<string | null>(null);
 
-const wrapLines = ref<boolean>(
-  typeof window !== 'undefined' ? window.innerWidth < 768 : false,
-);
+const wrapLines = ref<boolean>(false);
 const showHistogram = ref<boolean>(false);
 const inspectedEntry = ref<IndexedLogEntry | null>(null);
 
@@ -420,17 +418,7 @@ watch(
   },
 );
 
-let mediaQuery: MediaQueryList | null = null;
-function onViewportChange(e: MediaQueryListEvent): void {
-  if (e.matches) wrapLines.value = true;
-}
-
 onMounted(async () => {
-  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
-    mediaQuery = window.matchMedia('(max-width: 767.98px)');
-    if (mediaQuery.matches) wrapLines.value = true;
-    mediaQuery.addEventListener('change', onViewportChange);
-  }
   await loadHostsForWorkspace();
   if (activeWorkbenchTab.value === 'stream') {
     await loadSourcesForSelectedNode();
@@ -443,7 +431,6 @@ onUnmounted(() => {
   sourcesEpoch += 1;
   hostsAbort?.abort();
   sourcesAbort?.abort();
-  mediaQuery?.removeEventListener('change', onViewportChange);
 });
 </script>
 

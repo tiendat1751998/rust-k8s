@@ -956,7 +956,7 @@ onUnmounted(() => {
           <template #cell-name="{ row }">
             <div class="wl-name-cell">
               <div class="wl-id-row">
-                <span class="font-semibold">{{ asWorkload(row).name }}</span>
+                <span class="font-semibold workload-name" :title="asWorkload(row).name">{{ asWorkload(row).name }}</span>
                 <CopyButton :value="asWorkload(row).name" size="xs" aria-label="Copy workload name" />
               </div>
               <span v-if="asWorkload(row).namespace" class="sub-ns font-mono">{{ asWorkload(row).namespace }}</span>
@@ -969,7 +969,7 @@ onUnmounted(() => {
           </template>
           <template #cell-image="{ row }">
             <div class="wl-id-row">
-              <span class="truncate img-col">{{ asWorkload(row).image ?? '--' }}</span>
+              <span class="truncate img-col image-text" :title="asWorkload(row).image ?? undefined">{{ asWorkload(row).image ?? '--' }}</span>
               <CopyButton v-if="asWorkload(row).image" :value="asWorkload(row).image!" size="xs" aria-label="Copy container image" />
             </div>
           </template>
@@ -1026,7 +1026,7 @@ onUnmounted(() => {
             </div>
           </template>
           <template #mobile-card="{ row }">
-            <div class="m-head"><span class="font-semibold truncate">{{ asWorkload(row).name }}</span><StatusDot :status="asWorkload(row).status" /></div>
+            <div class="m-head"><span class="font-semibold truncate" :title="asWorkload(row).name">{{ asWorkload(row).name }}</span><StatusDot :status="asWorkload(row).status" /></div>
             <div class="m-meta font-mono">
               <span>{{ asWorkload(row).namespace || asWorkload(row).node_name || runtimeLabel(asWorkload(row).runtime) }}</span>
               <span v-if="asWorkload(row).replicas_desired !== null">{{ asWorkload(row).replicas_ready ?? 0 }} / {{ asWorkload(row).replicas_desired }}</span>
@@ -1156,9 +1156,15 @@ onUnmounted(() => {
 .notice-banner { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px; border-radius: var(--rounded-md); background-color: var(--color-status-online-bg); border: 1px solid var(--color-border-subtle); font-size: var(--text-caption); }
 .err-copy { flex: 1; }
 .wl-name-cell { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-.wl-id-row { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
+.wl-id-row { display: inline-flex; align-items: center; gap: 8px; min-width: 0; max-width: 100%; }
+.wl-id-row :deep(button) { flex-shrink: 0; }
 .sub-ns { font-size: 11px; color: var(--text-muted); }
-.img-col { display: inline-block; max-width: 220px; vertical-align: middle; }
+.workload-name { display: inline-block; max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: middle; }
+.img-col, .image-text { display: inline-block; max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: middle; }
+@media (min-width: 1600px) {
+  .workload-name { max-width: 280px; }
+  .img-col, .image-text { max-width: 300px; }
+}
 .row-actions { display: inline-flex; align-items: center; gap: 8px; justify-content: flex-end; flex-wrap: nowrap; }
 .mobile-card-actions { flex-wrap: wrap; justify-content: flex-start; }
 .m-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }

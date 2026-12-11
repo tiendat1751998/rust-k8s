@@ -12,8 +12,8 @@ use common::{
     AgentCommand, ApplyHostNginxVhostRequest, CanonicalOrigin, ComposeActionKind,
     ComposeNamedVolumeRef, ComposeStackActionRequest, CreateContainerRequest, DeployBuildKind,
     DeployRuntimeEnvSecret, DockerPullPolicy, DockerRestartPolicy, DockerStackSpec,
-    GitDeployBuildRequest, NginxVhostLayout, PROXY_ENV_DENYLIST, RecreateContainerRequest,
-    RpcRequest, TunnelFrame, ValidatedUnitName, is_blocked_proxy_env_key,
+    GitDeployBuildRequest, HealthcheckKind, NginxVhostLayout, PROXY_ENV_DENYLIST,
+    RecreateContainerRequest, RpcRequest, TunnelFrame, ValidatedUnitName, is_blocked_proxy_env_key,
     is_permanently_denied_systemd_unit, origins_match, parse_canonical_origin,
     validate_compose_yaml_security, validate_nginx_vhost_content,
 };
@@ -446,6 +446,18 @@ fn sec_p0_3_proxy_env_denylist_and_privileged_port_guard() {
         deploy_token: None,
         registries: Vec::new(),
         timeout_secs: None,
+        healthcheck_kind: HealthcheckKind::Http,
+        healthcheck_path: "/healthz".to_owned(),
+        healthcheck_timeout_secs: 15,
+        nginx_auto_proxy: false,
+        public_domain: None,
+        active_slot: None,
+        active_upstream_port: None,
+        memory_mb: None,
+        cpu_millicores: None,
+        docker_network: None,
+        volume_bindings: Vec::new(),
+        allow_existing_volumes: false,
     };
 
     assert!(base().validate().is_ok());

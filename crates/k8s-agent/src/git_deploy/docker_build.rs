@@ -15,6 +15,7 @@ use common::{
 };
 use secrecy::ExposeSecret;
 use serde_json::{Map, Value};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -27,14 +28,15 @@ use crate::docker_ops::{
 use crate::docker_volume_policy::{
     NamedVolumeVerifyMode, resolve_compose_volume_names, verify_named_volumes_with_docker_ops,
 };
+use crate::process_guard::StreamEmitter;
 
 pub use super::dockerfile_guard::{
     extract_dockerfile_from_images, extract_dockerfile_from_images_for_network,
 };
 use super::git_clone::remaining_before_deadline;
 use super::process::{
-    combine_logs, ensure_dir_0700_no_symlink, io_err, read_regular_file_bounded,
-    run_command_bounded, scrub_deploy_text,
+    DeployRunCtx, combine_logs, ensure_dir_0700_no_symlink, io_err, read_regular_file_bounded,
+    run_command_bounded, run_command_maybe_stream, scrub_deploy_text,
 };
 
 const MAX_DOCKERFILE_BYTES: usize = 256 * 1024;
@@ -310,6 +312,7 @@ pub(crate) struct DockerfileBuildOpts<'a> {
     pub(crate) registries: &'a [EphemeralRegistryAuth],
     pub(crate) deadline: Instant,
     pub(crate) secrets: &'a [String],
+    pub(crate) stream: Option<(&'a StreamEmitter, &'a CancellationToken)>,
 }
 
 /// Runs shell-free `docker build` using ONLY non-secret `build_args` and returns scrubbed bounded log.
@@ -326,6 +329,7 @@ pub(crate) async fn build_dockerfile_image(
         registries,
         deadline,
         secrets,
+        stream,
     } = opts;
     for reg in registries {
         validate_registry_auth(reg).await?;
@@ -390,14 +394,17 @@ pub(crate) async fn build_dockerfile_image(
         Zeroizing::new("plain".to_owned()),
     ));
     let build_budget = remaining_before_deadline(deadline, "docker build")?;
-    let out = run_command_bounded(
+    let out = run_command_maybe_stream(
         docker_program(cfg),
         &args,
         context_abs,
         &extra_env,
         build_budget,
-        cfg,
-        Some(docker_sock_path),
+        DeployRunCtx {
+            cfg,
+            docker_sock_path: Some(docker_sock_path),
+            stream,
+        },
     )
     .await;
     docker_cfg.cleanup().await;
@@ -418,10 +425,12 @@ pub(crate) struct ComposeDeployOpts<'a> {
     pub(crate) compose_rel_path: &'a str,
     pub(crate) compose_abs_in_clone: &'a Path,
     pub(crate) allow_bind_mounts: bool,
+    pub(crate) allow_existing_volumes: bool,
     pub(crate) env_vars: &'a [DeployRuntimeEnvSecret],
     pub(crate) registries: &'a [EphemeralRegistryAuth],
     pub(crate) deadline: Instant,
     pub(crate) secrets: &'a [String],
+    pub(crate) stream: Option<(&'a StreamEmitter, &'a CancellationToken)>,
 }
 
 /// Validates cloned Compose YAML, syncs to `<apps_dir>/<slug>`, writes RAII `0600` `.env`, and runs `docker compose up -d --build`.
@@ -438,10 +447,12 @@ pub(crate) async fn deploy_compose_from_clone(
         compose_rel_path,
         compose_abs_in_clone,
         allow_bind_mounts,
+        allow_existing_volumes,
         env_vars,
         registries,
         deadline,
         secrets,
+        stream,
     } = opts;
     for reg in registries {
         validate_registry_auth(reg).await?;
@@ -515,7 +526,7 @@ pub(crate) async fn deploy_compose_from_clone(
         verify_named_volumes_with_docker_ops(
             Some(docker),
             &effective_vols,
-            false,
+            allow_existing_volumes,
             Some(&project_name),
             NamedVolumeVerifyMode::CreateOrDeploy,
         )
@@ -528,6 +539,7 @@ pub(crate) async fn deploy_compose_from_clone(
     let src_dir = clone_repo_dir.to_path_buf();
     let env_owned = env_vars.to_vec();
     let regs_owned = registries.to_vec();
+    let compose_rel_owned = compose_rel_path.to_owned();
 
     let (app_dir, env_guard, docker_cfg) = tokio::task::spawn_blocking(move || {
         ensure_dir_0700_no_symlink(&apps_dir, "AGENT_DEPLOY_APPS_DIR")?;
@@ -535,6 +547,11 @@ pub(crate) async fn deploy_compose_from_clone(
         ensure_dir_0700_no_symlink(&app_dir, "AGENT_DEPLOY_APPS_DIR")?;
         clean_dir_contents_no_symlinks(&app_dir)?;
         copy_tree_no_symlinks(&src_dir, &app_dir)?;
+        fs::write(
+            app_dir.join(".k8sagents-compose-path"),
+            compose_rel_owned.as_bytes(),
+        )
+        .map_err(|e| io_err("writing compose path marker", e))?;
         let env_guard = TempEnvFileGuard::write_0600(&app_dir, &env_owned)?;
         let docker_cfg = TempDockerConfigDir::create(&apps_dir, &regs_owned)?;
         Ok::<_, Box<AgentResponse>>((app_dir, env_guard, docker_cfg))
@@ -563,14 +580,17 @@ pub(crate) async fn deploy_compose_from_clone(
     let extra_env = docker_cfg.env_vars();
 
     let compose_budget = remaining_before_deadline(deadline, "docker compose")?;
-    let out = run_command_bounded(
+    let out = run_command_maybe_stream(
         docker_program(cfg),
         &args,
         &app_dir,
         &extra_env,
         compose_budget,
-        cfg,
-        Some(docker_sock_path),
+        DeployRunCtx {
+            cfg,
+            docker_sock_path: Some(docker_sock_path),
+            stream,
+        },
     )
     .await;
 
@@ -583,6 +603,123 @@ pub(crate) async fn deploy_compose_from_clone(
     let truncated = out.truncated || scrubbed.len() > MAX_DEPLOY_BUILD_LOG_BYTES;
     let bounded = truncate_utf8_bytes(&scrubbed, MAX_DEPLOY_BUILD_LOG_BYTES);
     Ok((out.success, out.exit_code, bounded, truncated))
+}
+
+/// Tears down a managed Git-deploy Compose stack (`docker compose -p k8sagents-app-<slug> down --remove-orphans`)
+/// and removes its `<apps_dir>/<slug>` workspace cleanly.
+pub(crate) async fn teardown_compose_app(
+    cfg: &GitDeployConfig,
+    docker_sock_path: &Path,
+    slug: &str,
+) -> Result<Vec<String>, Box<AgentResponse>> {
+    let mut warnings = Vec::new();
+    let apps_dir = cfg.apps_dir.clone();
+    let app_dir = apps_dir.join(slug);
+    let check_dir = app_dir.clone();
+    let dir_exists = tokio::task::spawn_blocking(move || match fs::symlink_metadata(&check_dir) {
+        Ok(meta) => Ok(!meta.file_type().is_symlink() && meta.is_dir()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(io_err("inspecting compose app dir for teardown", err)),
+    })
+    .await
+    .map_err(|e| {
+        Box::new(AgentResponse::Error {
+            code: ErrorCode::InternalError,
+            message: format!("compose teardown check join failed: {e}"),
+        })
+    })??;
+
+    if !dir_exists {
+        return Ok(warnings);
+    }
+
+    let project_name = format!("{DEPLOY_IMAGE_PREFIX}{slug}");
+    let resolve_dir = app_dir.clone();
+    let compose_file = tokio::task::spawn_blocking(move || {
+        let marker_path = resolve_dir.join(".k8sagents-compose-path");
+        if let Ok(meta) = fs::symlink_metadata(&marker_path)
+            && !meta.file_type().is_symlink()
+            && meta.is_file()
+            && let Ok(rel) = fs::read_to_string(&marker_path)
+        {
+            let trimmed = rel.trim();
+            if !trimmed.is_empty()
+                && let Ok(resolved) =
+                    super::git_clone::resolve_path_in_clone_root(&resolve_dir, trimmed, true)
+            {
+                return Some(resolved);
+            }
+        }
+        for candidate in [
+            "docker-compose.yml",
+            "docker-compose.yaml",
+            "compose.yml",
+            "compose.yaml",
+        ] {
+            if let Ok(resolved) =
+                super::git_clone::resolve_path_in_clone_root(&resolve_dir, candidate, true)
+            {
+                return Some(resolved);
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let mut args = vec![
+        "compose".to_owned(),
+        "-p".to_owned(),
+        project_name,
+        "--project-directory".to_owned(),
+        app_dir.to_string_lossy().into_owned(),
+    ];
+    if let Some(ref cf) = compose_file {
+        args.push("-f".to_owned());
+        args.push(cf.to_string_lossy().into_owned());
+    }
+    args.push("down".to_owned());
+    args.push("--remove-orphans".to_owned());
+    match run_command_bounded(
+        docker_program(cfg),
+        &args,
+        &app_dir,
+        &[],
+        cfg.timeout,
+        cfg,
+        Some(docker_sock_path),
+    )
+    .await
+    {
+        Ok(out) if out.success => {}
+        Ok(out) => {
+            let detail = scrub_deploy_text(&combine_logs(&out.stdout, &out.stderr), &[]);
+            warnings.push(format!(
+                "docker compose down exited {}: {}",
+                out.exit_code,
+                truncate_utf8_bytes(&detail, 256)
+            ));
+        }
+        Err(resp) => {
+            if let AgentResponse::Error { message, .. } = *resp {
+                warnings.push(format!("docker compose down warning: {message}"));
+            }
+        }
+    }
+
+    let remove_dir = app_dir.clone();
+    let rm_res = tokio::task::spawn_blocking(move || match fs::remove_dir_all(&remove_dir) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    })
+    .await;
+    if let Ok(Err(err)) = rm_res {
+        warnings.push(format!("failed removing compose workspace dir: {err}"));
+    }
+
+    Ok(warnings)
 }
 
 fn clean_dir_contents_no_symlinks(dir: &Path) -> Result<(), Box<AgentResponse>> {

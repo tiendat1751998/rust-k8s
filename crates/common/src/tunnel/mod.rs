@@ -6,6 +6,7 @@ mod commands;
 mod dtos;
 mod framing;
 mod responses;
+mod stream_chunks;
 
 pub use crate::backup_contracts::{BackupDriver, BackupJobPhase, RetentionPolicySpec};
 pub use commands::AgentCommand;
@@ -23,3 +24,9 @@ pub use framing::{
     TUNNEL_PROTOCOL_VERSION, TunnelFrame,
 };
 pub use responses::AgentResponse;
+pub use stream_chunks::{
+    DEFAULT_STREAM_STALL_TIMEOUT_SECS, MAX_STREAM_BINARY_CHUNK_B64_LEN, MAX_STREAM_LABEL_LEN,
+    MAX_STREAM_MESSAGE_LEN, MAX_STREAM_PHASE_LEN, MAX_STREAM_STALL_TIMEOUT_SECS,
+    MIN_STREAM_STALL_TIMEOUT_SECS, STREAM_BINARY_CHUNK_MAX_BYTES, STREAM_OUTPUT_CHANNEL_CAP,
+    STREAM_TEXT_CHUNK_MAX_BYTES, StreamFd, StreamOutputChunk,
+};

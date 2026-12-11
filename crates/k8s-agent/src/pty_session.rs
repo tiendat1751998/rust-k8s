@@ -1,6 +1,6 @@
 //! Triple-gated Host PTY runner (`kill_on_drop`, `30m` hard cap, zero `unsafe`, stream helpers).
 
-use std::collections::{HashSet, VecDeque};
+#[cfg(unix)]
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
@@ -16,8 +16,12 @@ use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{CHILD_PGID_REAP_GRACE, CHILD_PGID_REAP_POLL, collect_safe_child_env};
+use crate::config::{CHILD_PGID_REAP_GRACE, collect_safe_child_env};
 use crate::dispatcher::StreamRegistry;
+pub use crate::process_guard::{
+    ChildPgid, ChildPgidDropGuard, child_pgid, discover_descendant_pgids_in_proc_root,
+    parse_proc_stat_ppid_and_pgid, reap_child_process_group, reap_child_process_group_with_grace,
+};
 
 pub const DEFAULT_PTY_MAX_DURATION: Duration = Duration::from_secs(30 * 60);
 const PIPE_CHUNK_BYTES: usize = 8 * 1024;
@@ -125,11 +129,19 @@ pub async fn open_host_pty(
     #[cfg(unix)]
     cmd.process_group(0);
 
-    let (rx, cancel) = streams.register(stream_id, 128);
+    let (rx, cancel, gen_id) = match streams.try_register(stream_id, 128) {
+        Ok(reg) => reg,
+        Err(code) => {
+            return AgentResponse::Error {
+                code,
+                message: format!("stream_id {stream_id} is already active"),
+            };
+        }
+    };
     let child = match cmd.spawn() {
         Ok(c) => c,
         Err(err) => {
-            streams.remove(stream_id);
+            streams.remove_generation(stream_id, gen_id);
             return AgentResponse::Error {
                 code: ErrorCode::InternalError,
                 message: format!("failed to start host shell: {err}"),
@@ -139,14 +151,23 @@ pub async fn open_host_pty(
 
     let reg = streams.clone();
     tokio::spawn(async move {
-        drive_child_stream(stream_id, child, max_duration, outbound, rx, cancel, reg).await;
+        drive_child_stream(
+            (stream_id, gen_id),
+            child,
+            max_duration,
+            outbound,
+            rx,
+            cancel,
+            reg,
+        )
+        .await;
     });
 
     AgentResponse::StreamOpened { stream_id }
 }
 
 async fn drive_child_stream(
-    stream_id: u64,
+    (stream_id, gen_id): (u64, u64),
     mut child: Child,
     max_duration: Duration,
     outbound: mpsc::Sender<TunnelFrame>,
@@ -155,7 +176,7 @@ async fn drive_child_stream(
     streams: StreamRegistry,
 ) {
     let initial_pgid = child_pgid(&child);
-    let mut pgid_guard = ChildPgidDropGuard::from_pgid(initial_pgid);
+    let mut pgid_guard = ChildPgidDropGuard::new(initial_pgid);
     let mut stdin_pipe = child.stdin.take();
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
@@ -235,7 +256,7 @@ async fn drive_child_stream(
 
     send_terminal_exit(stream_id, exit_code, &outbound).await;
     send_stream_close(stream_id, &outbound).await;
-    streams.remove(stream_id);
+    streams.remove_generation(stream_id, gen_id);
 }
 
 async fn handle_terminal_stdin(payload: &[u8], stdin_pipe: &mut Option<ChildStdin>) {
@@ -271,320 +292,8 @@ async fn handle_terminal_stdin(payload: &[u8], stdin_pipe: &mut Option<ChildStdi
     }
 }
 
-const MAX_DESCENDANT_PIDS: usize = 64;
-const MAX_DESCENDANT_DEPTH: usize = 4;
-
-/// Parses `(ppid, pgrp)` from Linux `/proc/<pid>/stat`, safely handling spaces or `)` inside `comm`.
-pub fn parse_proc_stat_ppid_and_pgid(raw: &str) -> Option<(i32, i32)> {
-    let close_paren = raw.rfind(')')?;
-    let after = raw.get(close_paren + 1..)?;
-    let mut fields = after.split_ascii_whitespace();
-    let _state = fields.next()?;
-    let ppid = fields.next()?.parse::<i32>().ok()?;
-    let pgrp = fields.next()?.parse::<i32>().ok()?;
-    if ppid < 0 || pgrp <= 0 {
-        return None;
-    }
-    Some((ppid, pgrp))
-}
-
-/// Discovers distinct descendant process group IDs (`pgrp`) spawned under `root_pid` (including
-/// `setsid()` children such as `/usr/bin/script` -> `bash -i`), excluding PID `<= 1`, `root_pid`, and `self_pgid`.
-pub fn discover_descendant_pgids_in_proc_root(
-    proc_root: &Path,
-    root_pid: i32,
-    self_pgid: Option<i32>,
-) -> Vec<i32> {
-    if root_pid <= 1 {
-        return Vec::new();
-    }
-    let mut visited: HashSet<i32> = HashSet::with_capacity(16);
-    visited.insert(root_pid);
-    let mut queue: VecDeque<(i32, usize)> = VecDeque::with_capacity(16);
-    queue.push_back((root_pid, 0));
-    let mut pgids: Vec<i32> = Vec::new();
-    let mut proc_scan_cache: Option<Vec<(i32, i32, i32)>> = None;
-
-    while let Some((pid, depth)) = queue.pop_front() {
-        if depth >= MAX_DESCENDANT_DEPTH || visited.len() >= MAX_DESCENDANT_PIDS {
-            continue;
-        }
-        let mut children = read_proc_task_children(proc_root, pid);
-        if children.is_empty() {
-            let scan = proc_scan_cache.get_or_insert_with(|| scan_proc_stat_table(proc_root));
-            for &(cand_pid, cand_ppid, _) in scan.iter() {
-                if cand_ppid == pid {
-                    children.push(cand_pid);
-                }
-            }
-        }
-        for child_pid in children {
-            if child_pid <= 1 || !visited.insert(child_pid) {
-                continue;
-            }
-            let child_pgrp = proc_scan_cache
-                .as_ref()
-                .and_then(|rows| {
-                    rows.iter()
-                        .find(|&&(p, _, _)| p == child_pid)
-                        .map(|&(_, _, pg)| pg)
-                })
-                .or_else(|| {
-                    std::fs::read_to_string(proc_root.join(child_pid.to_string()).join("stat"))
-                        .ok()
-                        .and_then(|raw| parse_proc_stat_ppid_and_pgid(&raw))
-                        .map(|(_, pg)| pg)
-                });
-            if let Some(pgrp) = child_pgrp
-                && pgrp > 1
-                && pgrp != root_pid
-                && Some(pgrp) != self_pgid
-                && !pgids.contains(&pgrp)
-            {
-                pgids.push(pgrp);
-            }
-            if visited.len() < MAX_DESCENDANT_PIDS {
-                queue.push_back((child_pid, depth + 1));
-            }
-        }
-    }
-    pgids
-}
-
-fn read_proc_task_children(proc_root: &Path, pid: i32) -> Vec<i32> {
-    let mut out = Vec::new();
-    let task_dir = proc_root.join(pid.to_string()).join("task");
-    let Ok(entries) = std::fs::read_dir(task_dir) else {
-        return out;
-    };
-    for entry in entries.flatten() {
-        let Ok(raw) = std::fs::read_to_string(entry.path().join("children")) else {
-            continue;
-        };
-        for tok in raw.split_ascii_whitespace() {
-            if let Ok(cpid) = tok.parse::<i32>()
-                && cpid > 1
-            {
-                out.push(cpid);
-            }
-        }
-    }
-    out
-}
-
-fn scan_proc_stat_table(proc_root: &Path) -> Vec<(i32, i32, i32)> {
-    let mut rows = Vec::new();
-    let Ok(entries) = std::fs::read_dir(proc_root) else {
-        return rows;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        if !name_str.bytes().all(|b| b.is_ascii_digit()) {
-            continue;
-        }
-        let Ok(pid) = name_str.parse::<i32>() else {
-            continue;
-        };
-        if pid <= 1 {
-            continue;
-        }
-        let Ok(raw) = std::fs::read_to_string(entry.path().join("stat")) else {
-            continue;
-        };
-        if let Some((ppid, pgrp)) = parse_proc_stat_ppid_and_pgid(&raw) {
-            rows.push((pid, ppid, pgrp));
-        }
-    }
-    rows
-}
-
-#[cfg(unix)]
-fn collect_target_pgids(root_pgid: rustix::process::Pid) -> Vec<rustix::process::Pid> {
-    let mut targets = vec![root_pgid];
-    #[cfg(target_os = "linux")]
-    {
-        let proc_root = Path::new("/proc");
-        let self_pgid = std::fs::read_to_string(proc_root.join("self/stat"))
-            .ok()
-            .and_then(|s| parse_proc_stat_ppid_and_pgid(&s))
-            .map(|(_, pg)| pg);
-        for raw_pgid in
-            discover_descendant_pgids_in_proc_root(proc_root, root_pgid.as_raw_pid(), self_pgid)
-        {
-            if let Some(pid) = rustix::process::Pid::from_raw(raw_pgid)
-                && !targets.contains(&pid)
-            {
-                targets.push(pid);
-            }
-        }
-    }
-    targets
-}
-
-/// Opaque handle holding a child's initial Unix process-group ID (captured before `child.wait()`).
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct ChildPgid {
-    #[cfg(unix)]
-    pgid: Option<rustix::process::Pid>,
-}
-
-/// Captures a child's initial process-group ID (equal to its PID under `process_group(0)`) BEFORE `child.wait()`.
-pub(crate) fn child_pgid(child: &Child) -> ChildPgid {
-    #[cfg(unix)]
-    {
-        ChildPgid {
-            pgid: child
-                .id()
-                .and_then(|raw| i32::try_from(raw).ok())
-                .and_then(rustix::process::Pid::from_raw),
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = child;
-        ChildPgid {}
-    }
-}
-
-/// RAII drop guard ensuring an abandoned Unix child process group (`-pgid`) and any `setsid()` descendant PGIDs
-/// are killed if the driving task is cancelled.
-pub(crate) struct ChildPgidDropGuard {
-    #[cfg(unix)]
-    pgid: Option<rustix::process::Pid>,
-}
-
-impl ChildPgidDropGuard {
-    pub(crate) fn from_pgid(pgid: ChildPgid) -> Self {
-        #[cfg(unix)]
-        {
-            Self { pgid: pgid.pgid }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = pgid;
-            Self {}
-        }
-    }
-
-    pub(crate) fn disarm(&mut self) {
-        #[cfg(unix)]
-        {
-            self.pgid = None;
-        }
-    }
-}
-
-impl Drop for ChildPgidDropGuard {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        if let Some(pgid) = self.pgid.take() {
-            // Discover descendant PGIDs BEFORE signaling `pgid` so `/proc` parent links stay intact.
-            for target in collect_target_pgids(pgid) {
-                if let Err(err) =
-                    rustix::process::kill_process_group(target, rustix::process::Signal::KILL)
-                    && err != rustix::io::Errno::SRCH
-                {
-                    tracing::debug!(
-                        pgid = target.as_raw_pid(),
-                        error = %err,
-                        "drop-guard SIGKILL process group failed"
-                    );
-                }
-            }
-        }
-    }
-}
-
-/// Reaps a child process, its Unix process group (`-pgid`), and any Linux `setsid()` descendant PGIDs
-/// (`SIGTERM` -> `500ms` poll -> `SIGKILL` + `wait`), even if `child.wait()` already cleared `child.id()`.
-pub(crate) async fn reap_child_process_group(child: &mut Child, initial_pgid: ChildPgid) {
-    let already_exited = child.id().is_none();
-
-    #[cfg(unix)]
-    {
-        if let Some(pgid) = child_pgid(child).pgid.or(initial_pgid.pgid) {
-            let grace_deadline = std::time::Instant::now() + CHILD_PGID_REAP_GRACE;
-            let targets = collect_target_pgids(pgid);
-            for &target in &targets {
-                if let Err(err) =
-                    rustix::process::kill_process_group(target, rustix::process::Signal::TERM)
-                    && err != rustix::io::Errno::SRCH
-                {
-                    tracing::debug!(
-                        pgid = target.as_raw_pid(),
-                        error = %err,
-                        "SIGTERM child process group failed"
-                    );
-                }
-            }
-
-            let child_reaped = if already_exited {
-                true
-            } else {
-                let wait_budget =
-                    grace_deadline.saturating_duration_since(std::time::Instant::now());
-                matches!(
-                    tokio::time::timeout(wait_budget, child.wait()).await,
-                    Ok(Ok(_))
-                )
-            };
-
-            if child_reaped {
-                loop {
-                    let all_gone = targets.iter().all(|&target| {
-                        rustix::process::test_kill_process_group(target)
-                            == Err(rustix::io::Errno::SRCH)
-                    });
-                    if all_gone {
-                        return;
-                    }
-                    let remaining =
-                        grace_deadline.saturating_duration_since(std::time::Instant::now());
-                    if remaining.is_zero() {
-                        break;
-                    }
-                    tokio::time::sleep(remaining.min(CHILD_PGID_REAP_POLL)).await;
-                }
-            }
-
-            for &target in &targets {
-                if let Err(err) =
-                    rustix::process::kill_process_group(target, rustix::process::Signal::KILL)
-                    && err != rustix::io::Errno::SRCH
-                {
-                    tracing::debug!(
-                        pgid = target.as_raw_pid(),
-                        error = %err,
-                        "SIGKILL child process group failed"
-                    );
-                }
-            }
-            if child_reaped {
-                return;
-            }
-        }
-    }
-
-    #[cfg(not(unix))]
-    {
-        let _ = (initial_pgid, CHILD_PGID_REAP_GRACE, CHILD_PGID_REAP_POLL);
-    }
-
-    if !already_exited {
-        if let Err(err) = child.kill().await {
-            tracing::debug!(error = %err, "child kill on teardown");
-        }
-        if let Err(err) = child.wait().await {
-            tracing::debug!(error = %err, "child reap wait on teardown");
-        }
-    }
-}
-
-async fn reap_child(child: &mut Child, initial_pgid: ChildPgid) {
-    reap_child_process_group(child, initial_pgid).await;
+async fn reap_child(child: &mut Child, initial_pgid: Option<ChildPgid>) {
+    reap_child_process_group_with_grace(child, initial_pgid, CHILD_PGID_REAP_GRACE).await;
 }
 
 async fn forward_stream_reader<R: AsyncRead + Unpin>(

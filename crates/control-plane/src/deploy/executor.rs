@@ -381,6 +381,9 @@ pub(crate) async fn execute_agent_deploy_release(
                 target_port: job.app.target_port,
                 host_port: job.app.host_port,
                 allow_privileged_ports: job.app.has_privileged_host_port(),
+                nginx_auto_proxy: false,
+                public_domain: None,
+                active_slot: None,
             }))
         }
         DeployExecMode::Build { pinned_commit_sha } => {
@@ -402,6 +405,18 @@ pub(crate) async fn execute_agent_deploy_release(
                 host_port: job.app.host_port,
                 allow_bind_mounts: job.app.allow_bind_mounts,
                 allow_privileged_ports: job.app.has_privileged_host_port(),
+                allow_existing_volumes: false,
+                healthcheck_kind: common::HealthcheckKind::default(),
+                healthcheck_path: common::DEFAULT_DEPLOY_HEALTHCHECK_PATH.to_owned(),
+                healthcheck_timeout_secs: common::DEFAULT_DEPLOY_HEALTHCHECK_TIMEOUT_SECS,
+                nginx_auto_proxy: false,
+                public_domain: None,
+                active_slot: None,
+                active_upstream_port: None,
+                memory_mb: None,
+                cpu_millicores: None,
+                docker_network: None,
+                volume_bindings: Vec::new(),
                 deploy_username: job.app.git_username.clone(),
                 deploy_token: materials.deploy_token.clone(),
                 registries: materials.registries.clone(),

@@ -13,13 +13,17 @@ use crate::db_ops::{
 };
 use crate::devsecops::{CaptureHostBaselineRequest, RotateAgentTokenRequest};
 use crate::docker_ops_contracts::{
-    ComposeStackActionRequest, CreateContainerRequest, RecreateContainerRequest,
+    ComposeStackActionRequest, CreateContainerRequest, PullDockerImageRequest,
+    RecreateContainerRequest,
 };
 use crate::docker_stacks::{
     DockerStackSpec, EphemeralRegistryAuth, default_container_log_tail, default_stop_timeout_secs,
 };
 use crate::error::DomainError;
-use crate::git_deploy::{GitDeployBuildRequest, GitDeployRollbackRequest, GitFetchManifestRequest};
+use crate::git_deploy::{
+    GitDeployBuildRequest, GitDeployRollbackRequest, GitDeployTeardownRequest,
+    GitFetchManifestRequest,
+};
 use crate::host_files::{
     AbortHostFileWriteRequest, AppendHostFileChunkRequest, BeginHostFileWriteRequest,
     CommitHostFileWriteRequest, CreateHostDirRequest, DeleteHostPathRequest, ListHostDirRequest,
@@ -35,9 +39,9 @@ use crate::script_runner::RunHostScriptRequest;
 use crate::sysops::{
     AddFirewallRuleRequest, ApplyHostNginxVhostRequest, DeleteFirewallRuleRequest,
     DeleteHostNginxVhostRequest, DeleteManagedCronJobRequest, InspectHostFirewallRequest,
-    InspectHostNginxRequest, ListHostPackagesRequest, ListHostSchedulesRequest,
-    ReadHostNginxVhostRequest, RefreshAptIndexRequest, SignalHostProcessRequest,
-    UpgradeHostPackagesRequest, UpsertManagedCronJobRequest,
+    InspectHostNginxRequest, IssueNginxTlsCertRequest, ListHostPackagesRequest,
+    ListHostSchedulesRequest, ReadHostNginxVhostRequest, RefreshAptIndexRequest,
+    SignalHostProcessRequest, UpgradeHostPackagesRequest, UpsertManagedCronJobRequest,
 };
 use crate::systemd_units::ListSystemdUnitsRequest;
 
@@ -300,6 +304,37 @@ pub enum AgentCommand {
     DbDumpAbort {
         dump_id: Uuid,
     },
+    GitDeployTeardown(GitDeployTeardownRequest),
+    IssueNginxTlsCert(IssueNginxTlsCertRequest),
+    StreamGitDeployBuild(Box<GitDeployBuildRequest>),
+    StreamScriptExecution(RunHostScriptRequest),
+    StreamComposeAction(Box<ComposeStackActionRequest>),
+    StreamDockerPull(PullDockerImageRequest),
+    StreamDockerLogs {
+        container_id: String,
+        #[serde(default = "default_stream_docker_log_tail")]
+        tail: u32,
+        #[serde(default)]
+        timestamps: bool,
+        #[serde(default)]
+        follow: bool,
+    },
+    StreamHostJournal {
+        unit: ValidatedUnitName,
+        #[serde(default = "default_stream_journal_lines")]
+        lines: u32,
+        #[serde(default)]
+        follow: bool,
+    },
+    StreamAptUpgrade(UpgradeHostPackagesRequest),
+}
+
+const fn default_stream_docker_log_tail() -> u32 {
+    200
+}
+
+const fn default_stream_journal_lines() -> u32 {
+    100
 }
 
 #[derive(Deserialize)]
@@ -555,6 +590,29 @@ enum AgentCommandDef {
     DbDumpAbort {
         dump_id: Uuid,
     },
+    GitDeployTeardown(GitDeployTeardownRequest),
+    IssueNginxTlsCert(IssueNginxTlsCertRequest),
+    StreamGitDeployBuild(Box<GitDeployBuildRequest>),
+    StreamScriptExecution(RunHostScriptRequest),
+    StreamComposeAction(Box<ComposeStackActionRequest>),
+    StreamDockerPull(PullDockerImageRequest),
+    StreamDockerLogs {
+        container_id: String,
+        #[serde(default = "default_stream_docker_log_tail")]
+        tail: u32,
+        #[serde(default)]
+        timestamps: bool,
+        #[serde(default)]
+        follow: bool,
+    },
+    StreamHostJournal {
+        unit: ValidatedUnitName,
+        #[serde(default = "default_stream_journal_lines")]
+        lines: u32,
+        #[serde(default)]
+        follow: bool,
+    },
+    StreamAptUpgrade(UpgradeHostPackagesRequest),
 }
 
 impl<'de> Deserialize<'de> for AgentCommand {

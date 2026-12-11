@@ -184,6 +184,11 @@ pub async fn apply_host_nginx_vhost(
             message: err.to_string(),
         };
     }
+    if let Err((code, message)) =
+        super::nginx_dns::validate_nginx_vhost_upstreams_dns(&req.content).await
+    {
+        return AgentResponse::Error { code, message };
+    }
 
     let Ok(_permit) = nginx_sem.try_acquire() else {
         return busy_err("nginx");

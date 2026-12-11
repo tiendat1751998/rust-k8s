@@ -1,6 +1,5 @@
 //! Edge agent command dispatch (`InspectHost`, host ops, Docker/Swarm, PTY, logs, backups), stream registry, and backoff math.
 
-use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -8,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use common::{
-    AgentCommand, AgentResponse, ErrorCode, FrameKind, InStreamRedactor, LogBatchItem, LogLevel,
-    NodeId, TunnelFrame, WorkspaceId,
+    AgentCommand, AgentResponse, ErrorCode, InStreamRedactor, LogBatchItem, LogLevel, NodeId,
+    TunnelFrame, WorkspaceId,
 };
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
@@ -47,6 +46,7 @@ use crate::logs_watcher::{LogProducer, LogSourceSpec, spawn_log_watcher};
 use crate::pty_session::PtyCommandSpec;
 use crate::pty_session::{self, PtyOpenOpts};
 use crate::script_runner::ScriptRunner;
+use crate::stream_dispatcher::{StreamDispatchDeps, dispatch_streaming_command};
 use crate::sysops::HostSysOpsService;
 #[cfg(any(test, feature = "test-support"))]
 use crate::sysops::SysOpsBinOverrides;
@@ -129,98 +129,7 @@ pub fn fast_reconnect_delay(jitter_unit: f64) -> Duration {
     Duration::from_millis(ms.clamp(200, 2000))
 }
 
-#[derive(Clone)]
-struct StreamEntry {
-    tx: mpsc::Sender<TunnelFrame>,
-    cancel: CancellationToken,
-}
-
-/// Active multiplexed stream registry scoped to one tunnel session (`StreamData` / `StreamClose`).
-#[derive(Clone)]
-pub struct StreamRegistry {
-    streams: Arc<Mutex<HashMap<u64, StreamEntry>>>,
-    session_cancel: CancellationToken,
-}
-
-impl StreamRegistry {
-    pub fn new(session_cancel: CancellationToken) -> Self {
-        Self {
-            streams: Arc::new(Mutex::new(HashMap::new())),
-            session_cancel,
-        }
-    }
-
-    pub fn standalone() -> Self {
-        Self::new(CancellationToken::new())
-    }
-
-    pub fn register(
-        &self,
-        stream_id: u64,
-        capacity: usize,
-    ) -> (mpsc::Receiver<TunnelFrame>, CancellationToken) {
-        let (tx, rx) = mpsc::channel(capacity.max(1));
-        let cancel = self.session_cancel.child_token();
-        let entry = StreamEntry {
-            tx,
-            cancel: cancel.clone(),
-        };
-        let mut guard = self
-            .streams
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.insert(stream_id, entry);
-        (rx, cancel)
-    }
-
-    pub fn dispatch_inbound(&self, frame: TunnelFrame) {
-        let sid = frame.stream_id;
-        let entry = {
-            let mut guard = self
-                .streams
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if frame.kind == FrameKind::StreamClose {
-                guard.remove(&sid)
-            } else {
-                guard.get(&sid).cloned()
-            }
-        };
-        if let Some(entry) = entry {
-            if frame.kind == FrameKind::StreamClose {
-                entry.cancel.cancel();
-            }
-            if let Err(err) = entry.tx.try_send(frame) {
-                tracing::debug!(stream_id = sid, error = %err, "dropped stream input frame");
-            }
-        }
-    }
-
-    pub fn remove(&self, stream_id: u64) {
-        let mut guard = self
-            .streams
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(entry) = guard.remove(&stream_id) {
-            entry.cancel.cancel();
-        }
-    }
-
-    pub fn close_all(&self) {
-        self.session_cancel.cancel();
-        let mut guard = self
-            .streams
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for (_, entry) in guard.drain() {
-            entry.cancel.cancel();
-        }
-    }
-
-    pub fn session_token(&self) -> &CancellationToken {
-        &self.session_cancel
-    }
-}
+pub use crate::stream_dispatcher::StreamRegistry;
 
 /// Pluggable RPC/stream handler invoked on validated `AgentCommand` requests from `control-plane`.
 pub trait CommandHandler: Send + Sync {
@@ -304,8 +213,13 @@ pub struct AgentDispatcher {
     db_ops: DbOpsService,
     prev_proc_sample: Arc<Mutex<Option<crate::host_telemetry::PrevProcSample>>>,
     net_mount_limiter: crate::host_telemetry::NetMountProbeLimiter,
+    stream_stall_timeout: Duration,
+    active_streams_sem: Arc<Semaphore>,
+    tail_streams_sem: Arc<Semaphore>,
     #[cfg(any(test, feature = "test-support"))]
     pub systemctl_override: Option<String>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub journalctl_override: Option<String>,
     #[cfg(any(test, feature = "test-support"))]
     pub psql_override: Option<String>,
     #[cfg(any(test, feature = "test-support"))]
@@ -425,8 +339,15 @@ impl AgentDispatcher {
             db_ops,
             prev_proc_sample: Arc::new(Mutex::new(None)),
             net_mount_limiter: crate::host_telemetry::NetMountProbeLimiter::new(),
+            stream_stall_timeout: config.stream_stall_timeout,
+            active_streams_sem: Arc::new(Semaphore::new(
+                crate::config::child_env::MAX_ACTIVE_STREAMS,
+            )),
+            tail_streams_sem: Arc::new(Semaphore::new(crate::config::child_env::MAX_TAIL_STREAMS)),
             #[cfg(any(test, feature = "test-support"))]
             systemctl_override: None,
+            #[cfg(any(test, feature = "test-support"))]
+            journalctl_override: None,
             #[cfg(any(test, feature = "test-support"))]
             psql_override: None,
             #[cfg(any(test, feature = "test-support"))]
@@ -494,6 +415,20 @@ impl AgentDispatcher {
     #[cfg(any(test, feature = "test-support"))]
     pub fn with_sysops_bin_overrides(mut self, overrides: SysOpsBinOverrides) -> Self {
         self.sysops.set_bin_overrides(overrides);
+        self
+    }
+
+    /// Overrides Certbot binary & live cert dir for isolated TLS issuance tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_certbot_override(mut self, bin: Option<String>, live_dir: Option<PathBuf>) -> Self {
+        self.sysops.set_certbot_override(bin, live_dir);
+        self
+    }
+
+    /// Overrides streaming stall timeout in isolated backpressure tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_stream_stall_timeout(mut self, timeout: Duration) -> Self {
+        self.stream_stall_timeout = timeout;
         self
     }
 
@@ -614,6 +549,33 @@ impl AgentDispatcher {
             level,
             line: scrubbed,
         });
+    }
+
+    fn dispatch_stream(
+        &self,
+        stream_id: u64,
+        cmd: AgentCommand,
+        outbound: mpsc::Sender<TunnelFrame>,
+        streams: &StreamRegistry,
+    ) -> AgentResponse {
+        dispatch_streaming_command(
+            stream_id,
+            cmd,
+            StreamDispatchDeps {
+                docker: &self.docker,
+                script_runner: &self.script_runner,
+                sysops: &self.sysops,
+                docker_compose: &self.docker_compose,
+                git_deploy: &self.git_deploy,
+                stall_timeout: self.stream_stall_timeout,
+                active_streams_sem: &self.active_streams_sem,
+                tail_streams_sem: &self.tail_streams_sem,
+                #[cfg(any(test, feature = "test-support"))]
+                journalctl_override: self.journalctl_override.as_deref(),
+            },
+            outbound,
+            streams,
+        )
     }
 }
 
@@ -1167,6 +1129,7 @@ impl CommandHandler for AgentDispatcher {
             AgentCommand::ReadHostNginxVhost(req) => self.sysops.read_nginx_vhost(req).await,
             AgentCommand::ApplyHostNginxVhost(req) => self.sysops.apply_nginx_vhost(req).await,
             AgentCommand::DeleteHostNginxVhost(req) => self.sysops.delete_nginx_vhost(req).await,
+            AgentCommand::IssueNginxTlsCert(req) => self.sysops.issue_nginx_tls_cert(req).await,
             AgentCommand::CreateContainer(req) => {
                 self.docker
                     .create_container(*req, &self.backup_cfg.allowed_volume_roots)
@@ -1178,8 +1141,15 @@ impl CommandHandler for AgentDispatcher {
                     .await
             }
             AgentCommand::ComposeStackAction(req) => self.docker_compose.execute(*req).await,
-            AgentCommand::GitDeployBuild(req) => self.git_deploy.execute_build(*req).await,
-            AgentCommand::GitDeployRollback(req) => self.git_deploy.execute_rollback(*req).await,
+            AgentCommand::GitDeployBuild(req) => {
+                self.git_deploy.execute_build(*req, &self.sysops).await
+            }
+            AgentCommand::GitDeployRollback(req) => {
+                self.git_deploy.execute_rollback(*req, &self.sysops).await
+            }
+            AgentCommand::GitDeployTeardown(req) => {
+                self.git_deploy.execute_teardown(req, &self.sysops).await
+            }
             AgentCommand::GitFetchManifest(req) => {
                 self.git_deploy.execute_fetch_manifest(*req).await
             }
@@ -1188,6 +1158,15 @@ impl CommandHandler for AgentDispatcher {
             AgentCommand::DbDumpPrepare(req) => self.db_ops.dump_prepare(*req).await,
             AgentCommand::DbDumpReadChunk(req) => self.db_ops.dump_read_chunk(req).await,
             AgentCommand::DbDumpAbort { dump_id } => self.db_ops.dump_abort(dump_id),
+            cmd @ (AgentCommand::StreamGitDeployBuild(_)
+            | AgentCommand::StreamScriptExecution(_)
+            | AgentCommand::StreamComposeAction(_)
+            | AgentCommand::StreamDockerPull(_)
+            | AgentCommand::StreamDockerLogs { .. }
+            | AgentCommand::StreamHostJournal { .. }
+            | AgentCommand::StreamAptUpgrade(_)) => {
+                self.dispatch_stream(stream_id, cmd, outbound, streams)
+            }
         }
     }
 

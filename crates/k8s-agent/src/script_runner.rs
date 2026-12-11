@@ -20,6 +20,7 @@ use crate::config::{
     SCRIPT_PGID_POLL_INTERVAL, SCRIPT_PIPE_DRAIN_GRACE, ScriptRunnerAgentConfig,
 };
 use crate::host_files::HostFileJail;
+use crate::process_guard::{StreamEmitter, run_prepared_streaming_command};
 
 const PIPE_READ_CHUNK_BYTES: usize = 8 * 1024;
 const OUTCOME_FRAME_RESERVE_BYTES: usize = 2048;
@@ -45,6 +46,7 @@ struct CapturedStream {
 }
 
 /// Executes bounded scripts under a concurrency semaphore with fail-closed env scrubbing and process-group cleanup.
+#[derive(Clone)]
 pub struct ScriptRunner {
     cfg: ScriptRunnerAgentConfig,
     jail: HostFileJail,
@@ -255,6 +257,180 @@ impl ScriptRunner {
         };
         enforce_frame_size_bound(&mut outcome);
         AgentResponse::HostScriptResult(outcome)
+    }
+
+    /// Streaming variant of [`run_script`]: emits live scrubbed `StreamOutputChunk::Log` frames and reaps `-pgid` on cancel/stall/timeout.
+    pub async fn run_script_stream(
+        &self,
+        req: RunHostScriptRequest,
+        emitter: &StreamEmitter,
+        cancel: &CancellationToken,
+    ) {
+        if !self.cfg.enabled {
+            emitter
+                .finish_error(
+                    ErrorCode::Forbidden,
+                    "script runner is disabled (AGENT_ENABLE_SCRIPT_RUNNER is false)",
+                )
+                .await;
+            return;
+        }
+        if let Err(err) = req.validate() {
+            emitter
+                .finish_error(err.error_code(), err.to_string())
+                .await;
+            return;
+        }
+
+        let validated_cwd = if let Some(ref raw_wd) = req.working_dir {
+            let jail = self.jail.clone();
+            let wd_owned = raw_wd.clone();
+            match tokio::task::spawn_blocking(move || jail.validate_working_dir(&wd_owned)).await {
+                Ok(Ok(path)) => Some(path),
+                Ok(Err(err)) => {
+                    emitter
+                        .finish_error(err.error_code(), err.to_string())
+                        .await;
+                    return;
+                }
+                Err(join_err) => {
+                    emitter
+                        .finish_error(
+                            ErrorCode::InternalError,
+                            format!("working_dir validation failed: {join_err}"),
+                        )
+                        .await;
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+
+        let run_cancel = cancel.child_token();
+        let already_active = {
+            let mut guard = self
+                .active
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let std::collections::hash_map::Entry::Vacant(e) = guard.entry(req.run_id) {
+                e.insert(run_cancel.clone());
+                false
+            } else {
+                true
+            }
+        };
+        if already_active {
+            emitter
+                .finish_error(
+                    ErrorCode::Conflict,
+                    format!("script run `{}` is already executing", req.run_id),
+                )
+                .await;
+            return;
+        }
+        let _active_guard = ActiveRunGuard {
+            run_id: req.run_id,
+            active: Arc::clone(&self.active),
+        };
+
+        let started_at = Instant::now();
+        let timeout_dur = Duration::from_secs(u64::from(req.timeout_secs));
+        let deadline = tokio::time::sleep(timeout_dur);
+        tokio::pin!(deadline);
+
+        let _permit = tokio::select! {
+            biased;
+            () = run_cancel.cancelled() => {
+                let outcome = build_cancelled_outcome(req.run_id, started_at);
+                emitter.finish_done(-1, serde_json::to_value(&outcome).ok()).await;
+                return;
+            }
+            () = &mut deadline => {
+                let outcome = build_timeout_outcome(req.run_id, started_at);
+                emitter.finish_done(-1, serde_json::to_value(&outcome).ok()).await;
+                return;
+            }
+            acquired = Arc::clone(&self.sem).acquire_owned() => match acquired {
+                Ok(p) => p,
+                Err(_) => {
+                    emitter
+                        .finish_error(
+                            ErrorCode::InternalError,
+                            "script runner concurrency semaphore closed",
+                        )
+                        .await;
+                    return;
+                }
+            }
+        };
+
+        let remaining = timeout_dur.saturating_sub(started_at.elapsed());
+        if remaining.is_zero() {
+            let outcome = build_timeout_outcome(req.run_id, started_at);
+            emitter
+                .finish_done(-1, serde_json::to_value(&outcome).ok())
+                .await;
+            return;
+        }
+
+        if emitter
+            .emit_phase("exec", format!("Executing {} script", req.shell))
+            .await
+            .is_err()
+        {
+            return;
+        }
+
+        let cmd = build_shell_command(&self.cfg, req.shell, &req.script, validated_cwd.as_deref());
+        let label = req.shell.to_string();
+        let run_out = match run_prepared_streaming_command(
+            cmd,
+            &label,
+            remaining,
+            MAX_SCRIPT_STREAM_BYTES,
+            emitter,
+            &run_cancel,
+        )
+        .await
+        {
+            Ok(out) => out,
+            Err(err) => {
+                let (code, msg) = err.into_error_pair();
+                emitter.finish_error(code, msg).await;
+                return;
+            }
+        };
+
+        if run_out.stalled {
+            return;
+        }
+        let status = if run_out.cancelled {
+            ScriptTargetStatus::Cancelled
+        } else if run_out.timed_out {
+            ScriptTargetStatus::TimedOut
+        } else if run_out.success {
+            ScriptTargetStatus::Succeeded
+        } else {
+            ScriptTargetStatus::Failed
+        };
+        let duration_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let mut outcome = HostScriptOutcome {
+            run_id: req.run_id,
+            status,
+            exit_code: (!run_out.cancelled && !run_out.timed_out).then_some(run_out.exit_code),
+            stdout: run_out.captured_output,
+            stderr: String::new(),
+            stdout_truncated: run_out.captured_truncated,
+            stderr_truncated: false,
+            duration_ms,
+            timed_out: run_out.timed_out,
+            cancelled: run_out.cancelled,
+        };
+        enforce_frame_size_bound(&mut outcome);
+        emitter
+            .finish_done(run_out.exit_code, serde_json::to_value(&outcome).ok())
+            .await;
     }
 }
 

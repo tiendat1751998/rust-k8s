@@ -32,6 +32,12 @@ pub const GIT_DEPLOY_PGID_POLL_INTERVAL: Duration = Duration::from_millis(50);
 pub const GIT_DEPLOY_PIPE_DRAIN_GRACE: Duration = Duration::from_millis(500);
 pub const GIT_DEPLOY_DNS_TIMEOUT: Duration = Duration::from_secs(5);
 pub const GIT_DEPLOY_STOP_TIMEOUT_SECS: i64 = 10;
+pub const DEFAULT_BLUE_GREEN_DRAIN_SECS: u64 = 3;
+pub const MIN_BLUE_GREEN_DRAIN_SECS: u64 = 0;
+pub const MAX_BLUE_GREEN_DRAIN_SECS: u64 = 60;
+pub const HEALTHCHECK_POLL_INTERVAL: Duration = Duration::from_millis(500);
+pub const HEALTHCHECK_CONTAINER_STABLE_WINDOW: Duration = Duration::from_secs(2);
+pub const HEALTHCHECK_PROBE_IO_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[cfg(windows)]
 const DEFAULT_WINDOWS_SYSTEM_ROOT: &str = r"C:\Windows";
@@ -64,6 +70,7 @@ pub struct GitDeployConfig {
     pub max_concurrency: usize,
     pub allow_private_git_cidrs: Vec<IpCidr>,
     pub build_network: DeployBuildNetwork,
+    pub blue_green_drain: Duration,
     #[cfg(windows)]
     pub windows_system_root: PathBuf,
     #[cfg(windows)]
@@ -98,6 +105,7 @@ pub(crate) fn parse_git_deploy_config(
         false,
     )?;
     let build_network = parse_deploy_build_network(map.remove("AGENT_DEPLOY_BUILD_NETWORK"))?;
+    let blue_green_drain = parse_blue_green_drain(map.remove("AGENT_BLUE_GREEN_DRAIN_SECS"))?;
 
     #[cfg(windows)]
     let windows_system_root = map
@@ -130,6 +138,7 @@ pub(crate) fn parse_git_deploy_config(
         max_concurrency,
         allow_private_git_cidrs,
         build_network,
+        blue_green_drain,
         #[cfg(windows)]
         windows_system_root,
         #[cfg(windows)]
@@ -191,6 +200,21 @@ fn parse_clamped_concurrency(raw: Option<String>) -> anyhow::Result<usize> {
         None => DEFAULT_DEPLOY_MAX_CONCURRENCY,
     };
     Ok(val.clamp(MIN_DEPLOY_MAX_CONCURRENCY, MAX_DEPLOY_MAX_CONCURRENCY))
+}
+
+fn parse_blue_green_drain(raw: Option<String>) -> anyhow::Result<Duration> {
+    let secs = match raw.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+        Some(v) => v.parse::<u64>().with_context(|| {
+            format!("AGENT_BLUE_GREEN_DRAIN_SECS must be a non-negative integer, got '{v}'")
+        })?,
+        None => DEFAULT_BLUE_GREEN_DRAIN_SECS,
+    };
+    if !(MIN_BLUE_GREEN_DRAIN_SECS..=MAX_BLUE_GREEN_DRAIN_SECS).contains(&secs) {
+        bail!(
+            "AGENT_BLUE_GREEN_DRAIN_SECS must be within {MIN_BLUE_GREEN_DRAIN_SECS}..={MAX_BLUE_GREEN_DRAIN_SECS}, got {secs}"
+        );
+    }
+    Ok(Duration::from_secs(secs))
 }
 
 #[cfg(any(test, feature = "test-support"))]

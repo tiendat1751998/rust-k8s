@@ -12,9 +12,14 @@ use common::{
     MAX_SYSOPS_RESPONSE_FRAME_BYTES, UpgradeHostPackagesRequest, validate_debian_package_name,
 };
 use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
 
 use crate::config::SysOpsAgentConfig;
 use crate::config::sysops::DPKG_LOCK_TIMEOUT_ARG;
+use crate::process_guard::{
+    ChildEnvMode, StreamEmitter, StreamingCommandSpec, run_streaming_command,
+};
 
 use super::{
     SysOpsCmdError, busy_err, combine_bounded_output, run_sysops_command, sanitize_single_line,
@@ -100,51 +105,36 @@ pub async fn refresh_apt_index(cfg: &SysOpsAgentConfig, apt_sem: &Arc<Semaphore>
     AgentResponse::HostPackagesOpResult(op)
 }
 
-/// Runs bounded shell-free `apt-get install --only-upgrade -y ... -- <validated pkgs>` under `apt_sem(1)`.
-pub async fn upgrade_host_packages(
+enum ResolvedUpgradeTargets {
+    Packages(Vec<String>),
+    AlreadyUpToDate(HostPackagesOpResult),
+}
+
+async fn resolve_upgrade_targets(
     cfg: &SysOpsAgentConfig,
-    apt_sem: &Arc<Semaphore>,
-    req: UpgradeHostPackagesRequest,
-) -> AgentResponse {
-    if let Err(err) = req.validate() {
-        return AgentResponse::Error {
-            code: err.error_code(),
-            message: err.to_string(),
-        };
-    }
-
-    let Ok(_permit) = apt_sem.try_acquire() else {
-        return busy_err("apt");
-    };
-    let started = Instant::now();
-
-    let target_pkgs: Vec<String> = match req.mode {
+    req: &UpgradeHostPackagesRequest,
+    started: Instant,
+) -> Result<ResolvedUpgradeTargets, (ErrorCode, String)> {
+    match req.mode {
         AptUpgradeMode::SelectedPackages => {
             let mut seen = HashSet::new();
             let mut deduped = Vec::new();
             for pkg in &req.packages {
-                if let Err(err) = validate_debian_package_name(pkg) {
-                    return AgentResponse::Error {
-                        code: err.error_code(),
-                        message: err.to_string(),
-                    };
-                }
+                validate_debian_package_name(pkg)
+                    .map_err(|err| (err.error_code(), err.to_string()))?;
                 if seen.insert(pkg.clone()) {
                     deduped.push(pkg.clone());
                 }
             }
-            deduped
+            Ok(ResolvedUpgradeTargets::Packages(deduped))
         }
         AptUpgradeMode::SecurityOnly => {
-            let pre_snap = match collect_packages_snapshot(cfg).await {
-                Ok(s) => s,
-                Err((code, message)) => return AgentResponse::Error { code, message },
-            };
+            let pre_snap = collect_packages_snapshot(cfg).await?;
             if !pre_snap.apt_available {
-                return AgentResponse::Error {
-                    code: ErrorCode::AgentUnreachable,
-                    message: "RUNTIME_UNAVAILABLE: apt is not installed on this host".to_owned(),
-                };
+                return Err((
+                    ErrorCode::AgentUnreachable,
+                    "RUNTIME_UNAVAILABLE: apt is not installed on this host".to_owned(),
+                ));
             }
             let mut sec_pkgs = Vec::new();
             let mut seen = HashSet::new();
@@ -171,12 +161,14 @@ pub async fn upgrade_host_packages(
                     snapshot: pre_snap,
                 };
                 bound_packages_op(&mut op);
-                return AgentResponse::HostPackagesOpResult(op);
+                return Ok(ResolvedUpgradeTargets::AlreadyUpToDate(op));
             }
-            sec_pkgs
+            Ok(ResolvedUpgradeTargets::Packages(sec_pkgs))
         }
-    };
+    }
+}
 
+fn build_apt_upgrade_args(target_pkgs: &[String]) -> Vec<String> {
     let mut args = vec![
         "install".to_owned(),
         "--only-upgrade".to_owned(),
@@ -190,7 +182,36 @@ pub async fn upgrade_host_packages(
         "--".to_owned(),
     ];
     args.extend(target_pkgs.iter().cloned());
+    args
+}
 
+/// Runs bounded shell-free `apt-get install --only-upgrade -y ... -- <validated pkgs>` under `apt_sem(1)`.
+pub async fn upgrade_host_packages(
+    cfg: &SysOpsAgentConfig,
+    apt_sem: &Arc<Semaphore>,
+    req: UpgradeHostPackagesRequest,
+) -> AgentResponse {
+    if let Err(err) = req.validate() {
+        return AgentResponse::Error {
+            code: err.error_code(),
+            message: err.to_string(),
+        };
+    }
+
+    let Ok(_permit) = apt_sem.try_acquire() else {
+        return busy_err("apt");
+    };
+    let started = Instant::now();
+
+    let target_pkgs = match resolve_upgrade_targets(cfg, &req, started).await {
+        Ok(ResolvedUpgradeTargets::Packages(pkgs)) => pkgs,
+        Ok(ResolvedUpgradeTargets::AlreadyUpToDate(op)) => {
+            return AgentResponse::HostPackagesOpResult(op);
+        }
+        Err((code, message)) => return AgentResponse::Error { code, message },
+    };
+
+    let args = build_apt_upgrade_args(&target_pkgs);
     let apt_get = apt_get_program(cfg);
     let cmd_res = match run_sysops_command(
         cfg,
@@ -225,6 +246,148 @@ pub async fn upgrade_host_packages(
     };
     bound_packages_op(&mut op);
     AgentResponse::HostPackagesOpResult(op)
+}
+
+/// Streaming variant of [`upgrade_host_packages`]: acquires `apt_sem(1)` and streams live scrubbed
+/// `apt-get install --only-upgrade` stdout/stderr chunks + phases over `emitter`, ending with `Done`/`Error`.
+pub async fn upgrade_host_packages_stream(
+    cfg: &SysOpsAgentConfig,
+    apt_sem: &Arc<Semaphore>,
+    req: UpgradeHostPackagesRequest,
+    emitter: &StreamEmitter,
+    cancel: &CancellationToken,
+) {
+    if let Err(err) = req.validate() {
+        emitter
+            .finish_error(err.error_code(), err.to_string())
+            .await;
+        return;
+    }
+
+    let Ok(_permit) = apt_sem.try_acquire() else {
+        emitter
+            .finish_error(
+                ErrorCode::Conflict,
+                "another `apt` operation is already in progress on this host",
+            )
+            .await;
+        return;
+    };
+
+    let started = Instant::now();
+    if emitter
+        .emit_phase("resolve", "Resolving target APT packages for upgrade")
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    let target_pkgs = match resolve_upgrade_targets(cfg, &req, started).await {
+        Ok(ResolvedUpgradeTargets::Packages(pkgs)) => pkgs,
+        Ok(ResolvedUpgradeTargets::AlreadyUpToDate(op)) => {
+            emitter.finish_done(0, serde_json::to_value(&op).ok()).await;
+            return;
+        }
+        Err((code, message)) => {
+            emitter.finish_error(code, message).await;
+            return;
+        }
+    };
+
+    if emitter
+        .emit_phase(
+            "upgrade",
+            format!(
+                "Running apt-get install --only-upgrade for {} package(s)",
+                target_pkgs.len()
+            ),
+        )
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    let args = build_apt_upgrade_args(&target_pkgs);
+
+    let extra_env: Vec<(String, Zeroizing<String>)> = APT_NONINTERACTIVE_ENV
+        .iter()
+        .map(|&(k, v)| (k.to_owned(), Zeroizing::new(v.to_owned())))
+        .collect();
+    let spec = StreamingCommandSpec {
+        program: apt_get_program(cfg).to_owned(),
+        args,
+        cwd: None,
+        env_mode: ChildEnvMode::MinimalSystemd,
+        extra_env,
+        timeout: cfg.apt_timeout,
+        capture_tail_bytes: common::MAX_SYSOPS_OUTPUT_BYTES,
+    };
+
+    let outcome = match run_streaming_command(&spec, emitter, cancel).await {
+        Ok(o) => o,
+        Err(err) => {
+            let (code, message) = err.into_error_pair();
+            emitter.finish_error(code, message).await;
+            return;
+        }
+    };
+
+    if outcome.stalled {
+        return;
+    }
+    if outcome.cancelled {
+        emitter.finish_done(-1, None).await;
+        return;
+    }
+    if outcome.timed_out {
+        emitter
+            .finish_error(
+                ErrorCode::UpstreamTimeout,
+                format!("apt-get timed out after {}s", cfg.apt_timeout.as_secs()),
+            )
+            .await;
+        return;
+    }
+    if !outcome.success {
+        let (code, message) = map_apt_failure_err(
+            "apt-get install --only-upgrade",
+            outcome.exit_code,
+            &outcome.captured_output,
+        );
+        emitter.finish_error(code, message).await;
+        return;
+    }
+
+    if emitter
+        .emit_phase("refresh", "Collecting post-upgrade package snapshot")
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let snapshot = match collect_packages_snapshot(cfg).await {
+        Ok(s) => s,
+        Err((code, message)) => {
+            emitter.finish_error(code, message).await;
+            return;
+        }
+    };
+    let mut op = HostPackagesOpResult {
+        mode: Some(req.mode),
+        upgraded_packages: target_pkgs,
+        exit_code: outcome.exit_code,
+        duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        output: outcome.captured_output,
+        output_truncated: outcome.captured_truncated,
+        reboot_required: snapshot.reboot_required,
+        snapshot,
+    };
+    bound_packages_op(&mut op);
+    emitter
+        .finish_done(op.exit_code, serde_json::to_value(&op).ok())
+        .await;
 }
 
 async fn collect_packages_snapshot(

@@ -11,9 +11,30 @@ use uuid::Uuid;
 use crate::docker_stacks::EphemeralRegistryAuth;
 
 use super::{
-    DeployBuildKind, DeployRuntimeEnvSecret, GitDeployBuildRequest, GitDeployRollbackRequest,
-    GitFetchManifestRequest,
+    DEFAULT_DEPLOY_HEALTHCHECK_PATH, DEFAULT_DEPLOY_HEALTHCHECK_TIMEOUT_SECS, DeployBuildKind,
+    DeployRuntimeEnvSecret, DeploySlot, DeployVolumeBinding, GitDeployBuildRequest,
+    GitDeployRollbackRequest, GitFetchManifestRequest, HealthcheckKind,
 };
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+fn is_default_healthcheck_kind(k: &HealthcheckKind) -> bool {
+    *k == HealthcheckKind::default()
+}
+
+fn is_default_healthcheck_path(p: &&str) -> bool {
+    *p == DEFAULT_DEPLOY_HEALTHCHECK_PATH
+}
+
+fn is_default_healthcheck_timeout(t: &u16) -> bool {
+    *t == DEFAULT_DEPLOY_HEALTHCHECK_TIMEOUT_SECS
+}
+
+fn is_empty_bindings(v: &&[DeployVolumeBinding]) -> bool {
+    v.is_empty()
+}
 
 #[derive(Serialize)]
 struct WireEnv<'a> {
@@ -31,6 +52,21 @@ fn wire_envs(vars: &[DeployRuntimeEnvSecret]) -> Vec<WireEnv<'_>> {
 }
 
 pub(crate) fn serialize_wire_git_deploy_build<S: Serializer>(
+    r: &GitDeployBuildRequest,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serialize_wire_git_deploy_build_with_kind("git_deploy_build", r, serializer)
+}
+
+pub(crate) fn serialize_wire_stream_git_deploy_build<S: Serializer>(
+    r: &GitDeployBuildRequest,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serialize_wire_git_deploy_build_with_kind("stream_git_deploy_build", r, serializer)
+}
+
+fn serialize_wire_git_deploy_build_with_kind<S: Serializer>(
+    kind: &'static str,
     r: &GitDeployBuildRequest,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
@@ -65,9 +101,33 @@ pub(crate) fn serialize_wire_git_deploy_build<S: Serializer>(
         registries: &'a [EphemeralRegistryAuth],
         #[serde(skip_serializing_if = "Option::is_none")]
         timeout_secs: Option<u32>,
+        #[serde(skip_serializing_if = "is_default_healthcheck_kind")]
+        healthcheck_kind: HealthcheckKind,
+        #[serde(skip_serializing_if = "is_default_healthcheck_path")]
+        healthcheck_path: &'a str,
+        #[serde(skip_serializing_if = "is_default_healthcheck_timeout")]
+        healthcheck_timeout_secs: u16,
+        #[serde(skip_serializing_if = "is_false")]
+        nginx_auto_proxy: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        public_domain: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        active_slot: Option<DeploySlot>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        active_upstream_port: Option<u16>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        memory_mb: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cpu_millicores: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        docker_network: Option<&'a str>,
+        #[serde(skip_serializing_if = "is_empty_bindings")]
+        volume_bindings: &'a [DeployVolumeBinding],
+        #[serde(skip_serializing_if = "is_false")]
+        allow_existing_volumes: bool,
     }
     Wire {
-        kind: "git_deploy_build",
+        kind,
         release_id: r.release_id,
         slug: &r.slug,
         repo_url: &r.repo_url,
@@ -87,6 +147,18 @@ pub(crate) fn serialize_wire_git_deploy_build<S: Serializer>(
         deploy_token: r.deploy_token.as_ref().map(ExposeSecret::expose_secret),
         registries: &r.registries,
         timeout_secs: r.timeout_secs,
+        healthcheck_kind: r.healthcheck_kind,
+        healthcheck_path: &r.healthcheck_path,
+        healthcheck_timeout_secs: r.healthcheck_timeout_secs,
+        nginx_auto_proxy: r.nginx_auto_proxy,
+        public_domain: r.public_domain.as_deref(),
+        active_slot: r.active_slot,
+        active_upstream_port: r.active_upstream_port,
+        memory_mb: r.memory_mb,
+        cpu_millicores: r.cpu_millicores,
+        docker_network: r.docker_network.as_deref(),
+        volume_bindings: &r.volume_bindings,
+        allow_existing_volumes: r.allow_existing_volumes,
     }
     .serialize(serializer)
 }
@@ -108,6 +180,12 @@ pub(crate) fn serialize_wire_git_deploy_rollback<S: Serializer>(
         #[serde(skip_serializing_if = "Option::is_none")]
         host_port: Option<u16>,
         allow_privileged_ports: bool,
+        #[serde(skip_serializing_if = "is_false")]
+        nginx_auto_proxy: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        public_domain: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        active_slot: Option<DeploySlot>,
     }
     Wire {
         kind: "git_deploy_rollback",
@@ -119,6 +197,9 @@ pub(crate) fn serialize_wire_git_deploy_rollback<S: Serializer>(
         target_port: r.target_port,
         host_port: r.host_port,
         allow_privileged_ports: r.allow_privileged_ports,
+        nginx_auto_proxy: r.nginx_auto_proxy,
+        public_domain: r.public_domain.as_deref(),
+        active_slot: r.active_slot,
     }
     .serialize(serializer)
 }
@@ -198,6 +279,18 @@ mod tests {
                 tls_verify: true,
             }],
             timeout_secs: Some(120),
+            healthcheck_kind: HealthcheckKind::Http,
+            healthcheck_path: "/healthz".to_owned(),
+            healthcheck_timeout_secs: 15,
+            nginx_auto_proxy: false,
+            public_domain: None,
+            active_slot: None,
+            active_upstream_port: None,
+            memory_mb: None,
+            cpu_millicores: None,
+            docker_network: None,
+            volume_bindings: Vec::new(),
+            allow_existing_volumes: false,
         }));
         let plain_json = serde_json::to_string(&cmd).unwrap();
         let dbg_str = format!("{cmd:?}");
@@ -235,6 +328,9 @@ mod tests {
             target_port: Some(8080),
             host_port: Some(18080),
             allow_privileged_ports: true,
+            nginx_auto_proxy: false,
+            public_domain: None,
+            active_slot: None,
         }));
         assert!(!serde_json::to_string(&rb_cmd).unwrap().contains(&env_val));
         assert!(!format!("{rb_cmd:?}").contains(&env_val));

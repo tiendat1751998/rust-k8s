@@ -609,6 +609,43 @@ impl RecreateContainerRequest {
     }
 }
 
+/// Request payload for `AgentCommand::StreamDockerPull` (redacts registry credentials in Debug/Serialize).
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PullDockerImageRequest {
+    pub image: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_redacted_registry_opt"
+    )]
+    pub registry: Option<EphemeralRegistryAuth>,
+}
+
+impl fmt::Debug for PullDockerImageRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PullDockerImageRequest")
+            .field("image", &self.image)
+            .field("registry", &self.registry)
+            .finish()
+    }
+}
+
+impl PullDockerImageRequest {
+    pub fn validate(&self) -> Result<(), DomainError> {
+        if self.image.trim().is_empty()
+            || self.image.len() > 512
+            || self.image.chars().any(char::is_control)
+        {
+            return Err(bad_in("invalid image reference"));
+        }
+        if let Some(ref reg) = self.registry {
+            validate_ephemeral_registry_auth(reg)?;
+        }
+        Ok(())
+    }
+}
+
 /// Request payload to execute a shell-free `docker compose` v2 lifecycle action on an edge node.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1030,6 +1067,21 @@ pub(crate) fn serialize_wire_compose_stack_action<S: Serializer>(
     req: &ComposeStackActionRequest,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
+    serialize_wire_compose_stack_action_with_kind("compose_stack_action", req, serializer)
+}
+
+pub(crate) fn serialize_wire_stream_compose_stack_action<S: Serializer>(
+    req: &ComposeStackActionRequest,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serialize_wire_compose_stack_action_with_kind("stream_compose_action", req, serializer)
+}
+
+fn serialize_wire_compose_stack_action_with_kind<S: Serializer>(
+    kind: &'static str,
+    req: &ComposeStackActionRequest,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
     #[derive(Serialize)]
     struct WireCompose<'a> {
         kind: &'static str,
@@ -1051,7 +1103,7 @@ pub(crate) fn serialize_wire_compose_stack_action<S: Serializer>(
     }
 
     WireCompose {
-        kind: "compose_stack_action",
+        kind,
         stack_name: &req.stack_name,
         action: req.action,
         compose_yaml: req.compose_yaml.as_deref(),
@@ -1063,6 +1115,26 @@ pub(crate) fn serialize_wire_compose_stack_action<S: Serializer>(
         service: req.service.as_deref(),
         tail_lines: req.tail_lines,
         registries: &req.registries,
+    }
+    .serialize(serializer)
+}
+
+pub(crate) fn serialize_wire_stream_docker_pull<S: Serializer>(
+    req: &PullDockerImageRequest,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct WirePull<'a> {
+        kind: &'static str,
+        image: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        registry: Option<&'a EphemeralRegistryAuth>,
+    }
+
+    WirePull {
+        kind: "stream_docker_pull",
+        image: &req.image,
+        registry: req.registry.as_ref(),
     }
     .serialize(serializer)
 }

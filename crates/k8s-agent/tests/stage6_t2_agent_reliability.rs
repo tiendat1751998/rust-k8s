@@ -831,6 +831,9 @@ async fn a3_git_deploy_rollback_allows_privileged_port_only_when_flag_true() {
                 target_port: Some(8080),
                 host_port: Some(80),
                 allow_privileged_ports: false,
+                nginx_auto_proxy: false,
+                public_domain: None,
+                active_slot: None,
             })),
             tx.clone(),
         )
@@ -857,6 +860,9 @@ async fn a3_git_deploy_rollback_allows_privileged_port_only_when_flag_true() {
                 target_port: Some(8080),
                 host_port: Some(80),
                 allow_privileged_ports: true,
+                nginx_auto_proxy: false,
+                public_domain: None,
+                active_slot: None,
             })),
             tx.clone(),
         )
@@ -886,6 +892,9 @@ async fn a3_git_deploy_rollback_allows_privileged_port_only_when_flag_true() {
                 target_port: None,
                 host_port: None,
                 allow_privileged_ports: true,
+                nginx_auto_proxy: false,
+                public_domain: None,
+                active_slot: None,
             })),
             tx,
         )

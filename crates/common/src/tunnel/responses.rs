@@ -12,7 +12,7 @@ use crate::docker_stacks::{
     validate_container_logs_response,
 };
 use crate::error::{DomainError, ErrorCode};
-use crate::git_deploy::{GitDeployOutcome, GitManifestFetchedResult};
+use crate::git_deploy::{GitDeployOutcome, GitDeployTeardownResult, GitManifestFetchedResult};
 use crate::host_files::{HostDirListing, HostFileChunk, HostFileWriteResult, HostFileWriteStaged};
 use crate::host_telemetry::HostDeepTelemetrySnapshot;
 use crate::k8s_discovery::K8sClusterDiscoverySnapshot;
@@ -24,7 +24,8 @@ use crate::script_runner::HostScriptOutcome;
 use crate::sysops::{
     FirewallRuleMutated, HostFirewallSnapshot, HostNginxSnapshot, HostNginxVhostApplied,
     HostNginxVhostContent, HostNginxVhostDeleted, HostPackagesOpResult, HostPackagesSnapshot,
-    HostProcessSignaled, HostSchedulesSnapshot, ManagedCronJobDto, NginxConfigTestFailed,
+    HostProcessSignaled, HostSchedulesSnapshot, IssueNginxTlsCertResult, ManagedCronJobDto,
+    NginxConfigTestFailed,
 };
 use crate::systemd_units::SystemdUnitsSnapshot;
 
@@ -165,6 +166,8 @@ pub enum AgentResponse {
     DbQueryResult(DbQueryOutput),
     DbDumpPrepared(DbDumpPreparedResult),
     DbDumpChunk(DbDumpChunkResult),
+    GitDeployTeardown(GitDeployTeardownResult),
+    IssueNginxTlsCert(IssueNginxTlsCertResult),
     Error {
         code: ErrorCode,
         message: String,
@@ -213,6 +216,8 @@ pub(super) fn validate_rpc_response(resp: &AgentResponse) -> Result<(), DomainEr
         AgentResponse::DbQueryResult(res) => res.validate(),
         AgentResponse::DbDumpPrepared(res) => res.validate(),
         AgentResponse::DbDumpChunk(res) => res.validate(),
+        AgentResponse::GitDeployTeardown(res) => res.validate(),
+        AgentResponse::IssueNginxTlsCert(res) => res.validate(),
         _ => Ok(()),
     }
 }

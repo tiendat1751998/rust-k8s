@@ -12,7 +12,8 @@ use crate::db_ops::{
 };
 use crate::docker_ops_contracts::{
     serialize_wire_compose_stack_action, serialize_wire_create_container,
-    serialize_wire_recreate_container,
+    serialize_wire_recreate_container, serialize_wire_stream_compose_stack_action,
+    serialize_wire_stream_docker_pull,
 };
 use crate::docker_stacks::{
     MAX_CONTAINER_LOG_TAIL_LINES, MAX_CONTAINER_STOP_TIMEOUT_SECS, is_reserved_network_name,
@@ -21,7 +22,7 @@ use crate::docker_stacks::{
 use crate::error::{DomainError, MAX_PAGE_LIMIT};
 use crate::git_deploy::{
     serialize_wire_git_deploy_build, serialize_wire_git_deploy_rollback,
-    serialize_wire_git_fetch_manifest,
+    serialize_wire_git_fetch_manifest, serialize_wire_stream_git_deploy_build,
 };
 use crate::ids::BackupRunId;
 use crate::log_archive::LogArchiveManifestFrame;
@@ -34,6 +35,7 @@ use super::dtos::{
     validate_docker_volume_create, validate_restore_core,
 };
 use super::responses::{AgentResponse, validate_rpc_response};
+use super::stream_chunks::StreamOutputChunk;
 
 pub const TUNNEL_PROTOCOL_VERSION: u8 = 1;
 pub const MAX_TUNNEL_FRAME_BYTES: usize = 1_048_576;
@@ -196,7 +198,16 @@ impl serde::Serialize for WireCmd<'_> {
             AgentCommand::ComposeStackAction(req) => {
                 serialize_wire_compose_stack_action(req, serializer)
             }
+            AgentCommand::StreamComposeAction(req) => {
+                serialize_wire_stream_compose_stack_action(req, serializer)
+            }
+            AgentCommand::StreamDockerPull(req) => {
+                serialize_wire_stream_docker_pull(req, serializer)
+            }
             AgentCommand::GitDeployBuild(req) => serialize_wire_git_deploy_build(req, serializer),
+            AgentCommand::StreamGitDeployBuild(req) => {
+                serialize_wire_stream_git_deploy_build(req, serializer)
+            }
             AgentCommand::GitDeployRollback(req) => {
                 serialize_wire_git_deploy_rollback(req, serializer)
             }
@@ -403,6 +414,26 @@ impl TunnelFrame {
         manifest.validate()?;
         Ok(manifest)
     }
+
+    /// Encodes a validated [`StreamOutputChunk`] into a `StreamData` tunnel frame on `stream_id`.
+    pub fn encode_stream_chunk(
+        stream_id: u64,
+        chunk: &StreamOutputChunk,
+    ) -> Result<Self, DomainError> {
+        chunk.validate()?;
+        let mut frame = Self::encode_json(FrameKind::StreamData, chunk)?;
+        frame.stream_id = stream_id;
+        Ok(frame)
+    }
+
+    /// Decodes and validates a [`StreamOutputChunk`] from a `StreamData` tunnel frame.
+    pub fn decode_stream_chunk(&self) -> Result<StreamOutputChunk, DomainError> {
+        let payload = self.expect_kind(FrameKind::StreamData)?;
+        let chunk: StreamOutputChunk = serde_json::from_slice(payload)
+            .map_err(|err| DomainError::InvalidFrame(err.to_string()))?;
+        chunk.validate()?;
+        Ok(chunk)
+    }
 }
 
 pub(super) fn validate_agent_command(cmd: &AgentCommand) -> Result<(), DomainError> {
@@ -606,6 +637,26 @@ pub(super) fn validate_agent_command(cmd: &AgentCommand) -> Result<(), DomainErr
         AgentCommand::DbQuery(r) => return r.validate(),
         AgentCommand::DbDumpPrepare(r) => return r.validate(),
         AgentCommand::DbDumpReadChunk(r) => return r.validate(),
+        AgentCommand::GitDeployTeardown(r) => return r.validate(),
+        AgentCommand::IssueNginxTlsCert(r) => return r.validate(),
+        AgentCommand::StreamGitDeployBuild(r) => return r.validate(),
+        AgentCommand::StreamScriptExecution(r) => return r.validate(),
+        AgentCommand::StreamComposeAction(r) => return r.validate(),
+        AgentCommand::StreamDockerPull(r) => return r.validate(),
+        AgentCommand::StreamDockerLogs {
+            container_id,
+            tail,
+            follow,
+            ..
+        } if !valid_docker_ident(container_id) || *tail > 5000 || (*tail == 0 && !*follow) => {
+            "invalid stream_docker_logs params"
+        }
+        AgentCommand::StreamHostJournal { lines, follow, .. }
+            if *lines > 1000 || (*lines == 0 && !*follow) =>
+        {
+            "invalid stream_host_journal lines (0..=1000)"
+        }
+        AgentCommand::StreamAptUpgrade(r) => return r.validate(),
         AgentCommand::ShipLogArchives { s3_uri } => {
             crate::s3::parse_s3_uri_parts(s3_uri, false).map_err(bad_in)?;
             return Ok(());

@@ -15,14 +15,19 @@ use common::{
 };
 use secrecy::{ExposeSecret, SecretString};
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::{Child, Command};
+use tokio::process::Command;
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 use crate::config::docker_compose::verify_existing_ancestors_symlink_free_labeled;
 use crate::config::git_deploy::{
-    GIT_DEPLOY_KILL_GRACE, GIT_DEPLOY_PGID_POLL_INTERVAL, GIT_DEPLOY_PIPE_DRAIN_GRACE,
-    GIT_SAFE_LC_ALL, GIT_SAFE_PATH_UNIX, GitDeployConfig,
+    GIT_DEPLOY_KILL_GRACE, GIT_DEPLOY_PIPE_DRAIN_GRACE, GIT_SAFE_LC_ALL, GIT_SAFE_PATH_UNIX,
+    GitDeployConfig,
+};
+use crate::process_guard::{
+    ChildPgidDropGuard, StreamEmitter, child_pgid, reap_child_process_group_with_grace,
+    run_prepared_streaming_command,
 };
 
 const MIN_LITERAL_SECRET_LEN: usize = 4;
@@ -144,16 +149,71 @@ pub(crate) fn read_regular_file_bounded(
     })
 }
 
-/// Runs a shell-free command with `.env_clear()`, `process_group(0)`, bounded pipes, and `SIGTERM -> 3s -> SIGKILL` reap.
-pub(crate) async fn run_command_bounded(
+/// Execution context shared across bounded/streaming Git-to-Deploy subprocesses.
+pub(crate) struct DeployRunCtx<'a> {
+    pub(crate) cfg: &'a GitDeployConfig,
+    pub(crate) docker_sock_path: Option<&'a Path>,
+    pub(crate) stream: Option<(&'a StreamEmitter, &'a CancellationToken)>,
+}
+
+/// Runs a shell-free command either in buffered mode (`stream == None`) or live-streaming scrubbed chunks
+/// via `process_guard::run_prepared_streaming_command` (`stream == Some(...)`).
+pub(crate) async fn run_command_maybe_stream(
     program: &str,
     args: &[String],
     cwd: &Path,
     extra_env: &[(String, Zeroizing<String>)],
     timeout: Duration,
+    ctx: DeployRunCtx<'_>,
+) -> Result<SubprocessOut, Box<AgentResponse>> {
+    let Some((emitter, cancel)) = ctx.stream else {
+        return run_command_bounded(
+            program,
+            args,
+            cwd,
+            extra_env,
+            timeout,
+            ctx.cfg,
+            ctx.docker_sock_path,
+        )
+        .await;
+    };
+
+    let cmd =
+        build_hardened_deploy_command(program, args, cwd, extra_env, ctx.cfg, ctx.docker_sock_path);
+    let out = run_prepared_streaming_command(
+        cmd,
+        program,
+        timeout,
+        MAX_DEPLOY_BUILD_LOG_BYTES,
+        emitter,
+        cancel,
+    )
+    .await
+    .map_err(|err| {
+        let (code, message) = err.into_error_pair();
+        Box::new(AgentResponse::Error { code, message })
+    })?;
+
+    out.check_abort(&format!("'{program}'"), timeout)?;
+
+    Ok(SubprocessOut {
+        exit_code: out.exit_code,
+        success: out.success,
+        stdout: out.captured_output,
+        stderr: String::new(),
+        truncated: out.captured_truncated,
+    })
+}
+
+fn build_hardened_deploy_command(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    extra_env: &[(String, Zeroizing<String>)],
     cfg: &GitDeployConfig,
     docker_sock_path: Option<&Path>,
-) -> Result<SubprocessOut, Box<AgentResponse>> {
+) -> Command {
     let mut cmd = Command::new(program);
     cmd.args(args)
         .current_dir(cwd)
@@ -188,6 +248,21 @@ pub(crate) async fn run_command_bounded(
     for (k, v) in extra_env {
         cmd.env(k, v.as_str());
     }
+    cmd
+}
+
+/// Runs a shell-free command with `.env_clear()`, `process_group(0)`, bounded pipes, and `SIGTERM -> 3s -> SIGKILL` reap.
+pub(crate) async fn run_command_bounded(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    extra_env: &[(String, Zeroizing<String>)],
+    timeout: Duration,
+    cfg: &GitDeployConfig,
+    docker_sock_path: Option<&Path>,
+) -> Result<SubprocessOut, Box<AgentResponse>> {
+    let mut cmd =
+        build_hardened_deploy_command(program, args, cwd, extra_env, cfg, docker_sock_path);
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -200,20 +275,28 @@ pub(crate) async fn run_command_bounded(
         Err(err) => return Err(internal_err(format!("failed spawning '{program}': {err}"))),
     };
 
+    let pgid = child_pgid(&child);
+    let mut pgid_guard = ChildPgidDropGuard::new(pgid);
     let mut out_task = tokio::spawn(read_capped_pipe(child.stdout.take()));
     let mut err_task = tokio::spawn(read_capped_pipe(child.stderr.take()));
 
     let status = match tokio::time::timeout(timeout, child.wait()).await {
-        Ok(Ok(st)) => st,
+        Ok(Ok(st)) => {
+            pgid_guard.disarm();
+            st
+        }
         Ok(Err(err)) => {
             out_task.abort();
             err_task.abort();
+            reap_child_process_group_with_grace(&mut child, pgid, GIT_DEPLOY_KILL_GRACE).await;
+            pgid_guard.disarm();
             return Err(internal_err(format!(
                 "waiting for '{program}' failed: {err}"
             )));
         }
         Err(_) => {
-            terminate_process_group_and_reap(&mut child).await;
+            reap_child_process_group_with_grace(&mut child, pgid, GIT_DEPLOY_KILL_GRACE).await;
+            pgid_guard.disarm();
             let _out = await_pipe_bounded(&mut out_task).await;
             let _err = await_pipe_bounded(&mut err_task).await;
             return Err(Box::new(AgentResponse::Error {
@@ -232,60 +315,6 @@ pub(crate) async fn run_command_bounded(
         stderr: String::from_utf8_lossy(&err_bytes).into_owned(),
         truncated: out_trunc || err_trunc,
     })
-}
-
-async fn terminate_process_group_and_reap(child: &mut Child) {
-    #[cfg(unix)]
-    {
-        if let Some(pgid) = child
-            .id()
-            .and_then(|raw| i32::try_from(raw).ok())
-            .and_then(rustix::process::Pid::from_raw)
-        {
-            let deadline = std::time::Instant::now() + GIT_DEPLOY_KILL_GRACE;
-            if let Err(err) =
-                rustix::process::kill_process_group(pgid, rustix::process::Signal::TERM)
-            {
-                tracing::debug!(error = %err, "SIGTERM git deploy process group failed");
-            }
-            let wait_budget = deadline.saturating_duration_since(std::time::Instant::now());
-            let reaped = matches!(
-                tokio::time::timeout(wait_budget, child.wait()).await,
-                Ok(Ok(_))
-            );
-            if reaped {
-                loop {
-                    match rustix::process::test_kill_process_group(pgid) {
-                        Err(rustix::io::Errno::SRCH) => return,
-                        Ok(()) | Err(_) => {
-                            let rem = deadline.saturating_duration_since(std::time::Instant::now());
-                            if rem.is_zero() {
-                                break;
-                            }
-                            tokio::time::sleep(rem.min(GIT_DEPLOY_PGID_POLL_INTERVAL)).await;
-                        }
-                    }
-                }
-            }
-            if let Err(err) =
-                rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL)
-            {
-                tracing::debug!(error = %err, "SIGKILL git deploy process group failed");
-            }
-            if reaped {
-                return;
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = (GIT_DEPLOY_KILL_GRACE, GIT_DEPLOY_PGID_POLL_INTERVAL);
-
-    if let Err(err) = child.kill().await {
-        tracing::debug!(error = %err, "kill timed-out deploy child failed");
-    }
-    if let Err(err) = child.wait().await {
-        tracing::debug!(error = %err, "reap timed-out deploy child failed");
-    }
 }
 
 async fn read_capped_pipe<R: AsyncRead + Unpin>(pipe: Option<R>) -> (Vec<u8>, bool) {

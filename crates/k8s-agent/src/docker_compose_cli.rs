@@ -24,10 +24,9 @@ use common::{
 };
 use secrecy::ExposeSecret;
 use serde_json::{Map, Value};
-use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::sync::Semaphore;
-use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -46,10 +45,15 @@ use crate::docker_ops::{
 use crate::docker_volume_policy::{
     NamedVolumeVerifyMode, resolve_compose_volume_names, verify_named_volumes_with_docker_ops,
 };
+use crate::process_guard::{
+    ChildPgidDropGuard, StreamEmitter, child_pgid, reap_child_process_group,
+    run_prepared_streaming_command,
+};
 
 const MIN_LITERAL_SECRET_LEN: usize = 4;
 
 /// Bounded shell-free `docker compose` v2 runner for edge nodes.
+#[derive(Clone)]
 pub struct DockerComposeRunner {
     cfg: DockerComposeAgentConfig,
     docker: Option<Arc<DockerOps>>,
@@ -85,6 +89,42 @@ impl DockerComposeRunner {
 
     /// Executes a validated `ComposeStackActionRequest` strictly inside `<stacks_dir>/<stack_name>/`.
     pub async fn execute(&self, req: ComposeStackActionRequest) -> AgentResponse {
+        self.execute_inner(req, None).await
+    }
+
+    /// Streaming variant of [`execute`]: emits live scrubbed `docker compose` chunks and finishes with `Done`/`Error`.
+    pub async fn execute_stream(
+        &self,
+        req: ComposeStackActionRequest,
+        emitter: &StreamEmitter,
+        cancel: &CancellationToken,
+    ) {
+        match self.execute_inner(req, Some((emitter, cancel))).await {
+            AgentResponse::ComposeStackResult(res) => {
+                emitter
+                    .finish_done(res.exit_code, serde_json::to_value(&res).ok())
+                    .await;
+            }
+            AgentResponse::Error { code, message } if !cancel.is_cancelled() => {
+                emitter.finish_error(code, message).await;
+            }
+            AgentResponse::Error { .. } => emitter.finish_done(-1, None).await,
+            other => {
+                emitter
+                    .finish_error(
+                        ErrorCode::InternalError,
+                        format!("unexpected compose response: {other:?}"),
+                    )
+                    .await;
+            }
+        }
+    }
+
+    async fn execute_inner(
+        &self,
+        req: ComposeStackActionRequest,
+        stream: Option<(&StreamEmitter, &CancellationToken)>,
+    ) -> AgentResponse {
         let started = Instant::now();
         if let Err(err) = req.validate() {
             return AgentResponse::Error {
@@ -127,18 +167,23 @@ impl DockerComposeRunner {
             }
         }
 
-        // Strict deadlock-free lock ordering: per-stack tokio::Mutex -> global compose_sem.
+        // Strict deadlock-free lock ordering: per-stack tokio::Mutex -> global compose_sem (cancel-safe).
         let stack_lock = match self.acquire_stack_lock_handle(&req.stack_name) {
             Ok(lock) => lock,
             Err(resp) => return *resp,
         };
-        let _stack_guard = stack_lock.lock_owned().await;
-        let Ok(_sem_permit) = Arc::clone(&self.compose_sem).acquire_owned().await else {
-            return AgentResponse::Error {
-                code: ErrorCode::InternalError,
-                message: "docker compose semaphore closed".to_owned(),
+        let (_stack_guard, _sem_permit) =
+            match crate::process_guard::acquire_lock_and_permit_cancel_safe(
+                stack_lock,
+                &self.compose_sem,
+                stream.map(|(_, c)| c),
+                "docker compose",
+            )
+            .await
+            {
+                Ok(pair) => pair,
+                Err((code, message)) => return AgentResponse::Error { code, message },
             };
-        };
 
         let stacks_dir = self.cfg.stacks_dir.clone();
         let allowed_roots = self.allowed_volume_roots.clone();
@@ -200,6 +245,23 @@ impl DockerComposeRunner {
 
         let docker_bin = self.docker_program().to_owned();
         let args = build_compose_args(&req, &prepared.stack_dir, &prepared.compose_file);
+        let scrubbed_em =
+            stream.map(|(em, _)| em.with_secret_literals(prepared.env_literal_secrets.clone()));
+        let active_stream = match (scrubbed_em.as_ref(), stream) {
+            (Some(em), Some((_, cancel))) => {
+                if let Err(err) = em
+                    .emit_phase(
+                        "compose",
+                        format!("Running docker compose {:?}", req.action),
+                    )
+                    .await
+                {
+                    tracing::debug!(?err, "compose phase emit dropped");
+                }
+                Some((em, cancel))
+            }
+            _ => None,
+        };
         let run_res = run_compose_subprocess(
             &self.cfg,
             &docker_bin,
@@ -207,6 +269,7 @@ impl DockerComposeRunner {
             &prepared.stack_dir,
             &prepared.docker_config_dir,
             &self.docker_sock_path,
+            active_stream,
         )
         .await;
 
@@ -953,25 +1016,6 @@ struct SubprocessOutput {
     truncated: bool,
 }
 
-struct TaskAbortGuard<T>(Option<JoinHandle<T>>);
-
-impl<T> TaskAbortGuard<T> {
-    async fn join(&mut self) -> Option<T> {
-        match self.0.take() {
-            Some(handle) => handle.await.ok(),
-            None => None,
-        }
-    }
-}
-
-impl<T> Drop for TaskAbortGuard<T> {
-    fn drop(&mut self) {
-        if let Some(handle) = self.0.take() {
-            handle.abort();
-        }
-    }
-}
-
 async fn run_compose_subprocess(
     cfg: &DockerComposeAgentConfig,
     docker_bin: &str,
@@ -979,6 +1023,7 @@ async fn run_compose_subprocess(
     working_dir: &Path,
     docker_config_dir: &TempDockerConfigDir,
     docker_sock_path: &Path,
+    stream: Option<(&StreamEmitter, &CancellationToken)>,
 ) -> Result<SubprocessOutput, Box<AgentResponse>> {
     let mut cmd = Command::new(docker_bin);
     cmd.args(args)
@@ -996,6 +1041,7 @@ async fn run_compose_subprocess(
 
     #[cfg(unix)]
     {
+        cmd.process_group(0);
         cmd.env("PATH", COMPOSE_SAFE_PATH_UNIX);
         if !docker_sock_path.as_os_str().is_empty() {
             cmd.env(
@@ -1008,6 +1054,30 @@ async fn run_compose_subprocess(
     {
         let _ = docker_sock_path;
         cmd.env("SYSTEMROOT", &cfg.windows_system_root);
+    }
+
+    if let Some((emitter, cancel)) = stream {
+        let out = run_prepared_streaming_command(
+            cmd,
+            docker_bin,
+            cfg.timeout,
+            MAX_COMPOSE_DEPLOY_LOG_BYTES,
+            emitter,
+            cancel,
+        )
+        .await
+        .map_err(|e| {
+            let (code, message) = e.into_error_pair();
+            Box::new(AgentResponse::Error { code, message })
+        })?;
+        out.check_abort("docker compose", cfg.timeout)?;
+        return Ok(SubprocessOutput {
+            exit_code: out.exit_code,
+            success: out.success,
+            stdout: out.captured_output,
+            stderr: String::new(),
+            truncated: out.captured_truncated,
+        });
     }
 
     let mut child = match cmd.spawn() {
@@ -1028,76 +1098,53 @@ async fn run_compose_subprocess(
         }
     };
 
-    let mut out_task = TaskAbortGuard(Some(tokio::spawn(read_capped_pipe(child.stdout.take()))));
-    let mut err_task = TaskAbortGuard(Some(tokio::spawn(read_capped_pipe(child.stderr.take()))));
+    let pgid = child_pgid(&child);
+    let mut pgid_guard = ChildPgidDropGuard::new(pgid);
+    let out_task = tokio::spawn(crate::process_guard::read_capped_pipe_bytes(
+        child.stdout.take(),
+        MAX_COMPOSE_DEPLOY_LOG_BYTES,
+    ));
+    let err_task = tokio::spawn(crate::process_guard::read_capped_pipe_bytes(
+        child.stderr.take(),
+        MAX_COMPOSE_DEPLOY_LOG_BYTES,
+    ));
 
-    let waited = tokio::time::timeout(cfg.timeout, async {
-        let exit = child.wait().await?;
-        let (out_bytes, out_trunc) = out_task.join().await.unwrap_or_default();
-        let (err_bytes, err_trunc) = err_task.join().await.unwrap_or_default();
-        Ok::<_, io::Error>((exit, out_bytes, out_trunc, err_bytes, err_trunc))
-    })
-    .await;
-
-    let (exit, out_bytes, out_trunc, err_bytes, err_trunc) = match waited {
-        Ok(Ok(res)) => res,
-        Ok(Err(err)) => {
-            return Err(Box::new(AgentResponse::Error {
-                code: ErrorCode::InternalError,
-                message: InStreamRedactor::redact_str(&format!(
-                    "docker compose wait failed: {err}"
-                )),
-            }));
+    let status = match tokio::time::timeout(cfg.timeout, child.wait()).await {
+        Ok(Ok(st)) => {
+            pgid_guard.disarm();
+            st
         }
-        Err(_) => {
-            drop((out_task, err_task));
-            if let Err(err) = child.kill().await {
-                tracing::debug!(error = %err, "kill timed-out docker compose child failed");
-            }
-            if let Err(err) = child.wait().await {
-                tracing::debug!(error = %err, "reap timed-out docker compose child failed");
-            }
-            return Err(Box::new(AgentResponse::Error {
-                code: ErrorCode::UpstreamTimeout,
-                message: format!("docker compose timed out after {}s", cfg.timeout.as_secs()),
-            }));
+        err_or_timeout => {
+            out_task.abort();
+            err_task.abort();
+            reap_child_process_group(&mut child, pgid).await;
+            pgid_guard.disarm();
+            let (code, message) = match err_or_timeout {
+                Ok(Err(err)) => (
+                    ErrorCode::InternalError,
+                    InStreamRedactor::redact_str(&format!("docker compose wait failed: {err}")),
+                ),
+                _ => (
+                    ErrorCode::UpstreamTimeout,
+                    format!("docker compose timed out after {}s", cfg.timeout.as_secs()),
+                ),
+            };
+            return Err(Box::new(AgentResponse::Error { code, message }));
         }
     };
+    let grace = crate::config::child_env::PIPE_DRAIN_BOUNDED_GRACE;
+    let (out_bytes, out_trunc) =
+        crate::process_guard::drain_pipe_task_bounded(out_task, grace).await;
+    let (err_bytes, err_trunc) =
+        crate::process_guard::drain_pipe_task_bounded(err_task, grace).await;
 
     Ok(SubprocessOutput {
-        exit_code: exit.code().unwrap_or(-1),
-        success: exit.success(),
+        exit_code: status.code().unwrap_or(-1),
+        success: status.success(),
         stdout: String::from_utf8_lossy(&out_bytes).into_owned(),
         stderr: String::from_utf8_lossy(&err_bytes).into_owned(),
         truncated: out_trunc || err_trunc,
     })
-}
-
-async fn read_capped_pipe<R: AsyncRead + Unpin>(pipe: Option<R>) -> (Vec<u8>, bool) {
-    let Some(mut reader) = pipe else {
-        return (Vec::new(), false);
-    };
-    let cap = MAX_COMPOSE_DEPLOY_LOG_BYTES;
-    let mut buf = Vec::with_capacity(4096);
-    {
-        let mut limited = (&mut reader).take(cap as u64 + 1);
-        if let Err(err) = limited.read_to_end(&mut buf).await {
-            tracing::debug!(error = %err, "compose command pipe read failed");
-        }
-    }
-    let truncated = buf.len() > cap;
-    if truncated {
-        buf.truncate(cap);
-        // Drain remaining output in fixed 8 KiB scratch buffer so `docker compose` never hits SIGPIPE.
-        let mut discard = [0u8; 8192];
-        loop {
-            match reader.read(&mut discard).await {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
-    }
-    (buf, truncated)
 }
 
 /// Extracts every `.env` value with `len >= 4` (stripping inline `# comments` on both quoted and unquoted lines)

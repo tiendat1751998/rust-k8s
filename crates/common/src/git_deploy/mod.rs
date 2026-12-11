@@ -12,19 +12,32 @@ use serde::ser::{SerializeSeq, SerializeStruct};
 use serde::{Deserialize, Serialize, Serializer};
 use uuid::Uuid;
 
-use crate::docker_stacks::{EphemeralRegistryAuth, validate_ephemeral_registry_auth};
+use crate::docker_stacks::{
+    EphemeralRegistryAuth, is_valid_docker_name, validate_container_target_path,
+    validate_ephemeral_registry_auth, validate_safe_bind_source,
+};
 use crate::error::DomainError;
+use crate::sysops::{validate_nginx_server_name, validate_nginx_vhost_name};
 use crate::tunnel::MAX_TUNNEL_FRAME_BYTES;
 
 pub(crate) use wire::{
     serialize_wire_git_deploy_build, serialize_wire_git_deploy_rollback,
-    serialize_wire_git_fetch_manifest,
+    serialize_wire_git_fetch_manifest, serialize_wire_stream_git_deploy_build,
 };
 
 pub const MAX_DEPLOY_BUILD_LOG_BYTES: usize = 262_144;
 pub const MAX_DEPLOY_ENV_VARS: usize = 128;
 pub const MAX_DEPLOY_BUILD_ARGS: usize = 64;
 pub const MAX_DEPLOY_MANIFEST_BYTES: usize = 262_144;
+pub const MAX_DEPLOY_VOLUME_BINDINGS: usize = 32;
+pub const DEFAULT_DEPLOY_HEALTHCHECK_PATH: &str = "/healthz";
+pub const DEFAULT_DEPLOY_HEALTHCHECK_TIMEOUT_SECS: u16 = 15;
+pub const MIN_DEPLOY_HEALTHCHECK_TIMEOUT_SECS: u16 = 1;
+pub const MAX_DEPLOY_HEALTHCHECK_TIMEOUT_SECS: u16 = 120;
+pub const MIN_DEPLOY_MEMORY_MB: u32 = 64;
+pub const MAX_DEPLOY_MEMORY_MB: u32 = 65_536;
+pub const MIN_DEPLOY_CPU_MILLICORES: u32 = 100;
+pub const MAX_DEPLOY_CPU_MILLICORES: u32 = 64_000;
 pub const DEPLOY_IMAGE_PREFIX: &str = "k8sagents-app-";
 pub const DEPLOY_DIR_MODE: u32 = 0o700;
 pub const DEPLOY_SECRET_FILE_MODE: u32 = 0o600;
@@ -93,6 +106,146 @@ pub enum DeployTriggerKind {
     Manual,
     Webhook,
     Rollback,
+}
+
+/// Candidate container readiness probe strategy for zero-downtime blue-green swaps.
+/// Defaults to `Tcp` so legacy Dockerfile apps without `/healthz` remain backward-compatible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthcheckKind {
+    Http,
+    #[default]
+    Tcp,
+    Container,
+}
+
+impl HealthcheckKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::Tcp => "tcp",
+            Self::Container => "container",
+        }
+    }
+}
+
+impl fmt::Display for HealthcheckKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for HealthcheckKind {
+    type Err = DomainError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "http" => Ok(Self::Http),
+            "tcp" => Ok(Self::Tcp),
+            "container" => Ok(Self::Container),
+            other => Err(bad_in(format!("invalid healthcheck kind '{other}'"))),
+        }
+    }
+}
+
+/// Active/candidate slot discriminator for Nginx-fronted blue-green deployments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeploySlot {
+    Blue,
+    Green,
+}
+
+impl DeploySlot {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Blue => "blue",
+            Self::Green => "green",
+        }
+    }
+
+    pub const fn opposite(self) -> Self {
+        match self {
+            Self::Blue => Self::Green,
+            Self::Green => Self::Blue,
+        }
+    }
+}
+
+impl fmt::Display for DeploySlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for DeploySlot {
+    type Err = DomainError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "blue" => Ok(Self::Blue),
+            "green" => Ok(Self::Green),
+            other => Err(bad_in(format!("invalid deploy slot '{other}'"))),
+        }
+    }
+}
+
+fn default_healthcheck_path() -> String {
+    DEFAULT_DEPLOY_HEALTHCHECK_PATH.to_owned()
+}
+
+const fn default_healthcheck_timeout_secs() -> u16 {
+    DEFAULT_DEPLOY_HEALTHCHECK_TIMEOUT_SECS
+}
+
+/// Validates a relative HTTP readiness probe path (`/` prefix, `<= 256` bytes, printable ASCII excl. `#` & `\`, no `..`).
+pub fn validate_healthcheck_path(path: &str) -> Result<(), DomainError> {
+    if path.is_empty()
+        || path.len() > 256
+        || !path.starts_with('/')
+        || path.contains("..")
+        || path.contains('\\')
+        || !path
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'#' | b'\\'))
+    {
+        return Err(bad_in(format!("invalid healthcheck_path '{path}'")));
+    }
+    Ok(())
+}
+
+/// Volume or host bind-mount entry attached to a Dockerfile deploy container.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeployVolumeBinding {
+    pub source: String,
+    pub target: String,
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+impl DeployVolumeBinding {
+    /// Returns `true` when `source` looks like a host filesystem path rather than a named Docker volume.
+    pub fn is_bind_mount(&self) -> bool {
+        self.source.starts_with('/')
+            || self.source.starts_with('.')
+            || self.source.starts_with('~')
+            || self.source.contains('/')
+            || self.source.contains('\\')
+    }
+
+    pub fn validate(&self) -> Result<(), DomainError> {
+        validate_container_target_path(&self.target).map_err(bad_in)?;
+        if self.is_bind_mount() {
+            validate_safe_bind_source(&self.source).map_err(bad_in)?;
+        } else if !is_valid_docker_name(&self.source) {
+            return Err(bad_in(format!(
+                "invalid named volume source '{}'",
+                self.source
+            )));
+        }
+        Ok(())
+    }
 }
 
 fn bad_in(msg: impl Into<String>) -> DomainError {
@@ -414,6 +567,30 @@ pub struct GitDeployBuildRequest {
     pub registries: Vec<EphemeralRegistryAuth>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u32>,
+    #[serde(default)]
+    pub healthcheck_kind: HealthcheckKind,
+    #[serde(default = "default_healthcheck_path")]
+    pub healthcheck_path: String,
+    #[serde(default = "default_healthcheck_timeout_secs")]
+    pub healthcheck_timeout_secs: u16,
+    #[serde(default)]
+    pub nginx_auto_proxy: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_domain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_slot: Option<DeploySlot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_upstream_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_millicores: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docker_network: Option<String>,
+    #[serde(default)]
+    pub volume_bindings: Vec<DeployVolumeBinding>,
+    #[serde(default)]
+    pub allow_existing_volumes: bool,
 }
 
 fn is_sensitive_build_arg_key(key: &str) -> bool {
@@ -507,7 +684,82 @@ impl GitDeployBuildRequest {
             self.deploy_username.as_deref(),
             self.deploy_token.as_ref(),
             self.timeout_secs,
-        )
+        )?;
+        validate_healthcheck_path(&self.healthcheck_path)?;
+        if !(MIN_DEPLOY_HEALTHCHECK_TIMEOUT_SECS..=MAX_DEPLOY_HEALTHCHECK_TIMEOUT_SECS)
+            .contains(&self.healthcheck_timeout_secs)
+        {
+            return Err(bad_in(format!(
+                "healthcheck_timeout_secs must be within {MIN_DEPLOY_HEALTHCHECK_TIMEOUT_SECS}..={MAX_DEPLOY_HEALTHCHECK_TIMEOUT_SECS}"
+            )));
+        }
+        if let Some(ref domain) = self.public_domain {
+            validate_nginx_server_name(domain)?;
+        }
+        if self.nginx_auto_proxy {
+            if self.public_domain.is_none() {
+                return Err(bad_in("nginx_auto_proxy=true requires public_domain"));
+            }
+            if self.build_kind == DeployBuildKind::Dockerfile && self.target_port.is_none() {
+                return Err(bad_in(
+                    "nginx_auto_proxy=true on dockerfile deploy requires target_port",
+                ));
+            }
+        }
+        if self.active_upstream_port == Some(0) {
+            return Err(bad_in("active_upstream_port must be 1..=65535"));
+        }
+        if let Some(mem) = self.memory_mb
+            && !(MIN_DEPLOY_MEMORY_MB..=MAX_DEPLOY_MEMORY_MB).contains(&mem)
+        {
+            return Err(bad_in(format!(
+                "memory_mb must be within {MIN_DEPLOY_MEMORY_MB}..={MAX_DEPLOY_MEMORY_MB}"
+            )));
+        }
+        if let Some(cpu) = self.cpu_millicores
+            && !(MIN_DEPLOY_CPU_MILLICORES..=MAX_DEPLOY_CPU_MILLICORES).contains(&cpu)
+        {
+            return Err(bad_in(format!(
+                "cpu_millicores must be within {MIN_DEPLOY_CPU_MILLICORES}..={MAX_DEPLOY_CPU_MILLICORES}"
+            )));
+        }
+        if let Some(ref net) = self.docker_network {
+            if net.is_empty()
+                || net.len() > 128
+                || net != net.trim()
+                || net.chars().any(|c| c.is_control() || c.is_whitespace())
+            {
+                return Err(bad_in(format!(
+                    "docker_network '{net}' must not be empty or contain whitespace/control chars"
+                )));
+            }
+            let lower = net.to_ascii_lowercase();
+            if lower == "host"
+                || lower.starts_with("host:")
+                || lower.starts_with("container:")
+                || lower.starts_with("ns:")
+                || lower.starts_with("service:")
+            {
+                return Err(bad_in(format!("docker_network '{net}' is forbidden")));
+            }
+            if !matches!(lower.as_str(), "bridge" | "none") && !is_valid_docker_name(net) {
+                return Err(bad_in(format!("invalid docker_network '{net}'")));
+            }
+        }
+        if self.volume_bindings.len() > MAX_DEPLOY_VOLUME_BINDINGS {
+            return Err(bad_in(format!(
+                "volume_bindings exceeds maximum {MAX_DEPLOY_VOLUME_BINDINGS}"
+            )));
+        }
+        for binding in &self.volume_bindings {
+            binding.validate()?;
+            if binding.is_bind_mount() && !self.allow_bind_mounts {
+                return Err(bad_in(
+                    "volume_bindings bind mount requires explicit allow_bind_mounts=true",
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -528,6 +780,12 @@ pub struct GitDeployRollbackRequest {
     pub host_port: Option<u16>,
     #[serde(default)]
     pub allow_privileged_ports: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub nginx_auto_proxy: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_domain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_slot: Option<DeploySlot>,
 }
 
 impl GitDeployRollbackRequest {
@@ -541,6 +799,21 @@ impl GitDeployRollbackRequest {
             return Err(bad_in(format!(
                 "host_port {hp} (< 1024) requires explicit allow_privileged_ports=true"
             )));
+        }
+        if let Some(ref domain) = self.public_domain {
+            validate_nginx_server_name(domain)?;
+        }
+        if self.nginx_auto_proxy {
+            if self.public_domain.is_none() {
+                return Err(bad_in(
+                    "rollback nginx_auto_proxy=true requires public_domain",
+                ));
+            }
+            if self.target_port.is_none() {
+                return Err(bad_in(
+                    "rollback nginx_auto_proxy=true requires target_port",
+                ));
+            }
         }
         Ok(())
     }
@@ -605,6 +878,12 @@ pub struct GitDeployOutcome {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_message: Option<String>,
     pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_slot: Option<DeploySlot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_upstream_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nginx_vhost_filename: Option<String>,
 }
 
 impl GitDeployOutcome {
@@ -628,6 +907,52 @@ impl GitDeployOutcome {
             && (msg.len() > 4096 || msg.contains('\0'))
         {
             return Err(bad_in("invalid error_message"));
+        }
+        if self.active_upstream_port == Some(0) {
+            return Err(bad_in("active_upstream_port must be 1..=65535"));
+        }
+        if let Some(ref vhost) = self.nginx_vhost_filename {
+            validate_nginx_vhost_name(vhost)?;
+        }
+        check_response_frame_bound(self)
+    }
+}
+
+/// Request payload for `AgentCommand::GitDeployTeardown` removing app containers/stack and managed Nginx vhost.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GitDeployTeardownRequest {
+    pub app_slug: String,
+    pub build_kind: DeployBuildKind,
+    #[serde(default)]
+    pub remove_nginx_vhost: bool,
+}
+
+impl GitDeployTeardownRequest {
+    pub fn validate(&self) -> Result<(), DomainError> {
+        validate_deploy_slug(&self.app_slug)
+    }
+}
+
+/// Result returned by `AgentCommand::GitDeployTeardown`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GitDeployTeardownResult {
+    pub removed_containers: u32,
+    pub removed_nginx_vhost: bool,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+impl GitDeployTeardownResult {
+    pub fn validate(&self) -> Result<(), DomainError> {
+        if self.warnings.len() > 64
+            || self
+                .warnings
+                .iter()
+                .any(|w| w.len() > 2048 || w.contains('\0'))
+        {
+            return Err(bad_in("invalid warnings in GitDeployTeardownResult"));
         }
         check_response_frame_bound(self)
     }
@@ -729,6 +1054,18 @@ mod tests {
                 deploy_token: None,
                 registries: Vec::new(),
                 timeout_secs: None,
+                healthcheck_kind: HealthcheckKind::Http,
+                healthcheck_path: DEFAULT_DEPLOY_HEALTHCHECK_PATH.to_owned(),
+                healthcheck_timeout_secs: DEFAULT_DEPLOY_HEALTHCHECK_TIMEOUT_SECS,
+                nginx_auto_proxy: false,
+                public_domain: None,
+                active_slot: None,
+                active_upstream_port: None,
+                memory_mb: None,
+                cpu_millicores: None,
+                docker_network: None,
+                volume_bindings: Vec::new(),
+                allow_existing_volumes: false,
             }
         };
         assert!(

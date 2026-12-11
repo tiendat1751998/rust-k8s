@@ -10,6 +10,12 @@ use tokio_tungstenite::tungstenite::http::Uri;
 
 /// Master SysOps opt-in defaults strictly fail-closed (`false`).
 pub const DEFAULT_ENABLE_SYSOPS: bool = false;
+/// Certbot TLS certificate issuance opt-in defaults strictly fail-closed (`false`), independent of `AGENT_ENABLE_SYSOPS`.
+pub const DEFAULT_ALLOW_CERTBOT: bool = false;
+/// Default timeout for Certbot ACME issuance/renewal (`180s`).
+pub const DEFAULT_CERTBOT_TIMEOUT_SECS: u64 = 180;
+/// Default Let's Encrypt live certificate directory.
+pub const DEFAULT_CERTBOT_LIVE_DIR: &str = "/etc/letsencrypt/live";
 
 /// Default `/etc/cron.d` directory for managed cron files (`k8sagents-<slug>`).
 pub const DEFAULT_SYSOPS_CRON_D_DIR: &str = "/etc/cron.d";
@@ -33,6 +39,8 @@ pub const DEFAULT_SYSOPS_APT_TIMEOUT_SECS: u64 = 180;
 pub const NGINX_TEST_STEP_TIMEOUT: Duration = Duration::from_secs(15);
 /// Per-step cap for `systemctl reload nginx` (`15s`).
 pub const NGINX_RELOAD_STEP_TIMEOUT: Duration = Duration::from_secs(15);
+/// Bounded DNS lookup timeout (`3s`) when verifying Nginx `proxy_pass` / `upstream server` hostnames against SSRF.
+pub const NGINX_DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
 /// Timeout passed via `-o DPkg::Lock::Timeout=15` to `apt-get`.
 pub const DPKG_LOCK_TIMEOUT_ARG: &str = "DPkg::Lock::Timeout=15";
 
@@ -57,6 +65,8 @@ const MIN_NGINX_TIMEOUT_SECS: u64 = 1;
 const MAX_NGINX_TIMEOUT_SECS: u64 = 120;
 const MIN_APT_TIMEOUT_SECS: u64 = 10;
 const MAX_APT_TIMEOUT_SECS: u64 = 1800;
+const MIN_CERTBOT_TIMEOUT_SECS: u64 = 10;
+const MAX_CERTBOT_TIMEOUT_SECS: u64 = 600;
 
 #[cfg(windows)]
 const DEFAULT_WINDOWS_SYSTEM_ROOT: &str = r"C:\Windows";
@@ -83,6 +93,7 @@ pub struct SysOpsAgentConfig {
     pub allow_apt: bool,
     pub allow_cron: bool,
     pub allow_nginx: bool,
+    pub allow_certbot: bool,
     pub cron_d_dir: PathBuf,
     pub crontab_path: PathBuf,
     pub nginx_dir: PathBuf,
@@ -92,10 +103,15 @@ pub struct SysOpsAgentConfig {
     pub fast_timeout: Duration,
     pub nginx_timeout: Duration,
     pub apt_timeout: Duration,
+    pub certbot_timeout: Duration,
     #[cfg(windows)]
     pub windows_system_root: PathBuf,
     #[cfg(any(test, feature = "test-support"))]
     pub bin_overrides: SysOpsBinOverrides,
+    #[cfg(any(test, feature = "test-support"))]
+    pub certbot_bin_override: Option<String>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub certbot_live_dir_override: Option<PathBuf>,
 }
 
 impl SysOpsAgentConfig {
@@ -107,6 +123,7 @@ impl SysOpsAgentConfig {
             || self.allow_apt
             || self.allow_cron
             || self.allow_nginx
+            || self.allow_certbot
     }
 }
 
@@ -144,6 +161,11 @@ pub(crate) fn parse_sysops_config(
         map.remove("AGENT_SYSOPS_ALLOW_NGINX"),
         enabled,
         "AGENT_SYSOPS_ALLOW_NGINX",
+    )?;
+    let allow_certbot = parse_bool_default(
+        map.remove("AGENT_ALLOW_CERTBOT"),
+        DEFAULT_ALLOW_CERTBOT,
+        "AGENT_ALLOW_CERTBOT",
     )?;
 
     let cron_d_dir = parse_abs_path(
@@ -219,6 +241,13 @@ pub(crate) fn parse_sysops_config(
         MAX_APT_TIMEOUT_SECS,
         "AGENT_SYSOPS_APT_TIMEOUT_SECS",
     )?;
+    let certbot_timeout = parse_secs_range(
+        map.remove("AGENT_SYSOPS_CERTBOT_TIMEOUT_SECS"),
+        DEFAULT_CERTBOT_TIMEOUT_SECS,
+        MIN_CERTBOT_TIMEOUT_SECS,
+        MAX_CERTBOT_TIMEOUT_SECS,
+        "AGENT_SYSOPS_CERTBOT_TIMEOUT_SECS",
+    )?;
 
     #[cfg(windows)]
     let windows_system_root = map
@@ -252,6 +281,25 @@ pub(crate) fn parse_sysops_config(
         )?,
     };
 
+    #[cfg(any(test, feature = "test-support"))]
+    let certbot_bin_override = parse_optional_bin(
+        map.remove("AGENT_SYSOPS_CERTBOT_BIN"),
+        "AGENT_SYSOPS_CERTBOT_BIN",
+    )?;
+    #[cfg(any(test, feature = "test-support"))]
+    let certbot_live_dir_override = map
+        .remove("AGENT_SYSOPS_CERTBOT_LIVE_DIR")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(|raw| {
+            parse_abs_path(
+                Some(raw),
+                DEFAULT_CERTBOT_LIVE_DIR,
+                "AGENT_SYSOPS_CERTBOT_LIVE_DIR",
+            )
+        })
+        .transpose()?;
+
     Ok(SysOpsAgentConfig {
         enabled,
         allow_signal,
@@ -259,6 +307,7 @@ pub(crate) fn parse_sysops_config(
         allow_apt,
         allow_cron,
         allow_nginx,
+        allow_certbot,
         cron_d_dir,
         crontab_path,
         nginx_dir,
@@ -268,10 +317,15 @@ pub(crate) fn parse_sysops_config(
         fast_timeout,
         nginx_timeout,
         apt_timeout,
+        certbot_timeout,
         #[cfg(windows)]
         windows_system_root,
         #[cfg(any(test, feature = "test-support"))]
         bin_overrides,
+        #[cfg(any(test, feature = "test-support"))]
+        certbot_bin_override,
+        #[cfg(any(test, feature = "test-support"))]
+        certbot_live_dir_override,
     })
 }
 

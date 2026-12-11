@@ -5,6 +5,7 @@
 pub mod firewall;
 pub mod nginx;
 pub mod nginx_validate;
+pub mod nginx_wizard;
 pub mod packages;
 pub mod process;
 pub mod schedules;
@@ -52,9 +53,16 @@ pub use nginx::{
     validate_nginx_vhost_for_layout, validate_nginx_vhost_name,
 };
 pub use nginx_validate::{
-    ALLOWED_NGINX_CERT_CANONICAL_ROOTS, ALLOWED_NGINX_CERT_INSPECT_ROOTS, ALLOWED_NGINX_KEY_ROOTS,
-    ALLOWED_NGINX_LOG_ROOT, MAX_NGINX_AST_DEPTH, is_confined_nginx_posix_path,
-    validate_nginx_vhost_content,
+    ALLOWED_NGINX_CERT_CANONICAL_ROOTS, ALLOWED_NGINX_CERT_INSPECT_ROOTS,
+    ALLOWED_NGINX_KEY_CANONICAL_ROOTS, ALLOWED_NGINX_KEY_ROOTS, ALLOWED_NGINX_LOG_ROOT,
+    MAX_NGINX_AST_DEPTH, MAX_NGINX_LIMIT_REQ_ZONES, is_confined_nginx_posix_path,
+    validate_nginx_vhost_content, validate_proxy_host_and_port, validate_proxy_ip_and_port,
+};
+pub use nginx_wizard::{
+    DEFAULT_NGINX_CLIENT_MAX_BODY_SIZE_MB, IssueNginxTlsCertRequest, IssueNginxTlsCertResult,
+    MAX_NGINX_CLIENT_MAX_BODY_SIZE_MB, MAX_NGINX_RATE_LIMIT_RPS, MAX_NGINX_SERVER_NAMES,
+    MIN_NGINX_CLIENT_MAX_BODY_SIZE_MB, MIN_NGINX_RATE_LIMIT_RPS, NginxReverseProxySpec,
+    validate_certbot_email, validate_nginx_server_name, validate_rfc_fqdn,
 };
 pub use packages::{
     AptUpgradeMode, HostPackageUpdateDto, HostPackagesOpResult, HostPackagesSnapshot,

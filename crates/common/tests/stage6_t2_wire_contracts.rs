@@ -7,22 +7,22 @@ use common::{
     AgentCommand, AgentResponse, AgentTokenRotatedAck, BackupManifestInfo, BackupRunId,
     ComposeActionKind, ComposeDeployStatus, ComposeStackActionResult, CreateContainerResult,
     DbConnectionStatus, DbDumpChunkResult, DbDumpDestination, DbDumpPreparedResult, DbEngine,
-    DbInspectSnapshot, DbQueryOutput, DeployReleaseStatus, DeployRuntimeEnvSecret,
+    DbInspectSnapshot, DbQueryOutput, DeployReleaseStatus, DeployRuntimeEnvSecret, DeploySlot,
     DockerContainerInspect, DockerContainerSummary, DockerImageDto, DockerNetworkDto,
     DockerPruneReport, DockerStackInspectReport, DockerVolumeDto, ErrorCode, FirewallBackend,
-    FirewallRuleMutated, GitDeployOutcome, GitDeployRollbackRequest, GitManifestFetchedResult,
-    HostBaselineSnapshot, HostDeepTelemetrySnapshot, HostDirListing, HostDiskInfo, HostFileChunk,
-    HostFileWriteResult, HostFileWriteStaged, HostFirewallSnapshot, HostInspectInfo,
-    HostListeningPortDto, HostNginxSnapshot, HostNginxVhostApplied, HostNginxVhostContent,
-    HostNginxVhostDeleted, HostPackagesOpResult, HostPackagesSnapshot, HostProcessInfo,
-    HostProcessSignal, HostProcessSignaled, HostSchedulesSnapshot, HostScriptOutcome,
-    K8sApiProxyResponse, K8sClusterDiscoverySnapshot, K8sNodeHealthSnapshot,
-    K8sNodeRemediationResult, K8sRemediationAction, ListeningProto, LogArchiveCodec,
-    LogArchiveManifestFrame, LogBatchItem, LogHistogramBucket, LogLevel, LogSourceInfoDto,
-    ManagedCronJobDto, NginxConfigTestFailed, NginxRevisionChangeKind, NginxVhostLayout,
-    PgReplicationSnapshot, PromotePgStandbyResult, RecreateContainerResult, RpcRequest,
-    RpcResponse, ScriptTargetStatus, SwarmNodeSummary, SwarmServiceInspect, SwarmServiceSummary,
-    SystemdUnitsSnapshot, TunnelFrame,
+    FirewallRuleMutated, GitDeployOutcome, GitDeployRollbackRequest, GitDeployTeardownResult,
+    GitManifestFetchedResult, HostBaselineSnapshot, HostDeepTelemetrySnapshot, HostDirListing,
+    HostDiskInfo, HostFileChunk, HostFileWriteResult, HostFileWriteStaged, HostFirewallSnapshot,
+    HostInspectInfo, HostListeningPortDto, HostNginxSnapshot, HostNginxVhostApplied,
+    HostNginxVhostContent, HostNginxVhostDeleted, HostPackagesOpResult, HostPackagesSnapshot,
+    HostProcessInfo, HostProcessSignal, HostProcessSignaled, HostSchedulesSnapshot,
+    HostScriptOutcome, IssueNginxTlsCertResult, K8sApiProxyResponse, K8sClusterDiscoverySnapshot,
+    K8sNodeHealthSnapshot, K8sNodeRemediationResult, K8sRemediationAction, ListeningProto,
+    LogArchiveCodec, LogArchiveManifestFrame, LogBatchItem, LogHistogramBucket, LogLevel,
+    LogSourceInfoDto, ManagedCronJobDto, NginxConfigTestFailed, NginxRevisionChangeKind,
+    NginxVhostLayout, PgReplicationSnapshot, PromotePgStandbyResult, RecreateContainerResult,
+    RpcRequest, RpcResponse, ScriptTargetStatus, SwarmNodeSummary, SwarmServiceInspect,
+    SwarmServiceSummary, SystemdUnitsSnapshot, TunnelFrame,
 };
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value;
@@ -101,6 +101,8 @@ fn agent_response_variant_name(resp: &AgentResponse) -> &'static str {
         AgentResponse::DbQueryResult(_) => "db_query_result",
         AgentResponse::DbDumpPrepared(_) => "db_dump_prepared",
         AgentResponse::DbDumpChunk(_) => "db_dump_chunk",
+        AgentResponse::GitDeployTeardown(_) => "git_deploy_teardown",
+        AgentResponse::IssueNginxTlsCert(_) => "issue_nginx_tls_cert",
         AgentResponse::Error { .. } => "error",
     }
 }
@@ -650,6 +652,9 @@ fn all_agent_response_samples() -> Vec<AgentResponse> {
             truncated: false,
             error_message: None,
             duration_ms: 100,
+            active_slot: Some(DeploySlot::Blue),
+            active_upstream_port: Some(41001),
+            nginx_vhost_filename: Some("k8sagents-app-billing-api.conf".to_owned()),
         }),
         AgentResponse::GitManifestFetched(GitManifestFetchedResult {
             slug: "billing-api".to_owned(),
@@ -708,6 +713,18 @@ fn all_agent_response_samples() -> Vec<AgentResponse> {
             total_bytes: 2,
             eof: true,
         }),
+        AgentResponse::GitDeployTeardown(GitDeployTeardownResult {
+            removed_containers: 2,
+            removed_nginx_vhost: true,
+            warnings: Vec::new(),
+        }),
+        AgentResponse::IssueNginxTlsCert(IssueNginxTlsCertResult {
+            domain: "app.example.com".to_owned(),
+            cert_path: "/etc/letsencrypt/live/app.example.com/fullchain.pem".to_owned(),
+            key_path: "/etc/letsencrypt/live/app.example.com/privkey.pem".to_owned(),
+            output: "ok".to_owned(),
+            renewed: true,
+        }),
         AgentResponse::Error {
             code: ErrorCode::InternalError,
             message: "synthetic error".to_owned(),
@@ -748,7 +765,7 @@ fn exhaustive_agent_response_wire_roundtrip_covers_every_variant() {
 
     assert_eq!(
         seen.len(),
-        66,
+        68,
         "update all_agent_response_samples() whenever an AgentResponse variant is added"
     );
 }
@@ -817,6 +834,9 @@ fn a3_git_deploy_rollback_enforces_and_roundtrips_allow_privileged_ports() {
         target_port: Some(80),
         host_port: Some(80),
         allow_privileged_ports: false,
+        nginx_auto_proxy: false,
+        public_domain: None,
+        active_slot: None,
     };
     let err = denied.validate().unwrap_err();
     assert_eq!(err.error_code(), ErrorCode::InvalidInput);
@@ -837,6 +857,9 @@ fn a3_git_deploy_rollback_enforces_and_roundtrips_allow_privileged_ports() {
         target_port: Some(443),
         host_port: Some(443),
         allow_privileged_ports: true,
+        nginx_auto_proxy: false,
+        public_domain: None,
+        active_slot: None,
     };
     allowed.validate().unwrap();
 

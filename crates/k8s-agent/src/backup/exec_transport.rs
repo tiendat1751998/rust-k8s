@@ -493,7 +493,7 @@ fn spawn_host_streaming_exec(
         // Capture initial PGID BEFORE `child.wait()` so a `stdout_task` timeout after child exit
         // still reaps surviving grandchildren in `-initial_pgid`.
         let initial_pgid = crate::pty_session::child_pgid(&child);
-        let mut pgid_guard = crate::pty_session::ChildPgidDropGuard::from_pgid(initial_pgid);
+        let mut pgid_guard = crate::pty_session::ChildPgidDropGuard::new(initial_pgid);
         let stdout_task = AbortOnDrop::new(tokio::spawn(pump_host_stdout(stdout_pipe, tx_out)));
         let stderr_task = AbortOnDrop::new(tokio::spawn(read_bounded_stderr(stderr_pipe)));
         let mut stdin_task = stdin_rx.zip(stdin_pipe).map(|(mut rx, mut pipe)| {

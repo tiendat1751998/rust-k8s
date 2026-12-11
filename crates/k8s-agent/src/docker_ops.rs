@@ -9,15 +9,18 @@ use std::time::Duration;
 
 use common::{
     AgentResponse, ContainerLiveStatsDto, CreateContainerRequest, DockerStackSpec,
-    EphemeralRegistryAuth, ErrorCode, InStreamRedactor, RecreateContainerRequest, TunnelFrame,
+    EphemeralRegistryAuth, ErrorCode, InStreamRedactor, PullDockerImageRequest,
+    RecreateContainerRequest, TunnelFrame,
 };
 #[cfg(any(unix, test, feature = "test-support"))]
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::backup::BackupExecError;
 use crate::dispatcher::StreamRegistry;
+use crate::process_guard::StreamEmitter;
 
 /// Default Docker container exec idle timeout (`600s` / 10 minutes), matching control-plane WS idle limit.
 pub const DEFAULT_EXEC_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
@@ -270,6 +273,65 @@ impl DockerOps {
         }
         let _unused = (container_id, tail_lines);
         runtime_unavailable()
+    }
+
+    pub async fn stream_container_logs(
+        &self,
+        container_id: &str,
+        tail: u32,
+        timestamps: bool,
+        follow: bool,
+        emitter: &StreamEmitter,
+        cancel: &CancellationToken,
+    ) {
+        #[cfg(any(unix, test, feature = "test-support"))]
+        if let Some(docker) = &self.client {
+            unix::stream_container_logs(
+                docker,
+                container_id,
+                tail,
+                timestamps,
+                follow,
+                emitter,
+                cancel,
+            )
+            .await;
+            return;
+        }
+        let _ = (container_id, tail, timestamps, follow, cancel);
+        emitter
+            .finish_error(
+                ErrorCode::AgentUnreachable,
+                "RUNTIME_UNAVAILABLE: Docker daemon is not available on this host",
+            )
+            .await;
+    }
+
+    pub async fn stream_pull_docker_image(
+        &self,
+        req: PullDockerImageRequest,
+        emitter: &StreamEmitter,
+        cancel: &CancellationToken,
+    ) {
+        #[cfg(any(unix, test, feature = "test-support"))]
+        if let Some(docker) = &self.client {
+            crate::docker_images::stream_pull_docker_image(
+                docker,
+                &self.op_sem,
+                req,
+                emitter,
+                cancel,
+            )
+            .await;
+            return;
+        }
+        let _ = (req, cancel);
+        emitter
+            .finish_error(
+                ErrorCode::AgentUnreachable,
+                "RUNTIME_UNAVAILABLE: Docker daemon is not available on this host",
+            )
+            .await;
     }
 
     pub async fn create_container(

@@ -378,6 +378,146 @@ pub(super) async fn read_container_logs(
     }
 }
 
+/// Streams live scrubbed Docker container logs (`bollard::Docker::logs` with `follow`) over a bounded `StreamEmitter`.
+pub(super) async fn stream_container_logs(
+    docker: &Docker,
+    container_id: &str,
+    tail: u32,
+    timestamps: bool,
+    follow: bool,
+    emitter: &crate::process_guard::StreamEmitter,
+    cancel: &tokio_util::sync::CancellationToken,
+) {
+    use crate::config::child_env::{
+        STREAM_DOCKER_LOGS_ONESHOT_TIMEOUT, STREAM_FOLLOW_MAX_DURATION,
+    };
+    use crate::config::{STREAM_COALESCE_FLUSH_BYTES, STREAM_COALESCE_INTERVAL};
+
+    let clamped_tail = if follow {
+        tail.min(5000)
+    } else {
+        tail.clamp(1, 5000)
+    };
+    let opts = Some(LogsOptions::<String> {
+        follow,
+        stdout: true,
+        stderr: true,
+        timestamps,
+        tail: clamped_tail.to_string(),
+        ..Default::default()
+    });
+    let mut stream = docker.logs(container_id, opts);
+    let mut stdout_redactor = InStreamRedactor::new();
+    let mut stderr_redactor = InStreamRedactor::new();
+    let mut pending_out = String::new();
+    let mut pending_err = String::new();
+    let mut flush_timer = tokio::time::interval(STREAM_COALESCE_INTERVAL);
+    flush_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    flush_timer.tick().await;
+
+    let max_dur = if follow {
+        STREAM_FOLLOW_MAX_DURATION
+    } else {
+        STREAM_DOCKER_LOGS_ONESHOT_TIMEOUT
+    };
+    let deadline = tokio::time::sleep(max_dur);
+    tokio::pin!(deadline);
+
+    loop {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                emitter.finish_done(-1, None).await;
+                return;
+            }
+            () = &mut deadline => {
+                emitter
+                    .finish_error(
+                        ErrorCode::UpstreamTimeout,
+                        format!("container log stream timed out after {}s", max_dur.as_secs()),
+                    )
+                    .await;
+                return;
+            }
+            maybe_item = stream.next() => {
+                let Some(item) = maybe_item else {
+                    break;
+                };
+                match item {
+                    Ok(LogOutput::StdOut { message } | LogOutput::Console { message }) => {
+                        let red = stdout_redactor.redact_chunk(&message);
+                        pending_out.push_str(&String::from_utf8_lossy(&red));
+                        if pending_out.len() >= STREAM_COALESCE_FLUSH_BYTES {
+                            let chunk = std::mem::take(&mut pending_out);
+                            if emitter.emit_scrubbed_log(common::StreamFd::Stdout, &chunk).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    Ok(LogOutput::StdErr { message }) => {
+                        let red = stderr_redactor.redact_chunk(&message);
+                        pending_err.push_str(&String::from_utf8_lossy(&red));
+                        if pending_err.len() >= STREAM_COALESCE_FLUSH_BYTES {
+                            let chunk = std::mem::take(&mut pending_err);
+                            if emitter.emit_scrubbed_log(common::StreamFd::Stderr, &chunk).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    Ok(LogOutput::StdIn { .. }) => {}
+                    Err(err) => {
+                        if let AgentResponse::Error { code, message } = map_bollard_err("stream_container_logs", err) {
+                            emitter.finish_error(code, message).await;
+                        }
+                        return;
+                    }
+                }
+            }
+            _ = flush_timer.tick(), if !pending_out.is_empty() || !pending_err.is_empty() => {
+                if !pending_out.is_empty() {
+                    let chunk = std::mem::take(&mut pending_out);
+                    if emitter.emit_scrubbed_log(common::StreamFd::Stdout, &chunk).await.is_err() {
+                        return;
+                    }
+                }
+                if !pending_err.is_empty() {
+                    let chunk = std::mem::take(&mut pending_err);
+                    if emitter.emit_scrubbed_log(common::StreamFd::Stderr, &chunk).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    let out_tail = stdout_redactor.finish();
+    if !out_tail.is_empty() {
+        pending_out.push_str(&String::from_utf8_lossy(&out_tail));
+    }
+    if !pending_out.is_empty()
+        && emitter
+            .emit_scrubbed_log(common::StreamFd::Stdout, &pending_out)
+            .await
+            .is_err()
+    {
+        return;
+    }
+    let err_tail = stderr_redactor.finish();
+    if !err_tail.is_empty() {
+        pending_err.push_str(&String::from_utf8_lossy(&err_tail));
+    }
+    if !pending_err.is_empty()
+        && emitter
+            .emit_scrubbed_log(common::StreamFd::Stderr, &pending_err)
+            .await
+            .is_err()
+    {
+        return;
+    }
+
+    emitter.finish_done(0, None).await;
+}
+
 fn push_scrubbed_log_line(
     lines: &mut Vec<String>,
     total_bytes: &mut usize,
@@ -633,7 +773,15 @@ pub(super) async fn exec_container(
         tracing::debug!(error = %err, "initial docker resize_exec failed");
     }
 
-    let (mut rx, cancel) = streams.register(stream_id, 128);
+    let (mut rx, cancel, gen_id) = match streams.try_register(stream_id, 128) {
+        Ok(reg) => reg,
+        Err(code) => {
+            return AgentResponse::Error {
+                code,
+                message: format!("stream_id {stream_id} is already active"),
+            };
+        }
+    };
     let reg = streams.clone();
     let exec_id = created.id;
     let (mut output, mut input) = started;
@@ -716,7 +864,7 @@ pub(super) async fn exec_container(
             .unwrap_or(0);
         send_terminal_exit(stream_id, exit_code, &outbound).await;
         send_stream_close(stream_id, &outbound).await;
-        reg.remove(stream_id);
+        reg.remove_generation(stream_id, gen_id);
     });
 
     AgentResponse::StreamOpened { stream_id }

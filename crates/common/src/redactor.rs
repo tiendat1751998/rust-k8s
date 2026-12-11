@@ -183,7 +183,8 @@ impl InStreamRedactor {
             match match_trigger_at(work, trig_idx) {
                 Match::None => scan_pos = trig_idx + 1,
                 Match::Hold(raw) => {
-                    if self.try_hold(work, emit_pos, raw, eof, out) {
+                    let hold_at = raw.min(holdback_tail(work, emit_pos, tail_floor, scan_end));
+                    if self.try_hold(work, emit_pos, hold_at, eof, out) {
                         return;
                     }
                     scan_pos = trig_idx + 1;
@@ -201,7 +202,8 @@ impl InStreamRedactor {
                     open,
                     cont,
                 } => {
-                    if open && self.try_hold(work, emit_pos, hold, eof, out) {
+                    let hold_at = hold.min(holdback_tail(work, emit_pos, tail_floor, scan_end));
+                    if open && self.try_hold(work, emit_pos, hold_at, eof, out) {
                         return;
                     }
                     out.extend_from_slice(&work[emit_pos..start]);
@@ -393,9 +395,13 @@ fn scan_unquoted_secret(buf: &[u8], hold: usize, val_start: usize) -> Match {
 fn find_next_trigger(buf: &[u8], from: usize, end: usize) -> Option<usize> {
     let s = &buf[from..end];
     let mut best = memchr3(b'=', b':', b'-', s);
-    for h in [memchr2(b'B', b'b', s), memchr3(b'e', b'A', b'g', s)]
-        .into_iter()
-        .flatten()
+    for h in [
+        memchr2(b'B', b'b', s),
+        memchr3(b'e', b'A', b'g', s),
+        memchr2(b'k', b's', s),
+    ]
+    .into_iter()
+    .flatten()
     {
         best = Some(best.map_or(h, |b| b.min(h)));
     }
@@ -409,7 +415,9 @@ fn match_trigger_at(buf: &[u8], idx: usize) -> Match {
         b'B' | b'b' => match_bearer(buf, idx),
         b'e' => match_jwt(buf, idx),
         b'A' => match_aws_key(buf, idx),
-        b'g' => match_github_token(buf, idx),
+        b'g' => match_g_token(buf, idx),
+        b'k' => match_k8sa_token(buf, idx),
+        b's' => match_sk_token(buf, idx),
         b'=' => match_kv_secret(buf, idx),
         _ => Match::None,
     }
@@ -647,18 +655,28 @@ fn match_aws_key(buf: &[u8], idx: usize) -> Match {
     }
 }
 
-fn match_github_token(buf: &[u8], idx: usize) -> Match {
+const G_TOKEN_PREFIXES: &[&[u8]] = &[
+    b"ghp_",
+    b"gho_",
+    b"ghs_",
+    b"ghu_",
+    b"github_pat_",
+    b"glpat-",
+];
+
+fn match_g_token(buf: &[u8], idx: usize) -> Match {
     if idx > 0 && buf[idx - 1].is_ascii_alphanumeric() {
         return Match::None;
     }
     let rem = &buf[idx..];
-    let prefix_len = if rem.starts_with(b"ghp_") {
-        4
-    } else if rem.starts_with(b"github_pat_") {
-        11
-    } else {
-        let hold = (rem.len() < 4 && b"ghp_".starts_with(rem))
-            || (rem.len() < 11 && b"github_pat_".starts_with(rem));
+    let Some(prefix_len) = G_TOKEN_PREFIXES
+        .iter()
+        .find(|p| rem.starts_with(p))
+        .map(|p| p.len())
+    else {
+        let hold = G_TOKEN_PREFIXES
+            .iter()
+            .any(|p| rem.len() < p.len() && p.starts_with(rem));
         return hold_if(hold, idx);
     };
     if rem.len() == prefix_len {
@@ -668,6 +686,58 @@ fn match_github_token(buf: &[u8], idx: usize) -> Match {
         return Match::None;
     }
     scan_unquoted_secret(buf, idx, idx)
+}
+
+fn match_k8sa_token(buf: &[u8], idx: usize) -> Match {
+    if idx > 0 && buf[idx - 1].is_ascii_alphanumeric() {
+        return Match::None;
+    }
+    let rem = &buf[idx..];
+    let pfx = b"k8sa_";
+    if rem.len() < pfx.len() {
+        return hold_if(pfx.starts_with(rem), idx);
+    }
+    if !rem.starts_with(pfx) {
+        return Match::None;
+    }
+    if rem.len() == pfx.len() {
+        return Match::Hold(idx);
+    }
+    if is_token_delim(buf[idx + pfx.len()]) {
+        return Match::None;
+    }
+    scan_unquoted_secret(buf, idx, idx)
+}
+
+fn match_sk_token(buf: &[u8], idx: usize) -> Match {
+    if idx > 0 && (buf[idx - 1].is_ascii_alphanumeric() || matches!(buf[idx - 1], b'_' | b'-')) {
+        return Match::None;
+    }
+    let rem = &buf[idx..];
+    let pfx = b"sk-";
+    if rem.len() < pfx.len() {
+        return hold_if(pfx.starts_with(rem), idx);
+    }
+    if !rem.starts_with(pfx) {
+        return Match::None;
+    }
+    let end = scan_while(buf, idx + pfx.len(), |b| !is_token_delim(b));
+    let body_len = end - (idx + pfx.len());
+    let open = end == buf.len();
+    // Require >= 12 non-delimiter chars after `sk-` (covers OpenAI/Anthropic/Stripe keys without false positives on short flags).
+    if open && body_len < 12 {
+        return Match::Hold(idx);
+    }
+    if body_len < 12 {
+        return Match::None;
+    }
+    Match::Sub {
+        hold: idx,
+        start: idx,
+        end,
+        open,
+        cont: open.then_some(ContState::UnquotedSecret),
+    }
 }
 
 fn match_kv_secret(buf: &[u8], eq_idx: usize) -> Match {
@@ -740,11 +810,18 @@ fn holdback_tail(buf: &[u8], pos: usize, floor: usize, utf8_end: usize) -> usize
         let aws_ok = cand.len() < 4
             && (b"AKIA".starts_with(cand) || b"ASIA".starts_with(cand))
             && prev_byte.is_none_or(|b| !b.is_ascii_alphanumeric());
-        let gh_ok = ((cand.len() < 4 && b"ghp_".starts_with(cand))
-            || (cand.len() < 11 && b"github_pat_".starts_with(cand)))
+        let gh_ok = G_TOKEN_PREFIXES
+            .iter()
+            .any(|p| cand.len() < p.len() && p.starts_with(cand))
             && prev_byte.is_none_or(|b| !b.is_ascii_alphanumeric());
+        let k8sa_ok = cand.len() < 5
+            && b"k8sa_".starts_with(cand)
+            && prev_byte.is_none_or(|b| !b.is_ascii_alphanumeric());
+        let sk_ok = cand.len() < 3
+            && b"sk-".starts_with(cand)
+            && prev_byte.is_none_or(|b| !b.is_ascii_alphanumeric() && !matches!(b, b'_' | b'-'));
         let pem_ok = cand.len() < PEM_BEGIN_PREFIX.len() && PEM_BEGIN_PREFIX.starts_with(cand);
-        if jwt_ok || aws_ok || gh_ok || pem_ok {
+        if jwt_ok || aws_ok || gh_ok || k8sa_ok || sk_ok || pem_ok {
             hold = hold.min(start + p);
         }
     }

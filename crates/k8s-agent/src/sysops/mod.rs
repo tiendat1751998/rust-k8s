@@ -1,7 +1,9 @@
 //! Stage 5 M2 Linux System Ops facade (`HostSysOpsService`) and shell-free bounded subprocess runner.
 
+pub mod certbot;
 pub mod firewall;
 pub mod nginx;
+pub mod nginx_dns;
 pub mod nginx_parse;
 pub mod packages;
 pub mod process;
@@ -16,15 +18,16 @@ use std::time::Duration;
 use common::{
     AddFirewallRuleRequest, AgentResponse, ApplyHostNginxVhostRequest, DeleteFirewallRuleRequest,
     DeleteHostNginxVhostRequest, DeleteManagedCronJobRequest, ErrorCode, InStreamRedactor,
-    InspectHostFirewallRequest, InspectHostNginxRequest, ListHostPackagesRequest,
-    ListHostSchedulesRequest, MAX_SYSOPS_OUTPUT_BYTES, ReadHostNginxVhostRequest,
-    RefreshAptIndexRequest, SignalHostProcessRequest, UpgradeHostPackagesRequest,
-    UpsertManagedCronJobRequest,
+    InspectHostFirewallRequest, InspectHostNginxRequest, IssueNginxTlsCertRequest,
+    ListHostPackagesRequest, ListHostSchedulesRequest, MAX_SYSOPS_OUTPUT_BYTES,
+    ReadHostNginxVhostRequest, RefreshAptIndexRequest, SignalHostProcessRequest,
+    UpgradeHostPackagesRequest, UpsertManagedCronJobRequest,
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 #[cfg(any(test, feature = "test-support"))]
 pub use crate::config::SysOpsBinOverrides;
@@ -32,10 +35,12 @@ use crate::config::sysops::SYSOPS_SAFE_LC_ALL;
 #[cfg(unix)]
 use crate::config::sysops::SYSOPS_SAFE_PATH_UNIX;
 use crate::config::{AgentConfig, SysOpsAgentConfig};
+use crate::process_guard::StreamEmitter;
 
 const MAX_ERR_DETAIL_BYTES: usize = 1024;
 
 /// Cohesive edge-agent SysOps service coordinating feature gates and per-subsystem concurrency locks.
+#[derive(Clone)]
 pub struct HostSysOpsService {
     pub(crate) cfg: SysOpsAgentConfig,
     pub(crate) proc_root: PathBuf,
@@ -60,6 +65,12 @@ impl HostSysOpsService {
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_bin_overrides(&mut self, overrides: SysOpsBinOverrides) {
         self.cfg.bin_overrides = overrides;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_certbot_override(&mut self, bin: Option<String>, live_dir: Option<PathBuf>) {
+        self.cfg.certbot_bin_override = bin;
+        self.cfg.certbot_live_dir_override = live_dir;
     }
 
     pub async fn signal_process(&self, req: SignalHostProcessRequest) -> AgentResponse {
@@ -111,6 +122,25 @@ impl HostSysOpsService {
         packages::upgrade_host_packages(&self.cfg, &self.apt_sem, req).await
     }
 
+    pub async fn upgrade_packages_stream(
+        &self,
+        req: UpgradeHostPackagesRequest,
+        emitter: &StreamEmitter,
+        cancel: &CancellationToken,
+    ) {
+        if !self.cfg.allow_apt {
+            emitter
+                .finish_error(
+                    ErrorCode::Forbidden,
+                    "host sysops `apt packages` is disabled (AGENT_ENABLE_SYSOPS is false)",
+                )
+                .await;
+            return;
+        }
+        packages::upgrade_host_packages_stream(&self.cfg, &self.apt_sem, req, emitter, cancel)
+            .await;
+    }
+
     pub async fn list_schedules(&self, _req: ListHostSchedulesRequest) -> AgentResponse {
         if !self.cfg.allow_cron {
             return disabled_err("schedules");
@@ -158,6 +188,13 @@ impl HostSysOpsService {
             return disabled_err("nginx");
         }
         nginx::delete_host_nginx_vhost(&self.cfg, &self.nginx_sem, req).await
+    }
+
+    pub async fn issue_nginx_tls_cert(&self, req: IssueNginxTlsCertRequest) -> AgentResponse {
+        if !self.cfg.allow_nginx {
+            return disabled_err("nginx");
+        }
+        certbot::issue_nginx_tls_cert(&self.cfg, &self.nginx_sem, req).await
     }
 }
 
@@ -322,7 +359,7 @@ pub(crate) async fn run_sysops_command(
     })
 }
 
-async fn read_capped_pipe<R: AsyncRead + Unpin>(pipe: Option<R>) -> (Vec<u8>, bool) {
+pub(super) async fn read_capped_pipe<R: AsyncRead + Unpin>(pipe: Option<R>) -> (Vec<u8>, bool) {
     let Some(mut reader) = pipe else {
         return (Vec::new(), false);
     };

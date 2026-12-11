@@ -12,15 +12,17 @@ use common::{
     validate_relative_repo_path, validate_resolved_addrs,
 };
 use secrecy::{ExposeSecret, SecretString};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::config::git_deploy::{DEFAULT_GIT_BIN, GIT_DEPLOY_DNS_TIMEOUT, GitDeployConfig};
 use crate::docker_ops::truncate_utf8_bytes;
+use crate::process_guard::StreamEmitter;
 
 use super::process::{
-    combine_logs, ensure_dir_0700_no_symlink, internal_err, io_err, run_command_bounded,
-    scrub_deploy_text,
+    DeployRunCtx, combine_logs, ensure_dir_0700_no_symlink, internal_err, io_err,
+    run_command_bounded, run_command_maybe_stream, scrub_deploy_text,
 };
 
 /// Ephemeral `0700` clone directory cleaned up asynchronously on normal completion and via `Drop` on panic/cancel.
@@ -206,6 +208,7 @@ pub(crate) struct CloneRepoOpts<'a> {
     pub(crate) deploy_token: Option<&'a SecretString>,
     pub(crate) deadline: Instant,
     pub(crate) secrets: &'a [String],
+    pub(crate) stream: Option<(&'a StreamEmitter, &'a CancellationToken)>,
 }
 
 pub(crate) fn remaining_before_deadline(
@@ -235,6 +238,7 @@ pub(crate) async fn clone_repo_hardened(
         deploy_token,
         deadline,
         secrets,
+        stream,
     } = opts;
     let target = validate_git_repo_url(cfg, repo_url).await?;
 
@@ -293,14 +297,17 @@ pub(crate) async fn clone_repo_hardened(
     );
     let git_bin = git_program(cfg);
     let clone_budget = remaining_before_deadline(deadline, "git clone")?;
-    let clone_out = run_command_bounded(
+    let clone_out = run_command_maybe_stream(
         git_bin,
         &args,
         clone_parent.path(),
         &extra_env,
         clone_budget,
-        cfg,
-        None,
+        DeployRunCtx {
+            cfg,
+            docker_sock_path: None,
+            stream,
+        },
     )
     .await?;
 
@@ -338,14 +345,17 @@ pub(crate) async fn clone_repo_hardened(
             allow_local_file,
         );
         let co_budget = remaining_before_deadline(deadline, "git checkout")?;
-        let co_out = run_command_bounded(
+        let co_out = run_command_maybe_stream(
             git_bin,
             &co_args,
             clone_parent.path(),
             &co_env,
             co_budget,
-            cfg,
-            None,
+            DeployRunCtx {
+                cfg,
+                docker_sock_path: None,
+                stream,
+            },
         )
         .await?;
         if !co_out.success {

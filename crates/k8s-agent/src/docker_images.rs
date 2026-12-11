@@ -10,14 +10,19 @@ use bollard::image::{
     CreateImageOptions, ListImagesOptions, PruneImagesOptions, RemoveImageOptions,
 };
 use chrono::DateTime;
-use common::{AgentResponse, DockerImageDto, DockerPruneReport, EphemeralRegistryAuth, ErrorCode};
+use common::{
+    AgentResponse, DockerImageDto, DockerPruneReport, EphemeralRegistryAuth, ErrorCode,
+    PullDockerImageRequest, StreamFd,
+};
 use futures_util::StreamExt;
 use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
 
 pub use crate::docker_ops::extract_image_registry_host;
 use crate::docker_ops::unix::{DOCKER_TIMEOUT, map_bollard_err, timeout_err};
 use crate::docker_ops::{validate_registry_auth, validate_registry_ssrf};
 use crate::docker_resources::{compact_docker_repo_tags, pack_docker_list_within_frame};
+use crate::process_guard::StreamEmitter;
 
 pub const DOCKER_PULL_TIMEOUT: Duration = Duration::from_secs(240);
 const MAX_PULL_PROGRESS_CHUNKS: usize = 100_000;
@@ -316,6 +321,202 @@ pub(crate) async fn pull_docker_image(
         },
     };
     AgentResponse::DockerImagePulled(dto)
+}
+
+/// Streaming variant of [`pull_docker_image`]: validates SSRF/registry auth, acquires `op_sem`,
+/// streams bollard `create_image` progress & status lines over `emitter`, and finishes with `Done`/`Error`.
+pub(crate) async fn stream_pull_docker_image(
+    docker: &Docker,
+    op_sem: &Arc<Semaphore>,
+    req: PullDockerImageRequest,
+    emitter: &StreamEmitter,
+    cancel: &CancellationToken,
+) {
+    if let Err(err) = req.validate() {
+        emitter
+            .finish_error(err.error_code(), err.to_string())
+            .await;
+        return;
+    }
+    let trimmed = req.image.trim().to_owned();
+    let image_host = match extract_image_registry_host(&trimmed) {
+        Ok(h) => h,
+        Err(message) => {
+            emitter.finish_error(ErrorCode::InvalidInput, message).await;
+            return;
+        }
+    };
+    if let Err(resp) = validate_registry_ssrf(image_host).await {
+        if let AgentResponse::Error { code, message } = *resp {
+            emitter.finish_error(code, message).await;
+        }
+        return;
+    }
+    let mut secret_literals = Vec::new();
+    if let Some(ref reg) = req.registry {
+        if let Err(resp) = validate_registry_auth(reg).await {
+            if let AgentResponse::Error { code, message } = *resp {
+                emitter.finish_error(code, message).await;
+            }
+            return;
+        }
+        if !registry_hosts_match(image_host, &reg.server_address) {
+            emitter
+                .finish_error(
+                    ErrorCode::InvalidInput,
+                    format!(
+                        "registry credential host '{}' does not match image registry '{image_host}'",
+                        reg.server_address
+                    ),
+                )
+                .await;
+            return;
+        }
+        secret_literals.push(reg.secret.as_str().to_owned());
+    }
+
+    let safe_emitter = emitter.with_secret_literals(secret_literals);
+    let _permit = tokio::select! {
+        biased;
+        () = cancel.cancelled() => {
+            safe_emitter.finish_done(-1, None).await;
+            return;
+        }
+        acquired = Arc::clone(op_sem).acquire_owned() => match acquired {
+            Ok(p) => p,
+            Err(_) => {
+                safe_emitter
+                    .finish_error(ErrorCode::InternalError, "docker operation semaphore closed")
+                    .await;
+                return;
+            }
+        }
+    };
+
+    if safe_emitter
+        .emit_phase("pull", format!("Pulling image `{trimmed}`"))
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    let (from_image, tag) = split_image_repo_and_tag(&trimmed);
+    let opts = CreateImageOptions {
+        from_image,
+        tag,
+        ..Default::default()
+    };
+    let creds = req.registry.as_ref().map(to_bollard_credentials);
+    let mut stream = docker.create_image(Some(opts), None, creds);
+    let deadline = tokio::time::sleep(DOCKER_PULL_TIMEOUT);
+    tokio::pin!(deadline);
+
+    let mut chunks: usize = 0;
+    loop {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                safe_emitter.finish_done(-1, None).await;
+                return;
+            }
+            () = &mut deadline => {
+                safe_emitter
+                    .finish_error(ErrorCode::UpstreamTimeout, "docker pull_image timed out")
+                    .await;
+                return;
+            }
+            maybe_item = stream.next() => {
+                let Some(item) = maybe_item else {
+                    break;
+                };
+                chunks += 1;
+                if chunks > MAX_PULL_PROGRESS_CHUNKS {
+                    safe_emitter
+                        .finish_error(
+                            ErrorCode::UpstreamTimeout,
+                            "docker image pull progress stream exceeded limit",
+                        )
+                        .await;
+                    return;
+                }
+                match item {
+                    Ok(info) => {
+                        if let Some(detail) = info.progress_detail
+                            && let Some(cur) = detail.current.and_then(|v| u64::try_from(v).ok())
+                        {
+                            let total = detail.total.and_then(|v| u64::try_from(v).ok());
+                            let label = match (info.id.as_deref(), info.status.as_deref()) {
+                                (Some(id), Some(st)) => format!("{id}: {st}"),
+                                (None, Some(st)) => st.to_owned(),
+                                (Some(id), None) => id.to_owned(),
+                                (None, None) => trimmed.clone(),
+                            };
+                            if safe_emitter.emit_progress(cur, total, label).await.is_err() {
+                                return;
+                            }
+                        } else if let Some(status) = info.status {
+                            let line = match (info.id.as_deref(), info.progress.as_deref()) {
+                                (Some(id), Some(p)) if !p.is_empty() => format!("{id}: {status} {p}\n"),
+                                (Some(id), _) => format!("{id}: {status}\n"),
+                                (None, Some(p)) if !p.is_empty() => format!("{status} {p}\n"),
+                                (None, _) => format!("{status}\n"),
+                            };
+                            if safe_emitter.emit_log(StreamFd::Stdout, &line).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if let AgentResponse::Error { code, message } = map_bollard_err("pull_image", err) {
+                            safe_emitter.finish_error(code, message).await;
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    let inspect_primary = canonical_image_ref(&trimmed);
+    let inspect_res =
+        match tokio::time::timeout(DOCKER_TIMEOUT, docker.inspect_image(&inspect_primary)).await {
+            Ok(Ok(info)) => Some(info),
+            Ok(Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404, ..
+            })) if inspect_primary != trimmed => {
+                match tokio::time::timeout(DOCKER_TIMEOUT, docker.inspect_image(&trimmed)).await {
+                    Ok(Ok(info)) => Some(info),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+    let dto = match inspect_res {
+        Some(info) => {
+            let created_at = info
+                .created
+                .as_deref()
+                .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+                .map(|dt| dt.timestamp())
+                .unwrap_or(0);
+            DockerImageDto {
+                id: info.id.unwrap_or_default(),
+                repo_tags: info.repo_tags.unwrap_or_else(|| vec![inspect_primary]),
+                size_bytes: u64::try_from(info.size.unwrap_or(0).max(0)).unwrap_or(0),
+                created_at,
+            }
+        }
+        None => DockerImageDto {
+            id: String::new(),
+            repo_tags: vec![inspect_primary],
+            size_bytes: 0,
+            created_at: 0,
+        },
+    };
+    safe_emitter
+        .finish_done(0, serde_json::to_value(&dto).ok())
+        .await;
 }
 
 pub(crate) async fn remove_docker_image(

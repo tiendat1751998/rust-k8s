@@ -24,8 +24,9 @@ use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
 use common::{
-    IpCidr, NodeId, P256SigningKey, ValidatedUnitName, WorkspaceId, extract_cert_metadata,
-    parse_enroll_token, parse_node_spiffe_uri, verify_cert_matches_key,
+    DEFAULT_STREAM_STALL_TIMEOUT_SECS, IpCidr, MAX_STREAM_STALL_TIMEOUT_SECS,
+    MIN_STREAM_STALL_TIMEOUT_SECS, NodeId, P256SigningKey, ValidatedUnitName, WorkspaceId,
+    extract_cert_metadata, parse_enroll_token, parse_node_spiffe_uri, verify_cert_matches_key,
 };
 use secrecy::{ExposeSecret, SecretString};
 use tokio_tungstenite::tungstenite::http::Uri;
@@ -47,8 +48,10 @@ use crate::pty_session::DEFAULT_PTY_MAX_DURATION;
 
 pub use aws::{AwsEnvConfig, validate_pod_identity_uri};
 pub use child_env::{
-    CHILD_PGID_REAP_GRACE, CHILD_PGID_REAP_POLL, DEFAULT_SAFE_PATH, MINIMAL_SYSTEMD_ENV_KEYS,
-    SAFE_CHILD_ENV_KEYS, collect_minimal_systemd_env, collect_safe_child_env,
+    CHILD_PGID_REAP_GRACE, CHILD_PGID_REAP_POLL, DEFAULT_PROCESS_GROUP_KILL_GRACE,
+    DEFAULT_SAFE_PATH, MINIMAL_SYSTEMD_ENV_KEYS, SAFE_CHILD_ENV_KEYS, STREAM_COALESCE_FLUSH_BYTES,
+    STREAM_COALESCE_INTERVAL, STREAM_PIPE_DRAIN_KILLED, STREAM_PIPE_DRAIN_NORMAL,
+    collect_minimal_systemd_env, collect_safe_child_env,
 };
 pub use db_ops::{
     DEFAULT_DB_OPS_DUMP_DIR, DEFAULT_DB_OPS_DUMP_TIMEOUT_SECS, DEFAULT_DB_OPS_MAX_CONCURRENCY,
@@ -152,6 +155,7 @@ pub struct AgentConfig {
     pub tunnel_config: TunnelClientConfig,
     pub exec_idle_timeout: Duration,
     pub pty_max_duration: Duration,
+    pub stream_stall_timeout: Duration,
     pub mtls_renew_ratio_pct: u8,
     pub s3_part_size_bytes: usize,
     pub os_page_size: u64,
@@ -330,6 +334,13 @@ impl AgentConfig {
             MAX_PTY_MAX_DURATION_SECS,
             "AGENT_PTY_MAX_DURATION_SECS",
         )?;
+        let stream_stall_timeout = parse_u64_range_secs(
+            map.remove("AGENT_STREAM_STALL_TIMEOUT_SECS"),
+            DEFAULT_STREAM_STALL_TIMEOUT_SECS,
+            MIN_STREAM_STALL_TIMEOUT_SECS,
+            MAX_STREAM_STALL_TIMEOUT_SECS,
+            "AGENT_STREAM_STALL_TIMEOUT_SECS",
+        )?;
         let mtls_renew_ratio_pct = parse_u8_range(
             map.remove("AGENT_MTLS_RENEW_RATIO_PCT"),
             DEFAULT_MTLS_RENEW_RATIO_PCT,
@@ -384,6 +395,7 @@ impl AgentConfig {
             tunnel_config,
             exec_idle_timeout,
             pty_max_duration,
+            stream_stall_timeout,
             mtls_renew_ratio_pct,
             s3_part_size_bytes,
             os_page_size,
@@ -463,6 +475,7 @@ impl fmt::Debug for AgentConfig {
             .field("tunnel_config", &self.tunnel_config)
             .field("exec_idle_timeout", &self.exec_idle_timeout)
             .field("pty_max_duration", &self.pty_max_duration)
+            .field("stream_stall_timeout", &self.stream_stall_timeout)
             .field("mtls_renew_ratio_pct", &self.mtls_renew_ratio_pct)
             .field("s3_part_size_bytes", &self.s3_part_size_bytes)
             .field("os_page_size", &self.os_page_size)

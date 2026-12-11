@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use url::{Host, Url};
 
@@ -10,6 +10,9 @@ use crate::error::DomainError;
 
 /// Maximum block nesting depth accepted in a managed Nginx vhost configuration.
 pub const MAX_NGINX_AST_DEPTH: usize = 8;
+
+/// Maximum top-level `limit_req_zone` shared-memory zones allowed per managed Nginx vhost.
+pub const MAX_NGINX_LIMIT_REQ_ZONES: usize = 4;
 
 /// Allowed lexical root prefixes for `ssl_certificate` directives and certificate inspection.
 pub const ALLOWED_NGINX_CERT_INSPECT_ROOTS: &[&str] = &[
@@ -37,11 +40,21 @@ pub const ALLOWED_NGINX_KEY_ROOTS: &[&str] = &[
     "/etc/k8sagents/tls/",
 ];
 
+/// Allowed canonical root prefixes after symlink resolution for `ssl_certificate_key` verification.
+/// Includes `/etc/letsencrypt/archive/` so Certbot `live -> ../../archive` symlinks resolve cleanly.
+pub const ALLOWED_NGINX_KEY_CANONICAL_ROOTS: &[&str] = &[
+    "/etc/letsencrypt/live/",
+    "/etc/letsencrypt/archive/",
+    "/etc/ssl/private/",
+    "/etc/nginx/ssl/",
+    "/etc/k8sagents/tls/",
+];
+
 /// Allowed log root prefix for `access_log` and `error_log` directives.
 pub const ALLOWED_NGINX_LOG_ROOT: &str = "/var/log/nginx/";
 
-/// Sensitive control-plane / agent loopback ports blocked in `proxy_pass` and `upstream server`.
-const SENSITIVE_LOCAL_PROXY_PORTS: &[u16] = &[8080, 8081, 8443, 9100];
+/// Sensitive control-plane / agent / runtime loopback ports blocked in `proxy_pass` and `upstream server`.
+const SENSITIVE_LOCAL_PROXY_PORTS: &[u16] = &[2375, 2376, 2379, 6443, 8080, 8081, 8443, 9100];
 
 /// AWS IPv6 IMDS endpoint (`fd00:ec2::254`).
 const AWS_IPV6_IMDS: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
@@ -72,15 +85,15 @@ fn bad_nginx(msg: impl Into<String>) -> DomainError {
 }
 
 /// Validates that `path` is a normalized absolute POSIX file path strictly under one of `roots`,
-/// rejecting NUL/control bytes, `$`, `\`, `.` / `..` segments, `//`, and trailing slashes.
+/// restricting every byte to `[A-Za-z0-9._/-]` (rejecting whitespace, `;`, `{`, `}`, `#`, quotes, `\`, `$`,
+/// NUL/control chars, `.`/`..` segments, `//`, and trailing slashes).
 pub fn is_confined_nginx_posix_path(path: &str, roots: &[&str]) -> bool {
     if path.is_empty()
         || !path.starts_with('/')
         || path.ends_with('/')
-        || path.contains('\0')
-        || path.contains('\\')
-        || path.contains('$')
-        || path.chars().any(char::is_control)
+        || !path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'))
     {
         return false;
     }
@@ -256,6 +269,7 @@ fn parse_block(
         )));
     }
     let mut stmt_count = 0usize;
+    let mut limit_req_zone_count = 0usize;
 
     while *pos < tokens.len() {
         match &tokens[*pos] {
@@ -288,6 +302,14 @@ fn parse_block(
                         }
                         Some(Token::Semicolon) => {
                             *pos += 1;
+                            if ctx == BlockCtx::TopLevel && directive == "limit_req_zone" {
+                                limit_req_zone_count += 1;
+                                if limit_req_zone_count > MAX_NGINX_LIMIT_REQ_ZONES {
+                                    return Err(bad_nginx(format!(
+                                        "nginx config exceeds maximum {MAX_NGINX_LIMIT_REQ_ZONES} top-level 'limit_req_zone' directives"
+                                    )));
+                                }
+                            }
                             validate_simple_directive(ctx, directive, &args)?;
                             stmt_count += 1;
                             break;
@@ -420,9 +442,12 @@ fn validate_simple_directive(
     }
 
     match ctx {
-        BlockCtx::TopLevel => Err(bad_nginx(format!(
-            "top-level nginx directive '{directive}' is forbidden"
-        ))),
+        BlockCtx::TopLevel => match directive {
+            "limit_req_zone" => validate_top_level_limit_req_zone(args),
+            _ => Err(bad_nginx(format!(
+                "top-level nginx directive '{directive}' is forbidden"
+            ))),
+        },
         BlockCtx::Upstream => match directive {
             "server" => validate_upstream_server_directive(args),
             "keepalive" => {
@@ -559,6 +584,67 @@ fn validate_simple_directive(
     }
 }
 
+fn validate_top_level_limit_req_zone(args: &[&str]) -> Result<(), DomainError> {
+    if args.len() != 3 || args[0] != "$binary_remote_addr" {
+        return Err(bad_nginx(
+            "top-level 'limit_req_zone' must be '$binary_remote_addr zone=k8sagents_rl_<id>:<1..=16>m rate=<1..=100000>r/s'",
+        ));
+    }
+    let Some(zone_spec) = args[1].strip_prefix("zone=") else {
+        return Err(bad_nginx(
+            "top-level 'limit_req_zone' second argument must start with 'zone='",
+        ));
+    };
+    let Some((zone_name, size_raw)) = zone_spec.split_once(':') else {
+        return Err(bad_nginx(
+            "top-level 'limit_req_zone' zone must specify '<name>:<size>m'",
+        ));
+    };
+    let Some(zone_suffix) = zone_name.strip_prefix("k8sagents_rl_") else {
+        return Err(bad_nginx(
+            "top-level 'limit_req_zone' zone name must start with 'k8sagents_rl_'",
+        ));
+    };
+    if zone_suffix.is_empty()
+        || zone_suffix.len() > 48
+        || !zone_suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Err(bad_nginx("invalid 'limit_req_zone' zone identifier"));
+    }
+    let Some(mb_str) = size_raw.strip_suffix('m') else {
+        return Err(bad_nginx(
+            "top-level 'limit_req_zone' memory size must use '<1..=16>m'",
+        ));
+    };
+    let mb = mb_str
+        .parse::<u16>()
+        .ok()
+        .filter(|&n| (1..=16).contains(&n))
+        .ok_or_else(|| bad_nginx("top-level 'limit_req_zone' size must be within 1..=16m"))?;
+    let _ = mb;
+    let Some(rate_val) = args[2]
+        .strip_prefix("rate=")
+        .and_then(|s| s.strip_suffix("r/s"))
+    else {
+        return Err(bad_nginx(
+            "top-level 'limit_req_zone' rate must use 'rate=<1..=100000>r/s'",
+        ));
+    };
+    if rate_val
+        .parse::<u32>()
+        .ok()
+        .filter(|&r| (1..=100_000).contains(&r))
+        .is_none()
+    {
+        return Err(bad_nginx(
+            "top-level 'limit_req_zone' rate must be within 1..=100000r/s",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_access_log_directive(args: &[&str]) -> Result<(), DomainError> {
     if args[0] == "off" {
         if args.len() != 1 {
@@ -659,7 +745,7 @@ fn validate_upstream_server_directive(args: &[&str]) -> Result<(), DomainError> 
     validate_proxy_host_and_port(host, port)
 }
 
-fn validate_proxy_pass_target(target: &str) -> Result<(), DomainError> {
+pub(super) fn validate_proxy_pass_target(target: &str) -> Result<(), DomainError> {
     if target.is_empty() || target.contains('$') || target.contains('\\') {
         return Err(bad_nginx(
             "nginx 'proxy_pass' forbids empty targets, backslashes, or variable interpolation",
@@ -712,7 +798,16 @@ fn validate_proxy_ipv4(v4: Ipv4Addr, port: u16) -> Result<(), DomainError> {
     Ok(())
 }
 
-fn validate_proxy_host_and_port(host: Host<&str>, port: u16) -> Result<(), DomainError> {
+/// Validates a resolved IP address and port against IMDS, link-local, CGNAT, and sensitive local port rules.
+pub fn validate_proxy_ip_and_port(ip: IpAddr, port: u16) -> Result<(), DomainError> {
+    match ip {
+        IpAddr::V4(v4) => validate_proxy_host_and_port(Host::Ipv4(v4), port),
+        IpAddr::V6(v6) => validate_proxy_host_and_port(Host::Ipv6(v6), port),
+    }
+}
+
+/// Validates an Nginx `proxy_pass` / `upstream server` host and port fail-closed against SSRF targets.
+pub fn validate_proxy_host_and_port(host: Host<&str>, port: u16) -> Result<(), DomainError> {
     match host {
         Host::Ipv4(v4) => validate_proxy_ipv4(v4, port)?,
         Host::Ipv6(v6) => {

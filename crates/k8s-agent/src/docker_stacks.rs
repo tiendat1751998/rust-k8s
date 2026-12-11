@@ -222,7 +222,12 @@ pub fn verify_host_config_invariants(
     ] {
         if let Some(mode) = val {
             let norm = mode.trim().to_ascii_lowercase();
-            if norm == "host" || norm.starts_with("host:") {
+            if norm == "host"
+                || norm.starts_with("host:")
+                || norm.starts_with("container:")
+                || norm.starts_with("ns:")
+                || norm.starts_with("service:")
+            {
                 return Err(invalid_in(format!(
                     "service '{svc_name}' forbids {field} '{mode}'"
                 )));

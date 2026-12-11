@@ -11,11 +11,44 @@ pub const SAFE_CHILD_ENV_KEYS: &[&str] = &[
 /// Fallback POSIX `PATH` used when `PATH` is absent from the agent process environment.
 pub const DEFAULT_SAFE_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
-/// Graceful `SIGTERM` window before escalating to `SIGKILL` when reaping a child process group.
+/// Graceful `SIGTERM` window before escalating to `SIGKILL` when reaping an interactive PTY child process group.
 pub const CHILD_PGID_REAP_GRACE: Duration = Duration::from_millis(500);
+
+/// Default `SIGTERM -> 3s -> SIGKILL` grace window for streaming/batch subprocess process-group reaping.
+pub const DEFAULT_PROCESS_GROUP_KILL_GRACE: Duration = Duration::from_secs(3);
 
 /// Non-blocking poll interval while checking whether a child process group has exited after `SIGTERM`.
 pub const CHILD_PGID_REAP_POLL: Duration = Duration::from_millis(25);
+
+/// Coalescing flush interval (`100ms`) for streaming subprocess stdout/stderr chunks.
+pub const STREAM_COALESCE_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Coalescing byte threshold (`16 KiB`, strictly `<= 32 KiB` chunk cap) for streaming subprocess output.
+pub const STREAM_COALESCE_FLUSH_BYTES: usize = 16_384;
+
+/// Pipe drain grace after normal subprocess exit so trailing buffered output flushes before `Done`.
+pub const STREAM_PIPE_DRAIN_NORMAL: Duration = Duration::from_millis(500);
+
+/// Pipe drain grace after forceful cancellation/timeout reap.
+pub const STREAM_PIPE_DRAIN_KILLED: Duration = Duration::from_millis(50);
+
+/// Hard wall-time cap (`30m`) for live `follow=true` streaming journal/log tail sessions.
+pub const STREAM_FOLLOW_MAX_DURATION: Duration = Duration::from_secs(30 * 60);
+
+/// Hard timeout (`30s`) for one-shot (`follow=false`) streaming journalctl reads.
+pub const STREAM_JOURNAL_ONESHOT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Hard timeout (`30s`) for one-shot (`follow=false`) streaming Docker container log reads.
+pub const STREAM_DOCKER_LOGS_ONESHOT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Bounded pipe drain grace (`500ms`) after subprocess exit so leaked-FD grandchildren cannot deadlock semaphores.
+pub const PIPE_DRAIN_BOUNDED_GRACE: Duration = Duration::from_millis(500);
+
+/// Maximum concurrent active streaming RPC sessions per agent (`<= 20 MiB` RSS bound).
+pub const MAX_ACTIVE_STREAMS: usize = 16;
+
+/// Maximum concurrent active tail streams (`StreamDockerLogs` + `StreamHostJournal`) per agent.
+pub const MAX_TAIL_STREAMS: usize = 8;
 
 /// Minimal environment keys copied for `systemctl`/`journalctl` subprocesses after `Command::env_clear()`.
 pub const MINIMAL_SYSTEMD_ENV_KEYS: &[&str] = &["PATH", "LANG", "LC_ALL"];

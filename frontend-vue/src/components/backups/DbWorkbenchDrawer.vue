@@ -9,6 +9,7 @@ import {
   REDIS_CMD,
   REDIS_READONLY_COMMANDS,
   buildDbConnDumpApprovalPayload,
+  buildHostDbStreamDumpApprovalPayload,
   dbAccessModeLabel,
   dbEngineLabel,
   dumpDbConnection,
@@ -16,6 +17,7 @@ import {
   parseRedisArgsLine,
   queryDbConnection,
   resolveDefaultDumpS3Uri,
+  streamHostDbDump,
   type DbConnectionDto,
   type DbConnectionStatus,
   type DbDumpDestination,
@@ -29,10 +31,17 @@ import BaseIcon from '@/components/common/BaseIcon.vue';
 import CopyButton from '@/components/common/CopyButton.vue';
 import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
 import SlideOverDrawer from '@/components/common/SlideOverDrawer.vue';
+import PgTableExplorer from '@/components/backups/db/PgTableExplorer.vue';
+import PgActivityPanel from '@/components/backups/db/PgActivityPanel.vue';
+import PgRestoreModal from '@/components/backups/db/PgRestoreModal.vue';
+import RedisKeyBrowser from '@/components/backups/db/RedisKeyBrowser.vue';
 import { formatBytes, isAbortError } from '@/utils/format';
 
 const SUBTAB = {
   OVERVIEW: 'overview',
+  TABLES: 'tables',
+  ACTIVITY: 'activity',
+  REDIS_KEYS: 'redis_keys',
   CONSOLE: 'console',
   DUMP: 'dump',
 } as const;
@@ -77,13 +86,20 @@ const redisCmdId = `db-rcmd-${uid}`;
 const redisArgsId = `db-rargs-${uid}`;
 const s3UriId = `db-s3uri-${uid}`;
 
+const DUMP_MODE = {
+  DOWNLOAD: DB_DUMP_DESTINATION.DOWNLOAD,
+  S3: DB_DUMP_DESTINATION.S3,
+  STREAM: 'stream',
+} as const;
+type DumpMode = (typeof DUMP_MODE)[keyof typeof DUMP_MODE];
+
 const activeSubTab = ref<WorkbenchSubTab>(SUBTAB.OVERVIEW);
 const snapshot = ref<DbInspectSnapshot | null>(null);
 const queryOutput = ref<DbQueryOutput | null>(null);
 const sqlDraft = ref(PG_SAMPLE_CHIPS[0].sql);
 const redisCmd = ref<RedisReadOnlyCommand>(REDIS_CMD.PING);
 const redisArgsDraft = ref('');
-const dumpDest = ref<DbDumpDestination>(DB_DUMP_DESTINATION.DOWNLOAD);
+const dumpMode = ref<DumpMode>(DUMP_MODE.DOWNLOAD);
 const s3UriDraft = ref('');
 const dumpApprovalId = ref('');
 const dumpSummary = ref<{
@@ -98,6 +114,8 @@ const dumpSummary = ref<{
 const inspecting = ref(false);
 const querying = ref(false);
 const dumping = ref(false);
+const streamingDump = ref(false);
+const restoreModalOpen = ref(false);
 const errorMessage = ref<string | null>(null);
 const queryError = ref<string | null>(null);
 const dumpError = ref<string | null>(null);
@@ -133,16 +151,24 @@ const redisKeyspaceEntries = computed(() => {
 });
 
 const effectiveS3Uri = computed(() =>
-  dumpDest.value === DB_DUMP_DESTINATION.S3
+  dumpMode.value === DUMP_MODE.S3
     ? s3UriDraft.value.trim() || defaultS3Uri.value || null
     : null,
 );
 
-const dumpApprovalPayload = computed<Record<string, unknown> | null>(() =>
-  props.connection && props.isAdmin
-    ? buildDbConnDumpApprovalPayload(props.connection, dumpDest.value, effectiveS3Uri.value)
-    : null,
+const dumpTargetId = computed(() =>
+  props.connection ? props.connection.id || props.connection.node_id : '',
 );
+
+const dumpApprovalPayload = computed<Record<string, unknown> | null>(() => {
+  if (!props.connection || !props.isAdmin) return null;
+  if (dumpMode.value === DUMP_MODE.STREAM) {
+    return buildHostDbStreamDumpApprovalPayload(props.connection);
+  }
+  const dest: DbDumpDestination =
+    dumpMode.value === DUMP_MODE.S3 ? DB_DUMP_DESTINATION.S3 : DB_DUMP_DESTINATION.DOWNLOAD;
+  return buildDbConnDumpApprovalPayload(props.connection, dest, effectiveS3Uri.value);
+});
 
 function isCurrent(epoch: number, connId: string | undefined): boolean {
   return epoch === drawerEpoch && props.open && props.connection?.id === connId;
@@ -166,6 +192,7 @@ function abortAllAsync(): void {
   inspecting.value = false;
   querying.value = false;
   dumping.value = false;
+  streamingDump.value = false;
   if (awaitingStepUp) {
     awaitingStepUp = false;
     appStore.cancelStepUp();
@@ -183,8 +210,9 @@ watch(
     dumpError.value = null;
     dumpSummary.value = null;
     dumpApprovalId.value = '';
-    dumpDest.value = DB_DUMP_DESTINATION.DOWNLOAD;
+    dumpMode.value = DUMP_MODE.DOWNLOAD;
     s3UriDraft.value = defaultS3Uri.value ?? '';
+    restoreModalOpen.value = false;
     activeSubTab.value = SUBTAB.OVERVIEW;
     if (isOpen && props.connection) {
       sqlDraft.value = PG_SAMPLE_CHIPS[0].sql;
@@ -259,6 +287,10 @@ function triggerBrowserDownload(blob: Blob, filename: string): void {
 }
 
 async function handleStartDump(): Promise<void> {
+  if (dumpMode.value === DUMP_MODE.STREAM) {
+    await handleStreamPgDump();
+    return;
+  }
   if (!props.connection || dumping.value) return;
   if (!props.isAdmin) {
     dumpError.value = 'Workspace Admin role is required to trigger logical database dumps.';
@@ -268,11 +300,13 @@ async function handleStartDump(): Promise<void> {
     dumpError.value = 'Approved 4-Eyes ticket UUID is required in Team 4-Eyes mode.';
     return;
   }
-  if (dumpDest.value === DB_DUMP_DESTINATION.S3 && !effectiveS3Uri.value) {
+  if (dumpMode.value === DUMP_MODE.S3 && !effectiveS3Uri.value) {
     dumpError.value = 'Provide an S3 URI (s3://bucket/prefix) or enable a workspace S3 backup policy.';
     return;
   }
 
+  const dest: DbDumpDestination =
+    dumpMode.value === DUMP_MODE.S3 ? DB_DUMP_DESTINATION.S3 : DB_DUMP_DESTINATION.DOWNLOAD;
   const connId = props.connection.id;
   const connName = props.connection.name;
   const myEpoch = drawerEpoch;
@@ -301,8 +335,8 @@ async function handleStartDump(): Promise<void> {
     const result = await dumpDbConnection(
       connId,
       {
-        destination: dumpDest.value,
-        ...(dumpDest.value === DB_DUMP_DESTINATION.S3 && s3UriDraft.value.trim()
+        destination: dest,
+        ...(dest === DB_DUMP_DESTINATION.S3 && s3UriDraft.value.trim()
           ? { s3_uri: s3UriDraft.value.trim() }
           : {}),
       },
@@ -336,6 +370,65 @@ async function handleStartDump(): Promise<void> {
     if (myEpoch === drawerEpoch) dumping.value = false;
   }
 }
+
+async function handleStreamPgDump(): Promise<void> {
+  if (!props.connection || !isPostgres.value || streamingDump.value || dumping.value) return;
+  dumpMode.value = DUMP_MODE.STREAM;
+  if (!props.isAdmin) {
+    dumpError.value = 'Workspace Admin role is required to stream logical database dumps.';
+    return;
+  }
+  if (!auth.canBypassFourEyes && !APPROVAL_UUID_REGEX.test(dumpApprovalId.value.trim())) {
+    dumpError.value = 'Approved 4-Eyes ticket UUID is required in Team 4-Eyes mode.';
+    return;
+  }
+
+  const conn = props.connection;
+  const targetBinding = conn.id || conn.node_id;
+  const myEpoch = drawerEpoch;
+  streamingDump.value = true;
+  dumpError.value = null;
+  dumpSummary.value = null;
+  dumpCtrl?.abort();
+  const ctrl = new AbortController();
+  dumpCtrl = ctrl;
+
+  try {
+    awaitingStepUp = true;
+    let stepUpToken: string | null = null;
+    try {
+      stepUpToken = await appStore.requestStepUp({
+        actionSummary: `Stream PG16 .sql.gz Dump (${conn.name})`,
+        resourceId: targetBinding,
+        action: ACTION_DB_CONN_DUMP,
+        targetId: targetBinding,
+      });
+    } finally {
+      awaitingStepUp = false;
+    }
+    if (!stepUpToken || !isCurrent(myEpoch, conn.id)) return;
+
+    const result = await streamHostDbDump(
+      conn.node_id,
+      { connection_id: conn.id },
+      stepUpToken,
+      { approvalRequestId: dumpApprovalId.value.trim() || undefined, signal: ctrl.signal },
+    );
+    if (!isCurrent(myEpoch, conn.id)) return;
+    triggerBrowserDownload(result.blob, result.filename);
+    dumpSummary.value = {
+      filename: result.filename,
+      sha256: result.sha256 ?? '--',
+      compressedBytes: result.compressedBytes,
+    };
+    dumpApprovalId.value = '';
+  } catch (err) {
+    if (isAbortError(err) || !isCurrent(myEpoch, conn.id)) return;
+    dumpError.value = err instanceof Error ? err.message : 'Streaming .sql.gz dump failed.';
+  } finally {
+    if (myEpoch === drawerEpoch) streamingDump.value = false;
+  }
+}
 </script>
 
 <template>
@@ -343,7 +436,7 @@ async function handleStartDump(): Promise<void> {
     :open="open"
     :title="connection ? `${connection.name} · Workbench` : 'Database Workbench'"
     :subtitle="connection ? `${dbEngineLabel(connection.db_engine)} · ${dbAccessModeLabel(connection.access_mode)} · ${connection.container_name || `${connection.host}:${connection.port}`}` : ''"
-    width="min(800px, 100vw)"
+    width="min(960px, 100vw)"
     @close="emit('close')"
   >
     <div v-if="connection" class="wb-stack">
@@ -351,11 +444,20 @@ async function handleStartDump(): Promise<void> {
         <button type="button" role="tab" class="subtab-btn" :aria-selected="activeSubTab === SUBTAB.OVERVIEW" data-testid="db-subtab-overview" @click="activeSubTab = SUBTAB.OVERVIEW">
           Overview &amp; Schema
         </button>
+        <button v-if="isPostgres" type="button" role="tab" class="subtab-btn" :aria-selected="activeSubTab === SUBTAB.TABLES" data-testid="db-subtab-tables" @click="activeSubTab = SUBTAB.TABLES">
+          Table Explorer
+        </button>
+        <button v-if="isPostgres" type="button" role="tab" class="subtab-btn" :aria-selected="activeSubTab === SUBTAB.ACTIVITY" data-testid="db-subtab-activity" @click="activeSubTab = SUBTAB.ACTIVITY">
+          Active Sessions
+        </button>
+        <button v-if="isRedis" type="button" role="tab" class="subtab-btn" :aria-selected="activeSubTab === SUBTAB.REDIS_KEYS" data-testid="db-subtab-redis-keys" @click="activeSubTab = SUBTAB.REDIS_KEYS">
+          Key Browser
+        </button>
         <button type="button" role="tab" class="subtab-btn" :aria-selected="activeSubTab === SUBTAB.CONSOLE" data-testid="db-subtab-console" @click="activeSubTab = SUBTAB.CONSOLE">
           Read-Only Console
         </button>
         <button v-if="isAdmin" type="button" role="tab" class="subtab-btn" :aria-selected="activeSubTab === SUBTAB.DUMP" data-testid="db-subtab-dump" @click="activeSubTab = SUBTAB.DUMP">
-          Logical Dump
+          {{ isPostgres ? 'Dump & Restore' : 'Logical Dump' }}
         </button>
       </div>
 
@@ -452,6 +554,21 @@ async function handleStartDump(): Promise<void> {
         </template>
       </section>
 
+      <!-- SUBTAB: PG TABLE EXPLORER -->
+      <section v-else-if="activeSubTab === SUBTAB.TABLES && isPostgres" class="section-stack">
+        <PgTableExplorer :connection="connection" />
+      </section>
+
+      <!-- SUBTAB: PG ACTIVE SESSIONS -->
+      <section v-else-if="activeSubTab === SUBTAB.ACTIVITY && isPostgres" class="section-stack">
+        <PgActivityPanel :connection="connection" :is-admin="isAdmin" />
+      </section>
+
+      <!-- SUBTAB: REDIS KEY BROWSER -->
+      <section v-else-if="activeSubTab === SUBTAB.REDIS_KEYS && isRedis" class="section-stack">
+        <RedisKeyBrowser :connection="connection" :is-admin="isAdmin" />
+      </section>
+
       <!-- SUBTAB 2: READ-ONLY CONSOLE -->
       <section v-else-if="activeSubTab === SUBTAB.CONSOLE" class="section-stack">
         <div v-if="!isOperatorOrHigher" class="card pad-card">
@@ -532,37 +649,74 @@ async function handleStartDump(): Promise<void> {
           <span class="field-label">Logical Dump Destination</span>
           <div class="radio-row">
             <label class="flag-check">
-              <input v-model="dumpDest" type="radio" :value="DB_DUMP_DESTINATION.DOWNLOAD" data-testid="db-dump-dest-download" :disabled="dumping" />
-              <span>Download .gz (Direct Streaming)</span>
+              <input v-model="dumpMode" type="radio" :value="DUMP_MODE.DOWNLOAD" data-testid="db-dump-dest-download" :disabled="dumping || streamingDump" />
+              <span>Download .gz (Bounded &lt;= 16 MiB)</span>
             </label>
             <label class="flag-check">
-              <input v-model="dumpDest" type="radio" :value="DB_DUMP_DESTINATION.S3" data-testid="db-dump-dest-s3" :disabled="dumping" />
+              <input v-model="dumpMode" type="radio" :value="DUMP_MODE.S3" data-testid="db-dump-dest-s3" :disabled="dumping || streamingDump" />
               <span>Stream to S3 Bucket</span>
             </label>
+            <label v-if="isPostgres" class="flag-check">
+              <input v-model="dumpMode" type="radio" :value="DUMP_MODE.STREAM" data-testid="db-dump-dest-stream" :disabled="dumping || streamingDump" />
+              <span>Stream Download .sql.gz (&gt;16 MiB)</span>
+            </label>
           </div>
-          <div v-if="dumpDest === DB_DUMP_DESTINATION.S3" class="field-group">
+          <div v-if="dumpMode === DUMP_MODE.S3" class="field-group">
             <label :for="s3UriId" class="field-label">Target S3 URI (Optional if workspace S3 policy exists)</label>
-            <input :id="s3UriId" v-model="s3UriDraft" type="text" class="input font-mono" placeholder="s3://bucket/prefix/db-dumps" data-testid="db-dump-s3-input" :disabled="dumping" />
+            <input :id="s3UriId" v-model="s3UriDraft" type="text" class="input font-mono" placeholder="s3://bucket/prefix/db-dumps" data-testid="db-dump-s3-input" :disabled="dumping || streamingDump" />
           </div>
         </div>
 
         <FourEyesApprovalBar
           v-model="dumpApprovalId"
           :action-kind="ACTION_DB_CONN_DUMP"
-          :target-id="connection.id"
+          :target-id="dumpTargetId"
           :payload="dumpApprovalPayload"
           input-test-id="db-dump-approval-input"
           mandatory
-          :disabled="dumping"
+          :disabled="dumping || streamingDump"
         />
 
         <div class="toolbar-row">
-          <span class="sub-copy">Bounded logical dump (&lt;= 16 MiB gzipped); hash-chain audited.</span>
-          <button type="button" class="btn btn-primary btn-xs" data-testid="db-start-dump-btn" :disabled="dumping" @click="handleStartDump">
-            <span v-if="dumping" class="spinner" aria-hidden="true" />
-            <BaseIcon v-else name="database" :size="13" />
-            <span>{{ dumpDest === DB_DUMP_DESTINATION.S3 ? 'Stream Dump to S3' : 'Download .gz Dump' }}</span>
-          </button>
+          <span class="sub-copy">Bounded logical dump (&lt;= 16 MiB gzipped) or streaming &gt;16 MiB `.sql.gz`; hash-chain audited.</span>
+          <div class="chip-row">
+            <button
+              v-if="isPostgres"
+              type="button"
+              class="btn btn-secondary btn-xs"
+              data-testid="db-stream-dump-btn"
+              :disabled="dumping || streamingDump"
+              @click="handleStreamPgDump"
+            >
+              <span v-if="streamingDump" class="spinner" aria-hidden="true" />
+              <BaseIcon v-else name="arrow-down" :size="13" />
+              <span>Stream Download .sql.gz (&gt;16 MiB)</span>
+            </button>
+            <button
+              v-if="isPostgres"
+              type="button"
+              class="btn btn-secondary btn-xs"
+              data-testid="db-open-restore-btn"
+              :disabled="dumping || streamingDump"
+              @click="restoreModalOpen = true"
+            >
+              <BaseIcon name="arrow-up" :size="13" />
+              <span>Restore .sql.gz</span>
+            </button>
+            <button type="button" class="btn btn-primary btn-xs" data-testid="db-start-dump-btn" :disabled="dumping || streamingDump" @click="handleStartDump">
+              <span v-if="dumping || streamingDump" class="spinner" aria-hidden="true" />
+              <BaseIcon v-else name="database" :size="13" />
+              <span>
+                {{
+                  dumpMode === DUMP_MODE.S3
+                    ? 'Stream Dump to S3'
+                    : dumpMode === DUMP_MODE.STREAM
+                      ? 'Stream .sql.gz Dump'
+                      : 'Download .gz Dump'
+                }}
+              </span>
+            </button>
+          </div>
         </div>
 
         <div v-if="dumpError" class="alert-banner" role="alert">
@@ -580,6 +734,13 @@ async function handleStartDump(): Promise<void> {
         </div>
       </section>
     </div>
+
+    <PgRestoreModal
+      v-if="isAdmin && isPostgres"
+      :open="restoreModalOpen"
+      :connection="connection"
+      @close="restoreModalOpen = false"
+    />
   </SlideOverDrawer>
 </template>
 

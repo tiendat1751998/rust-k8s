@@ -6,17 +6,23 @@ import {
   ALERT_SEVERITIES,
   MAX_WINDOW_SECS,
   MIN_WINDOW_SECS,
+  alertMetricDisplayLabel,
   createAlertRule,
+  dryRunAlertRule,
+  listAlertPresets,
   updateAlertRule,
   type AlertOperator,
+  type AlertRuleDryRunResultDto,
   type AlertRuleDto,
+  type AlertRulePresetDto,
   type AlertSeverity,
   type MetricKind,
   type NotifyChannelConfig,
 } from '@/api/alerts';
 import type { HostSummaryDto } from '@/api/hosts';
+import { CHANNEL_KIND } from '@/api/settings';
 import BaseIcon from '@/components/common/BaseIcon.vue';
-import { alertMetricLabel, alertOperatorSymbol, capitalizeLabel } from '@/utils/format';
+import { alertOperatorSymbol, capitalizeLabel, isAbortError } from '@/utils/format';
 import { MODAL_SELECT_UI } from '@/utils/selectUi';
 
 const props = defineProps<{
@@ -59,15 +65,26 @@ const webhookSecret = ref('');
 const telegramEnabled = ref(false);
 const telegramChat = ref('');
 const telegramToken = ref('');
+const slackEnabled = ref(false);
+const discordEnabled = ref(false);
+const emailEnabled = ref(false);
 const revealWebhookSecret = ref(false);
 const revealBotToken = ref(false);
 const submitting = ref(false);
 const errorMessage = ref<string | null>(null);
 
+const presets = ref<AlertRulePresetDto[]>([]);
+const loadingPresets = ref(false);
+const dryRunning = ref(false);
+const dryRunResult = ref<AlertRuleDryRunResultDto | null>(null);
+const dryRunError = ref<string | null>(null);
+let presetCtrl: AbortController | null = null;
+let dryRunCtrl: AbortController | null = null;
+
 const ALL_NODES_VALUE = '__all__';
 
 const metricItems = ALERT_METRICS.map((m) => ({
-  label: alertMetricLabel(m),
+  label: alertMetricDisplayLabel(m),
   value: m,
 }));
 
@@ -103,6 +120,8 @@ function toLocalDatetimeInput(iso: string | null): string {
 
 function populateFromRule(rule: AlertRuleDto | null): void {
   errorMessage.value = null;
+  dryRunResult.value = null;
+  dryRunError.value = null;
   revealWebhookSecret.value = false;
   revealBotToken.value = false;
   if (!rule) {
@@ -121,6 +140,9 @@ function populateFromRule(rule: AlertRuleDto | null): void {
     telegramEnabled.value = false;
     telegramChat.value = '';
     telegramToken.value = '';
+    slackEnabled.value = false;
+    discordEnabled.value = false;
+    emailEnabled.value = false;
     return;
   }
   name.value = rule.name;
@@ -142,6 +164,44 @@ function populateFromRule(rule: AlertRuleDto | null): void {
   telegramEnabled.value = Boolean(tg);
   telegramChat.value = typeof tg === 'object' ? (tg.chat_id ?? '') : '';
   telegramToken.value = typeof tg === 'object' ? (tg.bot_token ?? '') : '';
+
+  slackEnabled.value = rule.notify_channels.some(
+    (c) => c === CHANNEL_KIND.SLACK || (typeof c === 'object' && c.kind === CHANNEL_KIND.SLACK),
+  );
+  discordEnabled.value = rule.notify_channels.some(
+    (c) => c === CHANNEL_KIND.DISCORD || (typeof c === 'object' && c.kind === CHANNEL_KIND.DISCORD),
+  );
+  emailEnabled.value = rule.notify_channels.some(
+    (c) => c === CHANNEL_KIND.EMAIL || (typeof c === 'object' && c.kind === CHANNEL_KIND.EMAIL),
+  );
+}
+
+function applyPreset(preset: AlertRulePresetDto): void {
+  name.value = preset.name;
+  metricName.value = preset.metric_name;
+  operator.value = preset.operator;
+  thresholdRaw.value = String(preset.threshold);
+  windowRaw.value = String(preset.window_secs);
+  severity.value = preset.severity;
+  dryRunResult.value = null;
+  dryRunError.value = null;
+}
+
+async function loadPresets(): Promise<void> {
+  presetCtrl?.abort();
+  const ctrl = new AbortController();
+  presetCtrl = ctrl;
+  loadingPresets.value = true;
+  try {
+    const res = await listAlertPresets(ctrl.signal);
+    if (!ctrl.signal.aborted) {
+      presets.value = Array.isArray(res.data) ? res.data : [];
+    }
+  } catch (err) {
+    if (!isAbortError(err)) presets.value = [];
+  } finally {
+    if (presetCtrl === ctrl) loadingPresets.value = false;
+  }
 }
 
 const validationError = computed(() => {
@@ -155,6 +215,11 @@ const validationError = computed(() => {
   }
   return null;
 });
+
+function findExistingObjectChannel(kind: 'slack' | 'discord' | 'email'): NotifyChannelConfig | null {
+  const found = props.rule?.notify_channels.find((c) => typeof c === 'object' && c.kind === kind);
+  return found ?? null;
+}
 
 function buildChannels(): NotifyChannelConfig[] {
   const out: NotifyChannelConfig[] = [];
@@ -180,6 +245,9 @@ function buildChannels(): NotifyChannelConfig[] {
         : 'telegram',
     );
   }
+  if (slackEnabled.value) out.push(findExistingObjectChannel(CHANNEL_KIND.SLACK) ?? CHANNEL_KIND.SLACK);
+  if (discordEnabled.value) out.push(findExistingObjectChannel(CHANNEL_KIND.DISCORD) ?? CHANNEL_KIND.DISCORD);
+  if (emailEnabled.value) out.push(findExistingObjectChannel(CHANNEL_KIND.EMAIL) ?? CHANNEL_KIND.EMAIL);
   return out;
 }
 
@@ -196,8 +264,11 @@ watch(
     if (isOpen) {
       populateFromRule(r);
       window.addEventListener('keydown', onKeydown);
+      if (!r) void loadPresets();
     } else {
       window.removeEventListener('keydown', onKeydown);
+      presetCtrl?.abort();
+      dryRunCtrl?.abort();
     }
   },
   { immediate: true },
@@ -205,12 +276,11 @@ watch(
 
 onUnmounted(() => {
   window.removeEventListener('keydown', onKeydown);
+  presetCtrl?.abort();
+  dryRunCtrl?.abort();
 });
 
-async function submitRule(): Promise<void> {
-  if (validationError.value || submitting.value) return;
-  submitting.value = true;
-  errorMessage.value = null;
+function buildRulePayload() {
   const silencedIso = silencedUntilLocal.value.trim()
     ? new Date(silencedUntilLocal.value.trim()).toISOString()
     : null;
@@ -220,7 +290,7 @@ async function submitRule(): Promise<void> {
   } else {
     delete nextScope.node_id;
   }
-  const payload = {
+  return {
     name: name.value.trim(),
     metric_name: metricName.value,
     operator: operator.value,
@@ -232,6 +302,33 @@ async function submitRule(): Promise<void> {
     silenced_until: silencedIso,
     enabled: enabled.value,
   };
+}
+
+async function handleDryRun(): Promise<void> {
+  if (validationError.value || dryRunning.value) return;
+  dryRunCtrl?.abort();
+  const ctrl = new AbortController();
+  dryRunCtrl = ctrl;
+  dryRunning.value = true;
+  dryRunError.value = null;
+  try {
+    const res = await dryRunAlertRule(buildRulePayload(), ctrl.signal);
+    if (!ctrl.signal.aborted) {
+      dryRunResult.value = res.data;
+    }
+  } catch (err) {
+    if (isAbortError(err)) return;
+    dryRunError.value = err instanceof Error ? err.message : 'Dry-run evaluation failed.';
+  } finally {
+    if (dryRunCtrl === ctrl) dryRunning.value = false;
+  }
+}
+
+async function submitRule(): Promise<void> {
+  if (validationError.value || submitting.value) return;
+  submitting.value = true;
+  errorMessage.value = null;
+  const payload = buildRulePayload();
   try {
     if (props.rule) {
       await updateAlertRule(props.rule.id, payload);
@@ -265,6 +362,25 @@ async function submitRule(): Promise<void> {
         </div>
 
         <form class="rule-form" @submit.prevent="submitRule">
+          <div v-if="!rule && presets.length > 0" class="presets-box" data-testid="alert-presets-gallery">
+            <span class="field-label">1-Click Alert Presets</span>
+            <div class="preset-chip-grid">
+              <button
+                v-for="preset in presets"
+                :key="preset.id"
+                type="button"
+                class="preset-card-btn"
+                :data-testid="`alert-preset-${preset.id}`"
+                @click="applyPreset(preset)"
+              >
+                <span class="preset-name">{{ preset.name }}</span>
+                <span class="preset-meta font-mono">
+                  {{ alertMetricDisplayLabel(preset.metric_name) }} {{ alertOperatorSymbol(preset.operator) }} {{ preset.threshold }}
+                </span>
+              </button>
+            </div>
+          </div>
+
           <div class="field-group">
             <label :for="nameId" class="field-label">Rule Name</label>
             <input :id="nameId" v-model="name" type="text" class="input" maxlength="128" placeholder="High Node CPU" required />
@@ -438,6 +554,21 @@ async function submitRule(): Promise<void> {
                 </button>
               </div>
             </div>
+
+            <div class="extra-channels-grid">
+              <label class="switch-card">
+                <span>Slack</span>
+                <input v-model="slackEnabled" type="checkbox" class="ui-switch" data-testid="rule-channel-slack" />
+              </label>
+              <label class="switch-card">
+                <span>Discord</span>
+                <input v-model="discordEnabled" type="checkbox" class="ui-switch" data-testid="rule-channel-discord" />
+              </label>
+              <label class="switch-card">
+                <span>Email (SMTP)</span>
+                <input v-model="emailEnabled" type="checkbox" class="ui-switch" data-testid="rule-channel-email" />
+              </label>
+            </div>
           </div>
 
           <label class="switch-card">
@@ -446,8 +577,54 @@ async function submitRule(): Promise<void> {
           </label>
 
           <p v-if="validationError" class="field-err" role="alert">{{ validationError }}</p>
+          <p v-if="dryRunError" class="field-err" role="alert">{{ dryRunError }}</p>
+
+          <div v-if="dryRunResult" class="card dry-run-card" role="status" data-testid="rule-dry-run-result">
+            <div class="dry-run-head">
+              <strong>Dry-Run Preview</strong>
+              <div class="dry-run-badges">
+                <span class="badge badge-neutral font-mono">{{ dryRunResult.matched_count }} matched</span>
+                <span class="badge font-mono" :class="dryRunResult.would_fire ? 'badge-rose' : 'badge-emerald'">
+                  {{ dryRunResult.would_fire ? 'Would Fire' : 'OK' }}
+                </span>
+              </div>
+            </div>
+            <div v-if="dryRunResult.matches.length > 0" class="table-scroll-wrapper">
+              <table class="operational-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Target</th>
+                    <th scope="col" class="text-right">Value</th>
+                    <th scope="col">Match Summary</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="(m, idx) in dryRunResult.matches" :key="`${m.target}-${idx}`">
+                    <td class="font-mono">{{ m.target }}</td>
+                    <td class="text-right font-mono">{{ Number.isFinite(m.value) ? m.value : '--' }}</td>
+                    <td>
+                      <div class="dry-run-summary">
+                        <span class="font-semibold">{{ m.title }}</span>
+                        <span v-if="m.summary" class="preset-meta">{{ m.summary }}</span>
+                      </div>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
 
           <div class="modal-actions">
+            <button
+              type="button"
+              class="btn btn-secondary"
+              data-testid="rule-dry-run-btn"
+              :disabled="dryRunning || submitting || Boolean(validationError)"
+              @click="handleDryRun"
+            >
+              <span v-if="dryRunning" class="spinner" aria-hidden="true" />
+              <span>Dry-Run Preview</span>
+            </button>
             <button type="button" class="btn btn-secondary" :disabled="submitting" @click="emit('close')">Cancel</button>
             <button type="submit" class="btn btn-primary" :disabled="submitting || Boolean(validationError)">
               <span v-if="submitting" class="spinner" aria-hidden="true" />
@@ -472,8 +649,19 @@ async function submitRule(): Promise<void> {
 .channels-box { display: flex; flex-direction: column; gap: 8px; padding: 12px; border: 1px solid var(--color-border-subtle); border-radius: var(--rounded-md); background-color: var(--bg-surface); }
 .sub-fields { display: flex; flex-direction: column; gap: 8px; padding-left: 12px; }
 .field-err { font-size: var(--text-caption); color: var(--color-status-offline); }
+.presets-box { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border: 1px solid var(--color-border-subtle); border-radius: var(--rounded-md); background-color: var(--bg-surface); }
+.preset-chip-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 8px; }
+.preset-card-btn { text-align: left; padding: 8px 10px; border-radius: var(--rounded-md); border: 1px solid var(--border-interactive); background-color: var(--bg-card); color: var(--text-primary); display: flex; flex-direction: column; gap: 2px; cursor: pointer; }
+.preset-card-btn:hover { border-color: var(--border-interactive-hover); background-color: var(--bg-card-hover); }
+.preset-card-btn:focus-visible { outline: var(--focus-ring-width) solid var(--focus-ring); outline-offset: 1px; }
+.preset-name { font-size: var(--text-caption); font-weight: 600; }
+.preset-meta { font-size: 11px; color: var(--text-muted); }
+.extra-channels-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.dry-run-card { padding: 12px; display: flex; flex-direction: column; gap: 8px; }
+.dry-run-head, .dry-run-badges { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.dry-run-summary { display: flex; flex-direction: column; gap: 2px; font-size: var(--text-caption); }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
 @media (max-width: 767.98px) {
-  .form-grid-2, .form-grid-3 { grid-template-columns: 1fr; }
+  .form-grid-2, .form-grid-3, .extra-channels-grid { grid-template-columns: 1fr; }
 }
 </style>

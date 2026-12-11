@@ -3,12 +3,15 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { WORKSPACE_ROLE, listTelegramMembers, type TelegramMemberDto } from '@/api/m6Gov';
 import {
+  exportAuditEvents,
   getWorkspaceSettings,
   listApiKeys,
   listAuditEvents,
   listWorkspaceMembers,
   type ApiKeySummaryDto,
   type AuditEventDto,
+  type AuditExportFormat,
+  type ListAuditFilter,
   type WorkspaceMemberDto,
   type WorkspaceSettingsDto,
 } from '@/api/settings';
@@ -63,6 +66,12 @@ const auditCursor = ref<string | null>(null);
 const auditHasMore = ref(false);
 const auditSearch = ref('');
 const auditStepUpOnly = ref(false);
+const auditFromDate = ref('');
+const auditToDate = ref('');
+const auditActionFilter = ref('');
+const auditTargetTypeFilter = ref('');
+const auditActorUserId = ref('');
+const auditExporting = ref(false);
 const inspectAudit = ref<AuditEventDto | null>(null);
 const totpEnrollOpen = ref(false);
 const loading = ref(false);
@@ -100,6 +109,63 @@ watch(
   { immediate: true },
 );
 
+function toOptionalUtcIso(localVal: string): string | undefined {
+  const clean = localVal.trim();
+  if (!clean) return undefined;
+  const parsed = new Date(clean);
+  return Number.isNaN(parsed.getTime()) ? undefined : parsed.toISOString();
+}
+
+function buildCurrentAuditFilter(): Omit<ListAuditFilter, 'cursor' | 'limit'> {
+  const fromIso = toOptionalUtcIso(auditFromDate.value);
+  const toIso = toOptionalUtcIso(auditToDate.value);
+  return {
+    ...(auditStepUpOnly.value ? { step_up: true } : {}),
+    ...(auditSearch.value.trim() ? { q: auditSearch.value.trim() } : {}),
+    ...(auditActionFilter.value.trim() ? { action: auditActionFilter.value.trim() } : {}),
+    ...(auditTargetTypeFilter.value.trim() ? { target_type: auditTargetTypeFilter.value.trim() } : {}),
+    ...(auditActorUserId.value.trim() ? { actor_user_id: auditActorUserId.value.trim() } : {}),
+    ...(fromIso ? { from: fromIso } : {}),
+    ...(toIso ? { to: toIso } : {}),
+  };
+}
+
+function clearAuditFilters(): void {
+  auditSearch.value = '';
+  auditStepUpOnly.value = false;
+  auditFromDate.value = '';
+  auditToDate.value = '';
+  auditActionFilter.value = '';
+  auditTargetTypeFilter.value = '';
+  auditActorUserId.value = '';
+}
+
+async function handleExportAudit(format: AuditExportFormat): Promise<void> {
+  if (!auth.isAdmin || auditExporting.value) return;
+  auditExporting.value = true;
+  errorMessage.value = null;
+  try {
+    const res = await exportAuditEvents(format, buildCurrentAuditFilter());
+    const url = URL.createObjectURL(res.blob);
+    try {
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = res.filename ?? `audit-ledger.${format}`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  } catch (err) {
+    if (!isAbortError(err)) {
+      errorMessage.value = err instanceof Error ? err.message : `Failed to export audit ledger (${format}).`;
+    }
+  } finally {
+    auditExporting.value = false;
+  }
+}
+
 async function loadAdminData(): Promise<void> {
   if (!auth.isAdmin) return;
   controller?.abort();
@@ -114,8 +180,7 @@ async function loadAdminData(): Promise<void> {
       listAuditEvents(
         {
           limit: 50,
-          ...(auditStepUpOnly.value ? { step_up: true } : {}),
-          ...(auditSearch.value.trim() ? { q: auditSearch.value.trim() } : {}),
+          ...buildCurrentAuditFilter(),
         },
         controller.signal,
       ),
@@ -147,8 +212,7 @@ async function reloadAudit(): Promise<void> {
     const res = await listAuditEvents(
       {
         limit: 50,
-        ...(auditStepUpOnly.value ? { step_up: true } : {}),
-        ...(auditSearch.value.trim() ? { q: auditSearch.value.trim() } : {}),
+        ...buildCurrentAuditFilter(),
       },
       auditController.signal,
     );
@@ -171,8 +235,7 @@ async function loadMoreAudit(): Promise<void> {
       {
         cursor: auditCursor.value,
         limit: 50,
-        ...(auditStepUpOnly.value ? { step_up: true } : {}),
-        ...(auditSearch.value.trim() ? { q: auditSearch.value.trim() } : {}),
+        ...buildCurrentAuditFilter(),
       },
       auditController?.signal,
     );
@@ -187,11 +250,22 @@ async function loadMoreAudit(): Promise<void> {
   }
 }
 
-watch([auditSearch, auditStepUpOnly], () => {
-  if (auth.isAdmin && activeTab.value === 'audit') {
-    void reloadAudit();
-  }
-});
+watch(
+  [
+    auditSearch,
+    auditStepUpOnly,
+    auditFromDate,
+    auditToDate,
+    auditActionFilter,
+    auditTargetTypeFilter,
+    auditActorUserId,
+  ],
+  () => {
+    if (auth.isAdmin && activeTab.value === SETTINGS_TAB.AUDIT) {
+      void reloadAudit();
+    }
+  },
+);
 
 function handleSettingsUpdated(next: WorkspaceSettingsDto): void {
   settings.value = next;
@@ -272,8 +346,22 @@ onUnmounted(() => {
         :has-more="auditHasMore"
         :search="auditSearch"
         :step-up-only="auditStepUpOnly"
+        :from-date="auditFromDate"
+        :to-date="auditToDate"
+        :action-filter="auditActionFilter"
+        :target-type-filter="auditTargetTypeFilter"
+        :actor-user-id="auditActorUserId"
+        :members="members"
+        :exporting="auditExporting"
         @update:search="auditSearch = $event"
         @update:step-up-only="auditStepUpOnly = $event"
+        @update:from-date="auditFromDate = $event"
+        @update:to-date="auditToDate = $event"
+        @update:action-filter="auditActionFilter = $event"
+        @update:target-type-filter="auditTargetTypeFilter = $event"
+        @update:actor-user-id="auditActorUserId = $event"
+        @clear-filters="clearAuditFilters"
+        @export="handleExportAudit"
         @inspect="inspectAudit = $event"
         @retry="reloadAudit"
         @load-more="loadMoreAudit"

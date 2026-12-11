@@ -1,11 +1,35 @@
-import { apiClient, requireWorkspaceId, type ApiEnvelope } from '@/api/client';
+import {
+  apiClient,
+  requireWorkspaceId,
+  type ApiEnvelope,
+  type BlobDownloadResult,
+} from '@/api/client';
 import type { GovernanceMode } from '@/api/governance';
 import type { WorkspaceRole } from '@/stores/authStore';
 import { formatChronoUtcRfc3339 } from '@/utils/format';
 
 export const ACTION_APIKEY_CREATE = 'apikey.create' as const;
 
-export type ChannelKind = 'webhook' | 'telegram';
+export const CHANNEL_KIND = {
+  WEBHOOK: 'webhook',
+  TELEGRAM: 'telegram',
+  SLACK: 'slack',
+  DISCORD: 'discord',
+  EMAIL: 'email',
+} as const;
+export type ChannelKind = (typeof CHANNEL_KIND)[keyof typeof CHANNEL_KIND];
+
+export const SMTP_TLS_MODE = {
+  STARTTLS: 'starttls',
+  SMTPS: 'smtps',
+} as const;
+export type SmtpTlsMode = (typeof SMTP_TLS_MODE)[keyof typeof SMTP_TLS_MODE];
+
+export const AUDIT_EXPORT_FORMAT = {
+  CSV: 'csv',
+  JSONL: 'jsonl',
+} as const;
+export type AuditExportFormat = (typeof AUDIT_EXPORT_FORMAT)[keyof typeof AUDIT_EXPORT_FORMAT];
 
 export interface RetentionPolicySummary {
   raw_metrics_days: number;
@@ -200,6 +224,15 @@ export interface WorkspaceSettingsDto {
   webhook_secret_masked: string | null;
   telegram_bot_token_masked: string | null;
   telegram_chat_id: string | null;
+  slack_webhook_url_masked?: string | null;
+  discord_webhook_url_masked?: string | null;
+  smtp_host?: string | null;
+  smtp_port?: number | null;
+  smtp_tls_mode?: SmtpTlsMode | null;
+  smtp_username?: string | null;
+  smtp_password_masked?: string | null;
+  smtp_from_email?: string | null;
+  smtp_to_emails?: string[] | null;
   require_mfa?: boolean;
   require_four_eyes?: boolean;
   governance_mode?: GovernanceMode;
@@ -228,6 +261,15 @@ export interface UpdateWorkspaceSettingsRequest {
   webhook_secret?: string | null;
   telegram_bot_token?: string | null;
   telegram_chat_id?: string | null;
+  slack_webhook_url?: string | null;
+  discord_webhook_url?: string | null;
+  smtp_host?: string | null;
+  smtp_port?: number | null;
+  smtp_tls_mode?: SmtpTlsMode | null;
+  smtp_username?: string | null;
+  smtp_password?: string | null;
+  smtp_from_email?: string | null;
+  smtp_to_emails?: string[] | null;
   require_mfa?: boolean;
   require_four_eyes?: boolean;
   governance_mode?: GovernanceMode;
@@ -253,6 +295,15 @@ export interface TestChannelRequest {
   webhook_secret?: string;
   telegram_bot_token?: string;
   telegram_chat_id?: string;
+  slack_webhook_url?: string;
+  discord_webhook_url?: string;
+  smtp_host?: string;
+  smtp_port?: number;
+  smtp_tls_mode?: SmtpTlsMode;
+  smtp_username?: string;
+  smtp_password?: string;
+  smtp_from_email?: string;
+  smtp_to_emails?: string[];
 }
 
 export interface ChannelTestOutcome {
@@ -355,6 +406,8 @@ export interface AuditEventDto {
   target_id: string;
   metadata: Record<string, unknown>;
   ip_addr: string | null;
+  user_agent?: string | null;
+  correlation_id?: string | null;
   occurred_at: string;
 }
 
@@ -372,7 +425,105 @@ export interface ListAuditFilter {
   action?: string;
   actor_user_id?: string;
   target_type?: string;
+  from?: string;
+  to?: string;
   q?: string;
+}
+
+export const ALLOWED_SMTP_PORTS = [25, 465, 587, 2525] as const;
+const SLACK_WEBHOOK_PREFIX = 'https://hooks.slack.com/services/';
+const DISCORD_WEBHOOK_PREFIX = 'https://discord.com/api/webhooks/';
+const DISCORD_LEGACY_WEBHOOK_PREFIX = 'https://discordapp.com/api/webhooks/';
+const SIMPLE_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function validateHttpsWebhookUrl(raw: string, label: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 2048) {
+    return `${label} webhook URL must be 1 to 2048 characters.`;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return `${label} webhook URL must be a valid HTTPS URL.`;
+  }
+  if (parsed.protocol !== 'https:') {
+    return `${label} webhook URL must use https://.`;
+  }
+  if (parsed.username || parsed.password) {
+    return `${label} webhook URL must not contain userinfo credentials.`;
+  }
+  if (!parsed.hostname || parsed.pathname.length < 2) {
+    return `${label} webhook URL must include a valid host and path.`;
+  }
+  return null;
+}
+
+export function validateSlackWebhookUrl(raw: string): string | null {
+  const baseErr = validateHttpsWebhookUrl(raw, 'Slack');
+  if (baseErr) return baseErr;
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith(SLACK_WEBHOOK_PREFIX) || trimmed.length <= SLACK_WEBHOOK_PREFIX.length) {
+    return `Slack webhook URL must start with ${SLACK_WEBHOOK_PREFIX}`;
+  }
+  return null;
+}
+
+export function validateDiscordWebhookUrl(raw: string): string | null {
+  const baseErr = validateHttpsWebhookUrl(raw, 'Discord');
+  if (baseErr) return baseErr;
+  const trimmed = raw.trim();
+  const validPrefix =
+    (trimmed.startsWith(DISCORD_WEBHOOK_PREFIX) && trimmed.length > DISCORD_WEBHOOK_PREFIX.length) ||
+    (trimmed.startsWith(DISCORD_LEGACY_WEBHOOK_PREFIX) &&
+      trimmed.length > DISCORD_LEGACY_WEBHOOK_PREFIX.length);
+  if (!validPrefix) {
+    return `Discord webhook URL must start with ${DISCORD_WEBHOOK_PREFIX} or ${DISCORD_LEGACY_WEBHOOK_PREFIX}`;
+  }
+  return null;
+}
+
+export interface SmtpConfigValidationInput {
+  host: string;
+  port: number;
+  tls_mode: SmtpTlsMode;
+  from: string;
+  to: readonly string[];
+}
+
+export function parseEmailRecipientList(raw: string): string[] {
+  return raw
+    .split(/[,\n;]+/)
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+}
+
+export function validateSmtpConfig(input: SmtpConfigValidationInput): string | null {
+  const host = input.host.trim();
+  if (!host || host.length > 255 || /\s|[:/]/.test(host)) {
+    return 'SMTP host must be a valid hostname without scheme or spaces.';
+  }
+  if (
+    !Number.isInteger(input.port) ||
+    !(ALLOWED_SMTP_PORTS as readonly number[]).includes(input.port)
+  ) {
+    return 'SMTP port must be one of 25, 465, 587, or 2525.';
+  }
+  if (input.tls_mode !== SMTP_TLS_MODE.STARTTLS && input.tls_mode !== SMTP_TLS_MODE.SMTPS) {
+    return 'SMTP TLS mode must be STARTTLS or SMTPS.';
+  }
+  if (!SIMPLE_EMAIL_RE.test(input.from.trim())) {
+    return 'SMTP From address must be a valid email address.';
+  }
+  if (input.to.length === 0) {
+    return 'At least one SMTP recipient email address is required.';
+  }
+  for (const addr of input.to) {
+    if (!SIMPLE_EMAIL_RE.test(addr.trim())) {
+      return `Invalid recipient email address: "${addr}".`;
+    }
+  }
+  return null;
 }
 
 export function parseTier3Integer(raw: string): number | null {
@@ -584,6 +735,19 @@ export async function revokeApiKey(id: string): Promise<ApiEnvelope<{ id: string
   );
 }
 
+function appendAuditFilterParams(
+  params: URLSearchParams,
+  filter: Omit<ListAuditFilter, 'cursor' | 'limit'>,
+): void {
+  if (filter.step_up !== undefined) params.set('step_up', String(filter.step_up));
+  if (filter.action?.trim()) params.set('action', filter.action.trim());
+  if (filter.actor_user_id?.trim()) params.set('actor_user_id', filter.actor_user_id.trim());
+  if (filter.target_type?.trim()) params.set('target_type', filter.target_type.trim());
+  if (filter.from?.trim()) params.set('from', filter.from.trim());
+  if (filter.to?.trim()) params.set('to', filter.to.trim());
+  if (filter.q?.trim()) params.set('q', filter.q.trim());
+}
+
 export async function listAuditEvents(
   filter: ListAuditFilter = {},
   signal?: AbortSignal,
@@ -591,12 +755,29 @@ export async function listAuditEvents(
   const params = new URLSearchParams();
   if (filter.cursor) params.set('cursor', filter.cursor);
   params.set('limit', String(Math.min(100, Math.max(1, filter.limit ?? 50))));
-  if (filter.step_up !== undefined) params.set('step_up', String(filter.step_up));
-  if (filter.action) params.set('action', filter.action);
-  if (filter.actor_user_id) params.set('actor_user_id', filter.actor_user_id);
-  if (filter.target_type) params.set('target_type', filter.target_type);
-  if (filter.q) params.set('q', filter.q);
+  appendAuditFilterParams(params, filter);
   return apiClient.request<AuditEventDto[]>(`/api/v1/audit?${params.toString()}`, {
+    method: 'GET',
+    signal,
+  });
+}
+
+export function buildAuditExportUrl(
+  format: AuditExportFormat,
+  filter: Omit<ListAuditFilter, 'cursor' | 'limit'> = {},
+): string {
+  const params = new URLSearchParams();
+  params.set('format', format);
+  appendAuditFilterParams(params, filter);
+  return `/api/v1/audit/export?${params.toString()}`;
+}
+
+export async function exportAuditEvents(
+  format: AuditExportFormat,
+  filter: Omit<ListAuditFilter, 'cursor' | 'limit'> = {},
+  signal?: AbortSignal,
+): Promise<BlobDownloadResult> {
+  return apiClient.requestBlob(buildAuditExportUrl(format, filter), {
     method: 'GET',
     signal,
   });

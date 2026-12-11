@@ -2,17 +2,20 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import {
+  MUTE_DURATION,
   ackIncident,
   deleteAlertRule,
   listAlertRules,
   listIncidents,
   listSlos,
+  muteAlertRule,
   resolveIncident,
   updateAlertRule,
   type AlertRuleDto,
   type AlertSeverity,
   type IncidentDto,
   type IncidentStatus,
+  type MuteDurationOption,
   type SloSummaryDto,
 } from '@/api/alerts';
 import { listHosts, type HostSummaryDto } from '@/api/hosts';
@@ -26,6 +29,7 @@ import BaseIcon from '@/components/common/BaseIcon.vue';
 import IncidentsTab from '@/components/alerts/IncidentsTab.vue';
 import AlertRulesTab from '@/components/alerts/AlertRulesTab.vue';
 import SloTab from '@/components/alerts/SloTab.vue';
+import HttpUptimeProbesPanel from '@/components/alerts/HttpUptimeProbesPanel.vue';
 import IncidentDetailDrawer from '@/components/alerts/IncidentDetailDrawer.vue';
 import AlertRuleModal from '@/components/alerts/AlertRuleModal.vue';
 import CertExpiryRadarTab from '@/components/alerts/CertExpiryRadarTab.vue';
@@ -158,6 +162,15 @@ const configuredChannelsCount = computed(() => {
   const kinds = new Set<string>();
   if (workspaceSettings.value?.webhook_url) kinds.add('webhook');
   if (workspaceSettings.value?.telegram_chat_id) kinds.add('telegram');
+  if (workspaceSettings.value?.slack_webhook_url_masked) {
+    kinds.add('slack');
+  }
+  if (workspaceSettings.value?.discord_webhook_url_masked) {
+    kinds.add('discord');
+  }
+  if (workspaceSettings.value?.smtp_host && workspaceSettings.value?.smtp_from_email) {
+    kinds.add('email');
+  }
   for (const r of rules.value) {
     for (const ch of r.notify_channels ?? []) {
       kinds.add(typeof ch === 'string' ? ch : ch.kind);
@@ -356,20 +369,26 @@ async function handleToggleRuleEnabled(rule: AlertRuleDto): Promise<void> {
   }
 }
 
-async function handleToggleSilence(rule: AlertRuleDto): Promise<void> {
+async function handleMuteRule(rule: AlertRuleDto, duration: MuteDurationOption): Promise<void> {
   busyId.value = rule.id;
   errorMessage.value = null;
-  const muted = rule.silenced_until && Date.parse(rule.silenced_until) > Date.now();
-  const nextSilence = muted ? null : new Date(Date.now() + 3600_000).toISOString();
   try {
-    const res = await updateAlertRule(rule.id, { silenced_until: nextSilence });
+    const res = await muteAlertRule(rule.id, duration);
     rules.value = rules.value.map((r) => (r.id === rule.id ? res.data : r));
-    actionNotice.value = muted ? `Unmuted "${rule.name}".` : `Silenced "${rule.name}" for 1h.`;
+    actionNotice.value =
+      duration === MUTE_DURATION.UNMUTE
+        ? `Unmuted "${rule.name}".`
+        : `Muted "${rule.name}" for ${duration}.`;
   } catch (err) {
-    errorMessage.value = err instanceof Error ? err.message : 'Failed to update rule silence window.';
+    errorMessage.value = err instanceof Error ? err.message : 'Failed to update rule mute window.';
   } finally {
     busyId.value = null;
   }
+}
+
+async function handleToggleSilence(rule: AlertRuleDto): Promise<void> {
+  const muted = Boolean(rule.silenced_until && Date.parse(rule.silenced_until) > Date.now());
+  await handleMuteRule(rule, muted ? MUTE_DURATION.UNMUTE : MUTE_DURATION.H1);
 }
 
 async function handleDeleteRule(rule: AlertRuleDto): Promise<void> {
@@ -492,6 +511,7 @@ onUnmounted(() => {
       @update:severity-filter="severityFilter = $event"
       @toggle-enabled="handleToggleRuleEnabled"
       @toggle-silence="handleToggleSilence"
+      @mute="handleMuteRule"
       @edit="openEditRule"
       @delete="handleDeleteRule"
       @create="openCreateRule"
@@ -499,14 +519,16 @@ onUnmounted(() => {
       @load-more="loadMoreRules"
     />
 
-    <SloTab
-      v-else-if="activeTab === ALERT_TAB.SLO"
-      :slos="slos"
-      :window-days="effectiveSloWindowDays"
-      :loading="loading"
-      :error="errorMessage"
-      @retry="loadAll"
-    />
+    <div v-else-if="activeTab === ALERT_TAB.SLO" class="slo-uptime-stack">
+      <SloTab
+        :slos="slos"
+        :window-days="effectiveSloWindowDays"
+        :loading="loading"
+        :error="errorMessage"
+        @retry="loadAll"
+      />
+      <HttpUptimeProbesPanel :is-operator-or-higher="auth.isOperatorOrHigher" />
+    </div>
 
     <CertExpiryRadarTab
       v-else
@@ -550,4 +572,5 @@ onUnmounted(() => {
   font-size: var(--text-caption);
 }
 .err-copy { flex: 1; }
+.slo-uptime-stack { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
 </style>

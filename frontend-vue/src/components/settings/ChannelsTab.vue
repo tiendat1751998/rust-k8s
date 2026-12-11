@@ -9,6 +9,7 @@ import {
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import EmptyState from '@/components/common/EmptyState.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
+import ExtendedChannelsPanel from '@/components/settings/ExtendedChannelsPanel.vue';
 
 const props = withDefaults(
   defineProps<{
@@ -241,6 +242,8 @@ async function runChannelTest(channel: 'webhook' | 'telegram'): Promise<void> {
           <span>Save Channel Settings</span>
         </button>
       </div>
+
+      <ExtendedChannelsPanel :settings="settings" @updated="emit('updated', $event)" />
     </template>
   </div>
 </template>

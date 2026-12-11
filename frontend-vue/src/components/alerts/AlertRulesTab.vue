@@ -1,11 +1,25 @@
 <script setup lang="ts">
-import { computed } from 'vue';
-import type { AlertRuleDto, AlertSeverity, NotifyChannelConfig } from '@/api/alerts';
+import { computed, onUnmounted, ref } from 'vue';
+import {
+  MUTE_DURATION,
+  alertMetricDisplayLabel,
+  type AlertRuleDto,
+  type AlertSeverity,
+  type MuteDurationOption,
+  type NotifyChannelConfig,
+} from '@/api/alerts';
 import EmptyState from '@/components/common/EmptyState.vue';
 import FilterToolbar from '@/components/common/FilterToolbar.vue';
 import OperationalTable, { type TableColumn } from '@/components/common/OperationalTable.vue';
-import { alertMetricLabel, alertOperatorSymbol, capitalizeLabel, formatRelativeTime } from '@/utils/format';
+import { alertOperatorSymbol, capitalizeLabel, formatRelativeTime } from '@/utils/format';
 import { PAGE_SELECT_UI } from '@/utils/selectUi';
+
+const MUTE_OPTIONS: readonly { value: MuteDurationOption; label: string }[] = [
+  { value: MUTE_DURATION.M15, label: 'Mute 15m' },
+  { value: MUTE_DURATION.H1, label: 'Mute 1h' },
+  { value: MUTE_DURATION.H8, label: 'Mute 8h' },
+  { value: MUTE_DURATION.H24, label: 'Mute 24h' },
+];
 
 const RULE_SEVERITY_ITEMS: { label: string; value: 'all' | AlertSeverity }[] = [
   { label: 'All Severities', value: 'all' },
@@ -30,12 +44,53 @@ const emit = defineEmits<{
   'update:severityFilter': [value: 'all' | AlertSeverity];
   'toggle-enabled': [rule: AlertRuleDto];
   'toggle-silence': [rule: AlertRuleDto];
+  mute: [rule: AlertRuleDto, duration: MuteDurationOption];
   edit: [rule: AlertRuleDto];
   delete: [rule: AlertRuleDto];
   create: [];
   retry: [];
   'load-more': [];
 }>();
+
+const openMuteMenuId = ref<string | null>(null);
+
+function closeMuteMenu(): void {
+  openMuteMenuId.value = null;
+  window.removeEventListener('keydown', handleWindowKeydown);
+  document.removeEventListener('click', handleDocumentClick);
+}
+
+function handleWindowKeydown(ev: KeyboardEvent): void {
+  if (ev.key === 'Escape' && openMuteMenuId.value) {
+    closeMuteMenu();
+  }
+}
+
+function handleDocumentClick(ev: MouseEvent): void {
+  if (!openMuteMenuId.value) return;
+  const target = ev.target as HTMLElement | null;
+  if (target?.closest('.mute-menu-wrap')) return;
+  closeMuteMenu();
+}
+
+function toggleMuteMenu(ruleId: string): void {
+  if (openMuteMenuId.value === ruleId) {
+    closeMuteMenu();
+    return;
+  }
+  openMuteMenuId.value = ruleId;
+  window.addEventListener('keydown', handleWindowKeydown);
+  document.addEventListener('click', handleDocumentClick);
+}
+
+function pickMuteDuration(rule: AlertRuleDto, duration: MuteDurationOption): void {
+  closeMuteMenu();
+  emit('mute', rule, duration);
+}
+
+onUnmounted(() => {
+  closeMuteMenu();
+});
 
 const asRule = (row: Record<string, unknown>): AlertRuleDto => row as unknown as AlertRuleDto;
 
@@ -129,7 +184,7 @@ function severityBadgeClass(sev: AlertSeverity): string {
       </template>
 
       <template #cell-condition="{ row }">
-        {{ alertMetricLabel(asRule(row).metric_name) }} {{ alertOperatorSymbol(asRule(row).operator) }} {{ asRule(row).threshold }} / {{ asRule(row).window_secs }}s
+        {{ alertMetricDisplayLabel(asRule(row).metric_name) }} {{ alertOperatorSymbol(asRule(row).operator) }} {{ asRule(row).threshold }} / {{ asRule(row).window_secs }}s
       </template>
 
       <template #cell-severity="{ row }">
@@ -170,14 +225,42 @@ function severityBadgeClass(sev: AlertSeverity): string {
 
       <template #cell-actions="{ row }">
         <div v-if="isOperatorOrHigher" class="row-actions">
-          <button
-            type="button"
-            class="btn btn-secondary btn-xs"
-            :disabled="busyId === asRule(row).id"
-            @click="emit('toggle-silence', asRule(row))"
-          >
-            {{ isSilencedNow(asRule(row).silenced_until) ? 'Unmute' : 'Silence 1h' }}
-          </button>
+          <div class="mute-menu-wrap">
+            <button
+              type="button"
+              class="btn btn-secondary btn-xs"
+              aria-haspopup="menu"
+              :aria-expanded="openMuteMenuId === asRule(row).id"
+              :data-testid="`rule-mute-menu-btn-${asRule(row).id}`"
+              :disabled="busyId === asRule(row).id"
+              @click="toggleMuteMenu(asRule(row).id)"
+            >
+              {{ isSilencedNow(asRule(row).silenced_until) ? 'Muted ▾' : 'Mute ▾' }}
+            </button>
+            <div v-if="openMuteMenuId === asRule(row).id" class="mute-popover card" role="menu">
+              <button
+                v-for="opt in MUTE_OPTIONS"
+                :key="opt.value"
+                type="button"
+                role="menuitem"
+                class="mute-opt-btn"
+                :data-testid="`rule-mute-opt-${opt.value}`"
+                @click="pickMuteDuration(asRule(row), opt.value)"
+              >
+                {{ opt.label }}
+              </button>
+              <button
+                v-if="isSilencedNow(asRule(row).silenced_until)"
+                type="button"
+                role="menuitem"
+                class="mute-opt-btn is-unmute"
+                data-testid="rule-mute-opt-unmute"
+                @click="pickMuteDuration(asRule(row), MUTE_DURATION.UNMUTE)"
+              >
+                Unmute
+              </button>
+            </div>
+          </div>
           <button
             type="button"
             class="btn btn-secondary btn-xs"
@@ -206,7 +289,7 @@ function severityBadgeClass(sev: AlertSeverity): string {
           </span>
         </div>
         <div class="sub-copy font-mono">
-          {{ alertMetricLabel(asRule(row).metric_name) }} {{ alertOperatorSymbol(asRule(row).operator) }} {{ asRule(row).threshold }} / {{ asRule(row).window_secs }}s
+          {{ alertMetricDisplayLabel(asRule(row).metric_name) }} {{ alertOperatorSymbol(asRule(row).operator) }} {{ asRule(row).threshold }} / {{ asRule(row).window_secs }}s
         </div>
         <div v-if="isOperatorOrHigher" class="row-actions mobile-actions">
           <button
@@ -221,9 +304,9 @@ function severityBadgeClass(sev: AlertSeverity): string {
             type="button"
             class="btn btn-secondary btn-xs"
             :disabled="busyId === asRule(row).id"
-            @click="emit('toggle-silence', asRule(row))"
+            @click="pickMuteDuration(asRule(row), isSilencedNow(asRule(row).silenced_until) ? MUTE_DURATION.UNMUTE : MUTE_DURATION.H1)"
           >
-            {{ isSilencedNow(asRule(row).silenced_until) ? 'Unmute' : 'Silence 1h' }}
+            {{ isSilencedNow(asRule(row).silenced_until) ? 'Unmute' : 'Mute 1h' }}
           </button>
           <button type="button" class="btn btn-secondary btn-xs" @click="emit('edit', asRule(row))">Edit</button>
           <button
@@ -255,6 +338,12 @@ function severityBadgeClass(sev: AlertSeverity): string {
 .mobile-actions { justify-content: flex-start; }
 .m-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .load-more-row { display: flex; justify-content: center; }
+.mute-menu-wrap { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.mute-popover { display: inline-flex; align-items: center; gap: 2px; padding: 2px 4px; background-color: var(--bg-elevated); border: 1px solid var(--color-border-strong); border-radius: var(--rounded-md); box-shadow: var(--shadow-xs); flex-wrap: wrap; }
+.mute-opt-btn { padding: 4px 6px; border: 0; border-radius: var(--rounded-sm); background: transparent; color: var(--text-primary); font-size: var(--text-caption); white-space: nowrap; cursor: pointer; }
+.mute-opt-btn:hover { background-color: var(--bg-tonal-subtle); }
+.mute-opt-btn:focus-visible { outline: var(--focus-ring-width) solid var(--focus-ring); outline-offset: 1px; }
+.mute-opt-btn.is-unmute { color: var(--color-primary); font-weight: 600; }
 
 .switch-btn {
   min-width: 36px;

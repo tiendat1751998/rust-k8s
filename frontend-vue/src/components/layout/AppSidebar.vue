@@ -27,6 +27,7 @@ const NAV_GROUPS: NavGroup[] = [
       { to: '/', label: 'Overview', icon: 'overview', requiredAnyCapabilities: ROUTE_CAPABILITY_MAP['/'] },
       { to: '/hosts', label: 'Nodes & Clusters', icon: 'hosts', requiredAnyCapabilities: ROUTE_CAPABILITY_MAP['/hosts'] },
       { to: '/workloads', label: 'Workloads', icon: 'workloads', requiredAnyCapabilities: ROUTE_CAPABILITY_MAP['/workloads'] },
+      { to: '/github', label: 'GitHub & GitOps', icon: 'git-branch', requiredAnyCapabilities: ROUTE_CAPABILITY_MAP['/github'] },
       { to: '/logs', label: 'Log Stream', icon: 'logs', requiredAnyCapabilities: ROUTE_CAPABILITY_MAP['/logs'] },
     ],
   },

@@ -53,6 +53,7 @@ pub struct RetentionConfig {
     pub metrics_1m_days: i64,
     pub audit_events_days: i64,
     pub otel_spans_days: i64,
+    pub git_webhook_deliveries_days: i64,
     pub raw_upcoming_days: u64,
     pub monthly_upcoming_months: u32,
 }
@@ -65,6 +66,7 @@ impl RetentionConfig {
             metrics_1m_days: 90,
             audit_events_days: 365,
             otel_spans_days: 7,
+            git_webhook_deliveries_days: 30,
             raw_upcoming_days: 3,
             monthly_upcoming_months: 2,
         }
@@ -125,6 +127,9 @@ pub struct TimingsConfig {
     pub db_ops_dump_timeout: Duration,
     pub db_ops_dump_chunk_timeout: Duration,
     pub db_ops_dump_lease_grace: Duration,
+    pub git_hub_http_connect_timeout: Duration,
+    pub git_hub_http_timeout: Duration,
+    pub git_hub_webhook_register_lease_ttl: Duration,
 }
 
 impl TimingsConfig {
@@ -411,6 +416,13 @@ pub(super) fn parse_retention(
         metrics_1m_days: parse_range(map, "METRICS_1M_RETENTION_DAYS", 90_i64, 1, 3_650)?,
         audit_events_days: parse_range(map, "AUDIT_RETENTION_DAYS", 365_i64, 1, 3_650)?,
         otel_spans_days: parse_range(map, "OTEL_SPAN_RETENTION_DAYS", 7_i64, 1, 90)?,
+        git_webhook_deliveries_days: parse_range(
+            map,
+            "GIT_WEBHOOK_DELIVERY_RETENTION_DAYS",
+            30_i64,
+            1,
+            365,
+        )?,
         raw_upcoming_days: parse_range(map, "PARTITION_RAW_UPCOMING_DAYS", 3_u64, 1, 90)?,
         monthly_upcoming_months: parse_range(
             map,
@@ -577,6 +589,28 @@ pub(super) fn parse_timings(map: &mut HashMap<String, String>) -> anyhow::Result
     .min(long_ops_rpc_ceiling);
     let db_ops_dump_chunk_timeout = Duration::from_secs(30).min(long_ops_rpc_ceiling);
     let db_ops_dump_lease_grace = Duration::from_secs(60);
+    let git_hub_http_connect_timeout_raw = Duration::from_secs(parse_range(
+        map,
+        "GIT_HUB_HTTP_CONNECT_TIMEOUT_SECS",
+        5_u64,
+        1,
+        15,
+    )?);
+    let git_hub_http_timeout_raw = Duration::from_secs(parse_range(
+        map,
+        "GIT_HUB_HTTP_TIMEOUT_SECS",
+        15_u64,
+        3,
+        60,
+    )?);
+    ensure!(
+        git_hub_http_timeout_raw >= git_hub_http_connect_timeout_raw,
+        "GIT_HUB_HTTP_TIMEOUT_SECS must be >= GIT_HUB_HTTP_CONNECT_TIMEOUT_SECS"
+    );
+    let git_hub_http_timeout = git_hub_http_timeout_raw.min(long_ops_rpc_ceiling);
+    let git_hub_http_connect_timeout = git_hub_http_connect_timeout_raw.min(git_hub_http_timeout);
+    let git_hub_webhook_register_lease_ttl =
+        git_hub_http_timeout.saturating_add(Duration::from_secs(15));
     Ok(TimingsConfig {
         http_request_timeout: parse_secs(map, "HTTP_REQUEST_TIMEOUT_SECS", 15, 3_600)?,
         http_long_ops_timeout,
@@ -618,6 +652,9 @@ pub(super) fn parse_timings(map: &mut HashMap<String, String>) -> anyhow::Result
         db_ops_dump_timeout,
         db_ops_dump_chunk_timeout,
         db_ops_dump_lease_grace,
+        git_hub_http_connect_timeout,
+        git_hub_http_timeout,
+        git_hub_webhook_register_lease_ttl,
     })
 }
 
@@ -1825,9 +1862,37 @@ mod tests {
             ("DB_OPS_QUERY_TIMEOUT_SECS", "31"),
             ("DB_OPS_DUMP_TIMEOUT_SECS", "14"),
             ("DB_OPS_DUMP_TIMEOUT_SECS", "281"),
+            ("GIT_HUB_HTTP_CONNECT_TIMEOUT_SECS", "0"),
+            ("GIT_HUB_HTTP_CONNECT_TIMEOUT_SECS", "16"),
+            ("GIT_HUB_HTTP_TIMEOUT_SECS", "2"),
+            ("GIT_HUB_HTTP_TIMEOUT_SECS", "61"),
         ] {
             let mut bad = HashMap::from([(k.to_owned(), v.to_owned())]);
             assert!(parse_timings(&mut bad).is_err(), "{k}={v} must fail fast");
+        }
+
+        assert_eq!(
+            def_timings.git_hub_http_connect_timeout,
+            Duration::from_secs(5)
+        );
+        assert_eq!(def_timings.git_hub_http_timeout, Duration::from_secs(15));
+        let mut cross_bad = HashMap::from([
+            (
+                "GIT_HUB_HTTP_CONNECT_TIMEOUT_SECS".to_owned(),
+                "12".to_owned(),
+            ),
+            ("GIT_HUB_HTTP_TIMEOUT_SECS".to_owned(), "10".to_owned()),
+        ]);
+        assert!(parse_timings(&mut cross_bad).is_err());
+
+        let ret_def = parse_retention(&mut HashMap::new()).unwrap();
+        assert_eq!(ret_def.git_webhook_deliveries_days, 30);
+        for bad_days in ["0", "366", "-1"] {
+            let mut m = HashMap::from([(
+                "GIT_WEBHOOK_DELIVERY_RETENTION_DAYS".to_owned(),
+                bad_days.to_owned(),
+            )]);
+            assert!(parse_retention(&mut m).is_err());
         }
     }
 }

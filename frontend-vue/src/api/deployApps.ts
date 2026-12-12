@@ -139,6 +139,8 @@ export interface DeployAppDto {
   clear_docker_network?: boolean;
   volume_bindings?: DeployVolumeBinding[];
   allow_existing_volumes?: boolean;
+  git_provider_id?: string | null;
+  repo_full_name?: string | null;
 }
 
 export interface CreateDeployAppRequest {
@@ -160,6 +162,8 @@ export interface CreateDeployAppRequest {
   clear_docker_network?: boolean;
   volume_bindings?: DeployVolumeBinding[];
   allow_existing_volumes?: boolean;
+  git_provider_id?: string | null;
+  repo_full_name?: string | null;
 }
 
 export interface UpdateDeployAppRequest {
@@ -181,6 +185,9 @@ export interface UpdateDeployAppRequest {
   clear_docker_network?: boolean;
   volume_bindings?: DeployVolumeBinding[];
   allow_existing_volumes?: boolean;
+  git_provider_id?: string | null;
+  repo_full_name?: string | null;
+  clear_git_provider?: boolean;
 }
 
 export interface DeployEnvVarDto {
@@ -222,12 +229,15 @@ export interface DeployAppSpecInput {
   healthcheck_timeout_secs?: number | null;
   auto_deploy?: boolean; require_approval?: boolean;
   target_port?: number | null; host_port?: number | null;
+  git_provider_id?: string | null;
+  repo_full_name?: string | null;
 }
 
 export interface DeployAppUpdateClearFlags {
   clear_memory_mb?: boolean;
   clear_cpu_millicores?: boolean;
   clear_docker_network?: boolean;
+  clear_git_provider?: boolean;
 }
 
 export const deriveDeploySlug = (name: string): string =>
@@ -380,6 +390,14 @@ function normalizeSpecFields(input: DeployAppSpecInput): Record<string, unknown>
     healthcheck_path: input.healthcheck_path,
     healthcheck_timeout_secs: input.healthcheck_timeout_secs,
   });
+  const normalizedGitProviderId = input.git_provider_id?.trim() || null;
+  if (normalizedGitProviderId) {
+    obj.git_provider_id = normalizedGitProviderId;
+  }
+  const normalizedRepoFullName = input.repo_full_name?.trim() || null;
+  if (normalizedRepoFullName) {
+    obj.repo_full_name = normalizedRepoFullName;
+  }
   return obj;
 }
 
@@ -404,6 +422,9 @@ export function buildDeployAppUpdateApprovalPayload(
   }
   if (clear?.clear_docker_network) {
     payload.clear_docker_network = true;
+  }
+  if (clear?.clear_git_provider) {
+    payload.clear_git_provider = true;
   }
   return payload;
 }

@@ -510,8 +510,8 @@ async fn stage8_m1_class1_role_policy_crud_permissions_and_fencing_pg16() {
                     rls_tables.insert(name);
                 }
             }
-            assert_eq!(rows.len(), 46);
-            assert_eq!(rls_tables.len(), 37);
+            assert_eq!(rows.len(), 48);
+            assert_eq!(rls_tables.len(), 39);
             for iam_tbl in ["iam_roles", "iam_member_roles", "iam_resource_grants"] {
                 assert!(
                     rls_tables.contains(iam_tbl),

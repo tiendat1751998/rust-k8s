@@ -66,7 +66,11 @@ export type IconName =
   | 'cpu'
   | 'network'
   | 'wrench'
-  | 'zap';
+  | 'zap'
+  | 'git-branch'
+  | 'git-pull-request'
+  | 'git-commit'
+  | 'git-merge';
 
 const ICON_MAP: Record<string, string> = {
   overview: 'lucide:layout-dashboard',
@@ -130,6 +134,10 @@ const ICON_MAP: Record<string, string> = {
   layers: 'lucide:layers',
   lock: 'lucide:lock',
   globe: 'lucide:globe',
+  'git-branch': 'lucide:git-branch',
+  'git-pull-request': 'lucide:git-pull-request',
+  'git-commit': 'lucide:git-commit-horizontal',
+  'git-merge': 'lucide:git-merge',
 };
 
 const props = withDefaults(

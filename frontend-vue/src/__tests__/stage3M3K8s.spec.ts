@@ -142,12 +142,13 @@ describe('Stage 3 M3-C K8s Multi-Doc Diff/SSA, Helm v3, Topology DAG, RBAC & Tun
     document.body.innerHTML = '';
   });
 
-  it('Class 1: preserves 9 canonical routes and matches M3-A 4-Eyes JSON contracts & YAML privilege detection', () => {
+  it('Class 1: preserves 10 canonical routes and matches M3-A 4-Eyes JSON contracts & YAML privilege detection', () => {
     expect(CANONICAL_ROUTES).toEqual([
       '/login',
       '/',
       '/hosts',
       '/workloads',
+      '/github',
       '/logs',
       '/alerts',
       '/backups',

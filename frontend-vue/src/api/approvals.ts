@@ -144,6 +144,8 @@ const APPROVAL_ACTION_LABELS: Record<string, string> = {
   'iam.role.mutate': 'Mutate IAM Role',
   'iam.role.delete': 'Delete IAM Role',
   'iam.member_policy.update': 'Update Member IAM Policy',
+  'git_provider.mutate': 'Mutate Git Provider / Webhook',
+  'git_provider.delete': 'Delete Git Provider',
 };
 
 export function formatApprovalActionLabel(actionKind: string | null | undefined): string {

@@ -203,12 +203,13 @@ describe('Stage 3 M4-C Logs Explorer, S3 Cold Archives & OTel Trace Waterfall UI
     document.body.innerHTML = '';
   });
 
-  it('Class 1: preserves 9 canonical routes, formats duration units, validates until >= since, and enforces M4-A API contracts & waterfall math', async () => {
+  it('Class 1: preserves 10 canonical routes, formats duration units, validates until >= since, and enforces M4-A API contracts & waterfall math', async () => {
     expect(CANONICAL_ROUTES).toEqual([
       '/login',
       '/',
       '/hosts',
       '/workloads',
+      '/github',
       '/logs',
       '/alerts',
       '/backups',

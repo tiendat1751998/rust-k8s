@@ -20,13 +20,14 @@ pub use audit_chain::{
     verify_workspace_audit_chain,
 };
 pub use partitions::{
-    ensure_upcoming_partitions, prune_expired_ephemeral_and_rate_limits, prune_expired_partitions,
+    ensure_upcoming_partitions, prune_expired_ephemeral_and_rate_limits,
+    prune_expired_git_webhook_deliveries, prune_expired_partitions,
 };
 
 use crate::aws::{AwsCredentialProvider, fetch_rds_auth_token};
 use crate::config::{AppConfig, AwsEnvConfig, DatabasePoolConfig, RdsAuthMode, RdsConfig};
 
-/// Embedded SQLx migrator resolving `crates/control-plane/migrations/0001..0021_*.sql`.
+/// Embedded SQLx migrator resolving `crates/control-plane/migrations/0001..0022_*.sql`.
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
 /// Immutable audit row payload inserted via [`record_audit_event`] inside an active RLS transaction.
@@ -387,6 +388,7 @@ mod tests {
                 (19, "stage5 m5 cicd and db ops"),
                 (20, "stage6 deep devops"),
                 (21, "stage8 iam custom roles and grants"),
+                (22, "stage8 git providers and repo bindings"),
             ]
         );
     }

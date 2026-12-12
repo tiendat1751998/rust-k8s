@@ -168,12 +168,13 @@ describe('Stage 3 M2-C Docker Stacks, Volumes, Networks, Images & Registries UI'
     document.body.innerHTML = '';
   });
 
-  it('Class 1: preserves exact 9 canonical routes and validates M2 contracts & canonical 4-Eyes JSON ordering', () => {
+  it('Class 1: preserves exact 10 canonical routes and validates M2 contracts & canonical 4-Eyes JSON ordering', () => {
     expect(CANONICAL_ROUTES).toEqual([
       '/login',
       '/',
       '/hosts',
       '/workloads',
+      '/github',
       '/logs',
       '/alerts',
       '/backups',

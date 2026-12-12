@@ -97,12 +97,55 @@ impl GitopsRejectReason {
     }
 }
 
+/// Fixed bounded outcome labels for `control_plane_git_hub_webhooks_total`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub enum GitHubWebhookOutcome {
+    Received = 0,
+    Matched = 1,
+    DeployQueued = 2,
+    ApprovalPending = 3,
+    Ignored = 4,
+    Duplicate = 5,
+    Failed = 6,
+    Rejected = 7,
+}
+
+impl GitHubWebhookOutcome {
+    const ALL: [Self; 8] = [
+        Self::Received,
+        Self::Matched,
+        Self::DeployQueued,
+        Self::ApprovalPending,
+        Self::Ignored,
+        Self::Duplicate,
+        Self::Failed,
+        Self::Rejected,
+    ];
+
+    pub const fn as_label(self) -> &'static str {
+        match self {
+            Self::Received => "received",
+            Self::Matched => "matched",
+            Self::DeployQueued => "deploy_queued",
+            Self::ApprovalPending => "approval_pending",
+            Self::Ignored => "ignored",
+            Self::Duplicate => "duplicate",
+            Self::Failed => "failed",
+            Self::Rejected => "rejected",
+        }
+    }
+}
+
 /// Lock-free atomic HTTP request and error counters exposed on `GET /metrics`.
 #[derive(Debug)]
 pub struct HttpMetrics {
     requests_total: AtomicU64,
     errors_5xx_total: AtomicU64,
     gitops_rejected_total: [AtomicU64; 7],
+    git_hub_upstream_requests_total: AtomicU64,
+    git_hub_upstream_errors_total: AtomicU64,
+    git_hub_webhooks_total: [AtomicU64; 8],
     latency: LatencyHistogram,
     started_at: Instant,
 }
@@ -113,9 +156,25 @@ impl HttpMetrics {
             requests_total: AtomicU64::new(0),
             errors_5xx_total: AtomicU64::new(0),
             gitops_rejected_total: std::array::from_fn(|_| AtomicU64::new(0)),
+            git_hub_upstream_requests_total: AtomicU64::new(0),
+            git_hub_upstream_errors_total: AtomicU64::new(0),
+            git_hub_webhooks_total: std::array::from_fn(|_| AtomicU64::new(0)),
             latency: LatencyHistogram::new(),
             started_at: Instant::now(),
         }
+    }
+
+    pub fn record_git_hub_upstream_request(&self, is_error: bool) {
+        self.git_hub_upstream_requests_total
+            .fetch_add(1, Ordering::Relaxed);
+        if is_error {
+            self.git_hub_upstream_errors_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn record_git_hub_webhook(&self, outcome: GitHubWebhookOutcome) {
+        self.git_hub_webhooks_total[outcome as usize].fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn record_gitops_webhook_rejected(&self, reason: GitopsRejectReason) {
@@ -321,6 +380,32 @@ pub async fn metrics(
         body.push_str(&format!(
             "control_plane_gitops_webhook_rejected_total{{reason=\"{}\"}} {count}\n",
             reason.as_label()
+        ));
+    }
+    let gh_up_total = state
+        .http_metrics
+        .git_hub_upstream_requests_total
+        .load(Ordering::Relaxed);
+    let gh_up_err = state
+        .http_metrics
+        .git_hub_upstream_errors_total
+        .load(Ordering::Relaxed);
+    body.push_str(&format!(
+        "# HELP control_plane_git_hub_upstream_requests_total Total outbound Git Hub provider API requests.\n\
+         # TYPE control_plane_git_hub_upstream_requests_total counter\n\
+         control_plane_git_hub_upstream_requests_total {gh_up_total}\n\
+         # HELP control_plane_git_hub_upstream_errors_total Total failed outbound Git Hub provider API requests.\n\
+         # TYPE control_plane_git_hub_upstream_errors_total counter\n\
+         control_plane_git_hub_upstream_errors_total {gh_up_err}\n\
+         # HELP control_plane_git_hub_webhooks_total Total inbound Git Hub provider webhook deliveries by outcome.\n\
+         # TYPE control_plane_git_hub_webhooks_total counter\n"
+    ));
+    for outcome in GitHubWebhookOutcome::ALL {
+        let count =
+            state.http_metrics.git_hub_webhooks_total[outcome as usize].load(Ordering::Relaxed);
+        body.push_str(&format!(
+            "control_plane_git_hub_webhooks_total{{outcome=\"{}\"}} {count}\n",
+            outcome.as_label()
         ));
     }
     metrics.latency().write_prometheus(

@@ -88,17 +88,17 @@ fn assert_security_headers(h: &HeaderMap) {
 
 fn extract_asset_path(html: &str, attr_prefix: &str, ext: &str) -> String {
     let needle = format!("{attr_prefix}/assets/");
-    let start = html
-        .find(&needle)
-        .unwrap_or_else(|| panic!("missing `{needle}` in embedded index.html: {html}"));
-    let rest = &html[start + attr_prefix.len()..];
-    let end = rest.find('"').expect("closing quote for asset URL");
-    let path = &rest[..end];
-    assert!(
-        path.starts_with("/assets/") && path.ends_with(ext),
-        "bad asset `{path}`"
-    );
-    path.to_owned()
+    let mut cursor = html;
+    while let Some(start) = cursor.find(&needle) {
+        let rest = &cursor[start + attr_prefix.len()..];
+        let end = rest.find('"').expect("closing quote for asset URL");
+        let path = &rest[..end];
+        if path.starts_with("/assets/") && path.ends_with(ext) {
+            return path.to_owned();
+        }
+        cursor = &rest[end..];
+    }
+    panic!("missing `{needle}...{ext}` in embedded index.html: {html}");
 }
 
 #[tokio::test]
@@ -113,6 +113,8 @@ async fn spa_routes_serve_index_html_with_no_cache_and_security_headers() {
         "/hosts/",
         "/hosts?tab=clusters",
         "/workloads",
+        "/github",
+        "/github?tab=traceability",
         "/logs",
         "/alerts",
         "/backups",

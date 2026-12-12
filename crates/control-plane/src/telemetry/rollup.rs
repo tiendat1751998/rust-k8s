@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::config::RetentionConfig;
 use crate::db::{
     begin_workspace_tx, ensure_upcoming_partitions, prune_expired_ephemeral_and_rate_limits,
-    prune_expired_partitions,
+    prune_expired_git_webhook_deliveries, prune_expired_partitions,
 };
 use crate::ha::advisory_leader::{
     AdvisoryLeaderElection, LOCK_PARTITIONS, LOCK_ROLLUP, LOCK_UNLOGGED_GC,
@@ -156,7 +156,11 @@ async fn maintain_partitions_isolated(
     }
 }
 
-async fn maintain_auth_ephemeral_isolated(app_pool: &PgPool, rate_limit_window: Duration) {
+async fn maintain_auth_ephemeral_isolated(
+    app_pool: &PgPool,
+    rate_limit_window: Duration,
+    git_webhook_retention_days: i64,
+) {
     match prune_expired_ephemeral_and_rate_limits(app_pool, rate_limit_window).await {
         Ok((tokens, limits)) if tokens > 0 || limits > 0 => {
             tracing::info!(
@@ -168,6 +172,20 @@ async fn maintain_auth_ephemeral_isolated(app_pool: &PgPool, rate_limit_window: 
         Ok(_) => {}
         Err(err) => {
             tracing::warn!(error = %err, "failed pruning expired UNLOGGED auth tables");
+        }
+    }
+    match prune_expired_git_webhook_deliveries(app_pool, Utc::now(), git_webhook_retention_days)
+        .await
+    {
+        Ok(deleted) if deleted > 0 => {
+            tracing::info!(
+                deleted_git_webhook_deliveries = deleted,
+                "pruned expired git webhook deliveries"
+            );
+        }
+        Ok(_) => {}
+        Err(err) => {
+            tracing::warn!(error = %err, "failed pruning expired git webhook deliveries");
         }
     }
 }
@@ -338,6 +356,7 @@ pub fn spawn_rollup_worker_with_leader(
                             maintain_auth_ephemeral_isolated(
                                 &app_pool_cycle,
                                 auth_rate_limit_window,
+                                retention.git_webhook_deliveries_days,
                             )
                             .await;
                         }

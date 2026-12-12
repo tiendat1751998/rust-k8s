@@ -13,6 +13,7 @@ mod docker_ops_wire;
 pub mod docker_stacks;
 pub mod error;
 pub mod git_deploy;
+pub mod git_hub;
 pub mod governance;
 pub mod host_files;
 pub mod host_files_ext;
@@ -173,6 +174,21 @@ pub use git_deploy::{
     MIN_DEPLOY_HEALTHCHECK_TIMEOUT_SECS, MIN_DEPLOY_MEMORY_MB, PROXY_ENV_DENYLIST,
     is_blocked_proxy_env_key, validate_commit_sha, validate_deploy_image_tag, validate_deploy_slug,
     validate_git_branch, validate_healthcheck_path, validate_relative_repo_path,
+};
+pub use git_hub::{
+    CreateGitProviderRequest, DEFAULT_GITHUB_API_BASE_URL, DEFAULT_GITLAB_API_BASE_URL,
+    DeleteGitProviderResponse, GIT_HUB_HTTP_MAX_CONCURRENCY, GitBranchDto, GitCommitDto,
+    GitCursorListResponse, GitDeliveryStatus, GitPagedListResponse, GitProviderDto,
+    GitProviderKind, GitPullRequestDto, GitPullRequestState, GitRepoDto, GitTraceabilityReleaseDto,
+    GitTraceabilityRowDto, GitTraceabilitySyncState, GitWebhookDeliveryDto,
+    GitWebhookIngestResponse, MAX_GIT_AUTH_TOKEN_BYTES, MAX_GIT_PROVIDER_NAME_LEN,
+    MAX_GIT_PROVIDERS_PER_WORKSPACE, MAX_GIT_REPO_FULL_NAME_LEN, MAX_GIT_UPSTREAM_RESPONSE_BYTES,
+    MAX_GIT_WEBHOOK_BODY_BYTES, MAX_GIT_WEBHOOK_EVENTS, MAX_GIT_WEBHOOK_PAYLOAD_SUMMARY_BYTES,
+    MAX_GIT_WEBHOOK_SECRET_BYTES, MAX_RELEASES_PER_TRACEABILITY_ROW, MIN_GIT_WEBHOOK_SECRET_BYTES,
+    RegisterGitWebhookRequest, RegisterGitWebhookResponse, UpdateGitProviderRequest,
+    VerifyGitProviderResponse, normalize_git_webhook_events, validate_git_auth_token,
+    validate_git_provider_name, validate_git_webhook_secret, validate_repo_full_name,
+    validate_repo_full_name_for_kind,
 };
 pub use governance::GovernanceMode;
 pub use host_files::{

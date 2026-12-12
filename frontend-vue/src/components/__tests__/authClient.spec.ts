@@ -345,12 +345,13 @@ describe('T013 Auth, API Client & Router Guards', () => {
     wrapper.unmount();
   });
 
-  it('enforces all 9 canonical routes, unauthenticated redirects, and admin /settings guard', async () => {
+  it('enforces all 10 canonical routes, unauthenticated redirects, and admin /settings guard', async () => {
     expect(CANONICAL_ROUTES).toEqual([
       '/login',
       '/',
       '/hosts',
       '/workloads',
+      '/github',
       '/logs',
       '/alerts',
       '/backups',

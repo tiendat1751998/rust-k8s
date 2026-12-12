@@ -143,7 +143,7 @@ async fn release_dedup_leases(pool: &PgPool, leases: &[(String, Uuid)]) {
     }
 }
 
-async fn queue_webhook_approval_in_tx(
+pub(crate) async fn queue_webhook_approval_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     state: &AppState,
     req_id: &RequestId,

@@ -209,6 +209,7 @@ export const ROUTE_CAPABILITY_MAP: Record<string, readonly Capability[]> = {
     CAPABILITY.HOST_FILES_READ,
   ],
   '/workloads': [CAPABILITY.DOCKER_READ, CAPABILITY.K8S_READ, CAPABILITY.DEPLOY_READ],
+  '/github': [CAPABILITY.GITHUB_MANAGE, CAPABILITY.DEPLOY_READ],
   '/logs': [CAPABILITY.LOGS_READ],
   '/alerts': [CAPABILITY.ALERTS_READ],
   '/backups': [

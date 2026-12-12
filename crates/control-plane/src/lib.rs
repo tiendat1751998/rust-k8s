@@ -15,6 +15,7 @@ pub mod db_ops;
 pub mod deploy;
 pub mod ephemeral;
 pub mod error;
+pub mod git_hub;
 pub mod ha;
 pub mod http;
 pub mod inventory;
@@ -201,6 +202,7 @@ pub struct AppState {
     pub rca_queue: alerts::rca::RcaQueue,
     pub script_run_sem: Arc<Semaphore>,
     pub helm_repo_fetch_sem: Arc<Semaphore>,
+    pub git_hub_http_sem: Arc<Semaphore>,
     pub deploy_sem: Arc<Semaphore>,
     pub gitops_rl: Arc<automation::gitops::GitopsWebhookRateLimiter>,
     pub active_job_streams: Arc<ActiveJobStreams>,
@@ -290,6 +292,7 @@ impl AppState {
             config.script_runner.max_concurrent_runs.max(1),
         ));
         let helm_repo_fetch_sem = Arc::new(Semaphore::new(HELM_REPO_FETCH_MAX_CONCURRENCY));
+        let git_hub_http_sem = Arc::new(Semaphore::new(common::GIT_HUB_HTTP_MAX_CONCURRENCY));
         let deploy_sem = Arc::new(Semaphore::new(config.deploy.max_concurrent_builds.max(1)));
         let gitops_rl = Arc::new(automation::gitops::GitopsWebhookRateLimiter::new(
             config.gitops_webhook_rate_limit_per_min,
@@ -327,6 +330,7 @@ impl AppState {
             rca_queue: alerts::rca::RcaQueue::new(),
             script_run_sem,
             helm_repo_fetch_sem,
+            git_hub_http_sem,
             deploy_sem,
             gitops_rl,
             active_job_streams,

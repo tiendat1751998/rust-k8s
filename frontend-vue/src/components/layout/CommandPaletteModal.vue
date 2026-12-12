@@ -4,6 +4,7 @@ import { useRouter } from 'vue-router';
 import { listIncidents } from '@/api/alerts';
 import { listPlaybooks } from '@/api/automation';
 import { listClusters, listHosts } from '@/api/hosts';
+import { ROUTE_CAPABILITY_MAP } from '@/api/iam';
 import { listWorkloads } from '@/api/workloads';
 import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
@@ -141,6 +142,9 @@ const entries = computed<PaletteEntry[]>(() => {
     { id: 'hosts', label: 'Nodes & Clusters', group: 'Operations', to: '/hosts' },
     { id: 'clusters', label: 'Cluster Registry', group: 'Operations', to: '/hosts?tab=clusters' },
     { id: 'workloads', label: 'Workloads & Containers', group: 'Operations', to: '/workloads' },
+    ...(auth.canAny(ROUTE_CAPABILITY_MAP['/github'])
+      ? [{ id: 'github', label: 'GitHub & GitOps', group: 'Operations', to: '/github' }]
+      : []),
     { id: 'logs', label: 'Live Log Stream', group: 'Operations', to: '/logs' },
     { id: 'alerts', label: 'Alerts & SLOs', group: 'Governance', to: '/alerts' },
     { id: 'backups', label: 'Encrypted Backup Vault', group: 'Governance', to: '/backups' },

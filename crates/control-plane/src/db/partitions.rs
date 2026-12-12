@@ -1,9 +1,12 @@
 //! Deterministic UTC partition pre-creation and instant `DROP TABLE` retention pruning.
 
 use chrono::{DateTime, Datelike, Days, Duration, Months, NaiveDate, TimeZone, Utc};
+use common::WorkspaceId;
 use sqlx::PgPool;
+use uuid::Uuid;
 
 use crate::config::RetentionConfig;
+use crate::db::begin_workspace_tx;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PartitionTable {
@@ -355,6 +358,50 @@ pub async fn prune_expired_ephemeral_and_rate_limits(
     Ok((deleted_tokens, deleted_limits))
 }
 
+/// Prunes expired `git_webhook_deliveries` rows per workspace under `FORCE`-RLS in bounded batches.
+#[tracing::instrument(skip(pool), fields(now = %now, retention_days))]
+pub async fn prune_expired_git_webhook_deliveries(
+    pool: &PgPool,
+    now: DateTime<Utc>,
+    retention_days: i64,
+) -> Result<u64, sqlx::Error> {
+    let clamped_days = retention_days.clamp(1, 365);
+    let cutoff = now - Duration::days(clamped_days);
+    let ws_ids: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM workspaces ORDER BY id")
+        .fetch_all(pool)
+        .await?;
+
+    let mut total_deleted = 0_u64;
+    for ws_uuid in ws_ids {
+        let ws = WorkspaceId::from_uuid(ws_uuid);
+        for _ in 0..EPHEMERAL_GC_MAX_BATCHES {
+            let mut tx = begin_workspace_tx(pool, ws).await?;
+            let res = sqlx::query(
+                "DELETE FROM git_webhook_deliveries \
+                 WHERE workspace_id = $1 \
+                   AND id IN ( \
+                       SELECT id FROM git_webhook_deliveries \
+                       WHERE workspace_id = $1 AND received_at < $2 \
+                       ORDER BY received_at ASC, id ASC \
+                       LIMIT $3 \
+                   )",
+            )
+            .bind(ws_uuid)
+            .bind(cutoff)
+            .bind(EPHEMERAL_GC_BATCH_SIZE)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            let rows = res.rows_affected();
+            total_deleted = total_deleted.saturating_add(rows);
+            if rows < EPHEMERAL_GC_BATCH_SIZE as u64 {
+                break;
+            }
+        }
+    }
+    Ok(total_deleted)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -366,6 +413,7 @@ mod tests {
             metrics_1m_days: 90,
             audit_events_days: 365,
             otel_spans_days: 7,
+            git_webhook_deliveries_days: 30,
             raw_upcoming_days: 3,
             monthly_upcoming_months: 2,
         }

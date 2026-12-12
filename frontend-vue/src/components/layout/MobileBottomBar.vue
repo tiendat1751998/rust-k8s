@@ -20,7 +20,7 @@ const PINNED_TABS: readonly PinnedTab[] = [
   { to: '/alerts', label: 'Alerts', icon: 'alerts', requiredAnyCapabilities: ROUTE_CAPABILITY_MAP['/alerts'] },
 ];
 
-const MORE_ROUTES = ['/logs', '/backups', '/automation', '/settings'];
+const MORE_ROUTES = ['/github', '/logs', '/backups', '/automation', '/settings'];
 
 const route = useRoute();
 const app = useAppStore();

@@ -837,7 +837,7 @@ describe('Stage 8 M8.1B — Granular IAM Contracts, 4 Personas, UI & useSwrQuery
   });
 
   it('Class 1 & 2: filters AppSidebar & MobileBottomBar adaptively and enforces non-looping router guards for custom_policy_only users', async () => {
-    // User A sees only /workloads & /logs in sidebar
+    // User A holds deploy:read + logs:read -> sees /workloads, /github (Deploy Traceability only), and /logs in sidebar
     seedSession({ id: USER_A_ID, role: 'operator', permissions: makePersonaUserA() });
     const routerA = createAppRouter(createMemoryHistory());
     await routerA.push('/hosts');
@@ -846,7 +846,7 @@ describe('Stage 8 M8.1B — Granular IAM Contracts, 4 Personas, UI & useSwrQuery
 
     const sidebarA = mount(AppSidebar, { global: { plugins: [routerA, ui] } });
     const hrefsA = sidebarA.findAll('.sidebar-link').map((el) => el.attributes('href'));
-    expect(hrefsA).toEqual(['/workloads', '/logs']);
+    expect(hrefsA).toEqual(['/workloads', '/github', '/logs']);
     expect(sidebarA.findAll('.sidebar-group')).toHaveLength(1);
     sidebarA.unmount();
 

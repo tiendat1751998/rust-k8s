@@ -100,6 +100,16 @@ fn normalize_update_spec(
                 .k8s_namespace
                 .as_deref()
                 .or(existing.k8s_namespace.as_deref()),
+            git_provider_id: (!req.clear_git_provider)
+                .then(|| req.git_provider_id.or(existing.git_provider_id))
+                .flatten(),
+            repo_full_name: (!req.clear_git_provider)
+                .then(|| {
+                    req.repo_full_name
+                        .as_deref()
+                        .or(existing.repo_full_name.as_deref())
+                })
+                .flatten(),
             repo_url: req.repo_url.as_deref().unwrap_or(&existing.repo_url),
             branch: req.branch.as_deref().unwrap_or(&existing.branch),
             git_username: (!req.clear_git_username)
@@ -305,6 +315,8 @@ pub async fn create_app(
             node_id: req.node_id,
             cluster_id: req.cluster_id,
             k8s_namespace: req.k8s_namespace.as_deref(),
+            git_provider_id: req.git_provider_id,
+            repo_full_name: req.repo_full_name.as_deref(),
             repo_url: &req.repo_url,
             branch: req.branch.as_deref().unwrap_or(DEFAULT_BRANCH),
             git_username: req.git_username.as_deref(),
@@ -363,6 +375,10 @@ pub async fn create_app(
     if spec.is_privileged() {
         ctx.policy.require_workspace_admin()?;
     }
+    if let Some(gid) = spec.git_provider_id {
+        ctx.policy
+            .require_git_provider(Capability::GithubManage, gid, WorkspaceRole::Operator)?;
+    }
 
     if spec.is_privileged() {
         StepUpVerified::peek_with_governance(
@@ -407,17 +423,25 @@ pub async fn create_app(
         )
     })?;
     let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
-    verify_targets_exist_in_tx(&mut tx, ctx.ws.workspace_id, spec.node_id, spec.cluster_id).await?;
+    verify_targets_exist_in_tx(
+        &mut tx,
+        ctx.ws.workspace_id,
+        spec.node_id,
+        spec.cluster_id,
+        spec.git_provider_id,
+    )
+    .await?;
     let insert_sql = format!(
         "INSERT INTO deploy_apps \
          (id, workspace_id, name, slug, build_kind, node_id, cluster_id, k8s_namespace, \
+          git_provider_id, repo_full_name, \
           repo_url, branch, git_username, dockerfile_path, compose_path, manifest_path, \
           build_context_dir, target_port, host_port, public_domain, healthcheck_kind, \
           healthcheck_path, healthcheck_timeout_secs, nginx_auto_proxy, memory_mb, \
           cpu_millicores, docker_network, volume_bindings_json, allow_existing_volumes, \
           allow_bind_mounts, auto_deploy, require_approval, deploy_token_enc, \
           deploy_token_key_version, webhook_secret_enc, webhook_secret_key_version, created_by) \
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35) \
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37) \
          RETURNING {DEPLOY_APP_COLS}"
     );
     let row = sqlx::query(&insert_sql)
@@ -429,6 +453,8 @@ pub async fn create_app(
         .bind(spec.node_id.map(|id| id.as_uuid()))
         .bind(spec.cluster_id.map(|id| id.as_uuid()))
         .bind(&spec.k8s_namespace)
+        .bind(spec.git_provider_id)
+        .bind(&spec.repo_full_name)
         .bind(&spec.repo_url)
         .bind(&spec.branch)
         .bind(&spec.git_username)
@@ -519,6 +545,8 @@ pub async fn update_app(
         || (req.memory_mb.is_some() && req.clear_memory_mb)
         || (req.cpu_millicores.is_some() && req.clear_cpu_millicores)
         || (req.docker_network.is_some() && req.clear_docker_network)
+        || ((req.git_provider_id.is_some() || req.repo_full_name.is_some())
+            && req.clear_git_provider)
     {
         return Err(bad_in(
             "cannot supply field value and clear_*=true together",
@@ -603,6 +631,13 @@ pub async fn update_app(
             pre_min_role,
         )?;
     }
+    if (pre_spec.git_provider_id != existing.git_provider_id
+        || pre_spec.repo_full_name != existing.repo_full_name)
+        && let Some(gid) = pre_spec.git_provider_id
+    {
+        ctx.policy
+            .require_git_provider(Capability::GithubManage, gid, WorkspaceRole::Operator)?;
+    }
 
     let target_binding = id.to_string();
     if pre_privileged {
@@ -630,7 +665,28 @@ pub async fn update_app(
         };
 
     // Re-load locked row FOR UPDATE inside write TX to eliminate TOCTOU on require_approval/privileged/origin state.
+    // Enforce global lock order (`git_providers -> deploy_apps`) before locking `deploy_apps` so concurrent
+    // provider deletes cannot invert lock order on the composite FK.
     let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
+    if !req.clear_git_provider
+        && let Some(gid) = req.git_provider_id
+    {
+        let exists: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM git_providers WHERE workspace_id = $1 AND id = $2 FOR KEY SHARE",
+        )
+        .bind(ctx.ws.workspace_id.as_uuid())
+        .bind(gid)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if exists.is_none() {
+            if let Err(rb_err) = tx.rollback().await {
+                tracing::warn!(error = ?rb_err, "deploy update git_provider lock rollback failed");
+            }
+            return Err(bad_in(
+                "target git_provider_id does not exist in active workspace",
+            ));
+        }
+    }
     let (locked, locked_eff_cluster) =
         load_deploy_app_for_update_in_tx(&mut tx, ctx.ws.workspace_id, id).await?;
     let spec = normalize_update_spec(&state, &locked, &req)?;
@@ -676,7 +732,21 @@ pub async fn update_app(
         )?;
         ctx.policy.require_workspace_admin()?;
     }
-    verify_targets_exist_in_tx(&mut tx, ctx.ws.workspace_id, spec.node_id, spec.cluster_id).await?;
+    if (spec.git_provider_id != locked.git_provider_id
+        || spec.repo_full_name != locked.repo_full_name)
+        && let Some(gid) = spec.git_provider_id
+    {
+        ctx.policy
+            .require_git_provider(Capability::GithubManage, gid, WorkspaceRole::Operator)?;
+    }
+    verify_targets_exist_in_tx(
+        &mut tx,
+        ctx.ws.workspace_id,
+        spec.node_id,
+        spec.cluster_id,
+        spec.git_provider_id,
+    )
+    .await?;
 
     let (used_totp, approval_audit) = if requires_privileged {
         let sha = deploy_app_update_payload_sha(
@@ -686,6 +756,7 @@ pub async fn update_app(
                 clear_memory_mb: req.clear_memory_mb,
                 clear_cpu_millicores: req.clear_cpu_millicores,
                 clear_docker_network: req.clear_docker_network,
+                clear_git_provider: req.clear_git_provider,
             },
         );
         let (totp, audit) = consume_deploy_mandatory_gov_in_tx(
@@ -718,7 +789,8 @@ pub async fn update_app(
          volume_bindings_json=$24, allow_existing_volumes=$25, \
          allow_bind_mounts=$26, auto_deploy=$27, require_approval=$28, \
          deploy_token_enc = CASE WHEN $29 THEN $30 ELSE deploy_token_enc END, \
-         deploy_token_key_version = COALESCE($31, deploy_token_key_version), updated_at = now() \
+         deploy_token_key_version = COALESCE($31, deploy_token_key_version), \
+         git_provider_id = $32, repo_full_name = $33, updated_at = now() \
          WHERE id = $1 AND workspace_id = $2 RETURNING {DEPLOY_APP_COLS}"
     );
     let row = sqlx::query(&update_sql)
@@ -756,6 +828,8 @@ pub async fn update_app(
         .bind(token_enc_update.is_some())
         .bind(token_enc_update.flatten())
         .bind(token_ver_update)
+        .bind(spec.git_provider_id)
+        .bind(&spec.repo_full_name)
         .fetch_optional(&mut *tx)
         .await
         .map_err(map_unique_err)?

@@ -324,3 +324,7 @@ required-features = ["test-support"]
 [[test]]
 name = "stage7_wire_golden_pg16"
 required-features = ["test-support"]
+
+[[test]]
+name = "stage8_m2_git_hub_pg16"
+required-features = ["test-support"]

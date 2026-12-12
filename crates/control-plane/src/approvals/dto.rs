@@ -79,6 +79,8 @@ pub const ACTION_REDIS_MUTATE: &str = "db_ops.redis.mutate";
 pub const ACTION_IAM_ROLE_MUTATE: &str = "iam.role.mutate";
 pub const ACTION_IAM_ROLE_DELETE: &str = "iam.role.delete";
 pub const ACTION_IAM_MEMBER_POLICY_UPDATE: &str = "iam.member_policy.update";
+pub const ACTION_GIT_PROVIDER_MUTATE: &str = "git_provider.mutate";
+pub const ACTION_GIT_PROVIDER_DELETE: &str = "git_provider.delete";
 
 const MIN_APPROVAL_TTL_SECS: i64 = 60;
 const MAX_APPROVAL_TTL_SECS: i64 = 86_400;
@@ -418,6 +420,8 @@ mod tests {
             ACTION_IAM_ROLE_MUTATE,
             ACTION_IAM_ROLE_DELETE,
             ACTION_IAM_MEMBER_POLICY_UPDATE,
+            ACTION_GIT_PROVIDER_MUTATE,
+            ACTION_GIT_PROVIDER_DELETE,
         ] {
             assert_eq!(validate_action_kind(sysops_action).unwrap(), sysops_action);
         }

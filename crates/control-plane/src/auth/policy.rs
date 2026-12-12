@@ -27,9 +27,10 @@ use crate::approvals::{
     ACTION_DOCKER_CONTAINER_BIND_MOUNT, ACTION_DOCKER_CONTAINER_REMOVE, ACTION_DOCKER_IMAGE_PRUNE,
     ACTION_DOCKER_IMAGE_REMOVE, ACTION_DOCKER_NETWORK_PRUNE, ACTION_DOCKER_STACK_BIND_MOUNT,
     ACTION_DOCKER_STACK_REMOVE_VOLUMES, ACTION_DOCKER_VOLUME_PRUNE, ACTION_DOCKER_VOLUME_REMOVE,
-    ACTION_DRIFT_ACCEPT, ACTION_GITOPS_DELETE_WEBHOOK, ACTION_GITOPS_SYNC, ACTION_HELM_INSTALL,
-    ACTION_HELM_REPO_DELETE, ACTION_HELM_REPO_MUTATE, ACTION_HELM_ROLLBACK, ACTION_HELM_UNINSTALL,
-    ACTION_HELM_UPGRADE, ACTION_HOST_CRON_MUTATE, ACTION_HOST_DRAIN, ACTION_HOST_FILE_MUTATE,
+    ACTION_DRIFT_ACCEPT, ACTION_GIT_PROVIDER_DELETE, ACTION_GIT_PROVIDER_MUTATE,
+    ACTION_GITOPS_DELETE_WEBHOOK, ACTION_GITOPS_SYNC, ACTION_HELM_INSTALL, ACTION_HELM_REPO_DELETE,
+    ACTION_HELM_REPO_MUTATE, ACTION_HELM_ROLLBACK, ACTION_HELM_UNINSTALL, ACTION_HELM_UPGRADE,
+    ACTION_HOST_CRON_MUTATE, ACTION_HOST_DRAIN, ACTION_HOST_FILE_MUTATE,
     ACTION_HOST_FIREWALL_MUTATE, ACTION_HOST_NGINX_MUTATE, ACTION_HOST_PACKAGES_MUTATE,
     ACTION_HOST_PROCESS_SIGNAL, ACTION_HOST_PTY, ACTION_HOST_ROTATE_TOKEN,
     ACTION_HOST_SHELL_APPROVAL, ACTION_HOST_SYSTEMD_STOP, ACTION_IAM_MEMBER_POLICY_UPDATE,
@@ -1113,6 +1114,9 @@ impl PolicyEngine {
             ACTION_GITOPS_SYNC | ACTION_GITOPS_DELETE_WEBHOOK => {
                 Some((Capability::GithubManage, WorkspaceRole::Admin))
             }
+            ACTION_GIT_PROVIDER_MUTATE | ACTION_GIT_PROVIDER_DELETE => {
+                Some((Capability::GithubManage, WorkspaceRole::Operator))
+            }
             ACTION_DEPLOY_APP_MUTATE | ACTION_DEPLOY_APP_DELETE => {
                 Some((Capability::DeployWrite, WorkspaceRole::Operator))
             }
@@ -1482,6 +1486,12 @@ fn deny_covers_delegation(
                     .is_some_and(|(node_part, _)| node_part == denied_node),
             }
         }
+        // Fail closed when a Node-level Deny could cover node-attached resources whose node
+        // cannot be resolved synchronously inside `allows_delegating_capability`.
+        (
+            ResourceKind::Node,
+            ResourceKind::DeployApp | ResourceKind::DbConnection | ResourceKind::DockerStack,
+        ) => true,
         // Fail closed when a Cluster-level Deny could cover cluster-attached targets whose cluster
         // cannot be resolved synchronously inside `allows_delegating_capability`.
         (
@@ -1919,5 +1929,53 @@ mod tests {
         assert!(
             !ns_mgr.has_unrestricted_node_access(Capability::ScriptsRun, WorkspaceRole::Operator)
         );
+
+        // 4. Node-level Deny blocks delegating DeployApp / DbConnection / DockerStack capabilities.
+        let node_denied_mgr = mk_engine(
+            WorkspaceRole::Operator,
+            false,
+            &[
+                Capability::IamManage,
+                Capability::DeployWrite,
+                Capability::PostgresRead,
+                Capability::DockerWrite,
+            ],
+            vec![
+                mk_grant(
+                    Capability::DeployWrite,
+                    ResourceKind::Node,
+                    Some(&node_a.to_string()),
+                    GrantEffect::Deny,
+                ),
+                mk_grant(
+                    Capability::PostgresRead,
+                    ResourceKind::Node,
+                    Some(&node_a.to_string()),
+                    GrantEffect::Deny,
+                ),
+                mk_grant(
+                    Capability::DockerWrite,
+                    ResourceKind::Node,
+                    Some(&node_a.to_string()),
+                    GrantEffect::Deny,
+                ),
+            ],
+        );
+        let some_id = Uuid::new_v4().to_string();
+        assert!(!node_denied_mgr.allows_delegating_capability(
+            Capability::DeployWrite,
+            ResourceKind::DeployApp,
+            Some(&some_id)
+        ));
+        assert!(!node_denied_mgr.allows_delegating_capability(
+            Capability::PostgresRead,
+            ResourceKind::DbConnection,
+            Some(&some_id)
+        ));
+        assert!(!node_denied_mgr.allows_delegating_capability(
+            Capability::DockerWrite,
+            ResourceKind::DockerStack,
+            Some("stack-1")
+        ));
     }
 }

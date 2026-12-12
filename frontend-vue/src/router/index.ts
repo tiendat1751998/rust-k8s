@@ -14,6 +14,7 @@ export const CANONICAL_ROUTES = [
   '/',
   '/hosts',
   '/workloads',
+  '/github',
   '/logs',
   '/alerts',
   '/backups',
@@ -35,6 +36,7 @@ const OPERATIONAL_ROUTE_ORDER = [
   '/',
   '/hosts',
   '/workloads',
+  '/github',
   '/logs',
   '/alerts',
   '/backups',
@@ -67,6 +69,7 @@ const LoginView = () => import('@/views/LoginView.vue');
 const OverviewView = () => import('@/views/OverviewView.vue');
 const HostsView = () => import('@/views/HostsView.vue');
 const WorkloadsView = () => import('@/views/WorkloadsView.vue');
+const GitHubHubView = () => import('@/views/GitHubHubView.vue');
 const LogsView = () => import('@/views/LogsView.vue');
 const AlertsView = () => import('@/views/AlertsView.vue');
 const BackupsView = () => import('@/views/BackupsView.vue');
@@ -111,6 +114,16 @@ const routes: RouteRecordRaw[] = [
       section: 'Operations',
       requiredAnyCapabilities: ROUTE_CAPABILITY_MAP['/workloads'],
       showContextSelector: true,
+    } satisfies RouteMetaInfo,
+  },
+  {
+    path: '/github',
+    name: 'github',
+    component: GitHubHubView,
+    meta: {
+      title: 'GitHub & GitOps',
+      section: 'Operations',
+      requiredAnyCapabilities: ROUTE_CAPABILITY_MAP['/github'],
     } satisfies RouteMetaInfo,
   },
   {
@@ -199,7 +212,7 @@ export function createAppRouter(history?: RouterHistory): Router {
         };
       }
       const isPersonalSecurityRoute = to.path === '/settings' && to.query.tab === 'security';
-      if (auth.permissions?.custom_policy_only && !isPersonalSecurityRoute) {
+      if (!isPersonalSecurityRoute) {
         const required = meta.requiredAnyCapabilities;
         if (required && required.length > 0 && !auth.canAny(required)) {
           const firstPermitted = findFirstPermittedRoute((caps) => auth.canAny(caps));

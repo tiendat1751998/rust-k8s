@@ -190,6 +190,8 @@ pub struct DeployAppDto {
     pub node_id: Option<NodeId>,
     pub cluster_id: Option<ClusterId>,
     pub k8s_namespace: Option<String>,
+    pub git_provider_id: Option<Uuid>,
+    pub repo_full_name: Option<String>,
     pub repo_url: String,
     pub branch: String,
     pub git_username: Option<String>,
@@ -273,6 +275,10 @@ pub struct CreateDeployAppRequest {
     pub cluster_id: Option<ClusterId>,
     #[serde(default)]
     pub k8s_namespace: Option<String>,
+    #[serde(default)]
+    pub git_provider_id: Option<Uuid>,
+    #[serde(default)]
+    pub repo_full_name: Option<String>,
     pub repo_url: String,
     #[serde(default)]
     pub branch: Option<String>,
@@ -331,6 +337,12 @@ pub struct UpdateDeployAppRequest {
     pub cluster_id: Option<ClusterId>,
     #[serde(default)]
     pub k8s_namespace: Option<String>,
+    #[serde(default)]
+    pub git_provider_id: Option<Uuid>,
+    #[serde(default)]
+    pub repo_full_name: Option<String>,
+    #[serde(default)]
+    pub clear_git_provider: bool,
     #[serde(default)]
     pub repo_url: Option<String>,
     #[serde(default)]

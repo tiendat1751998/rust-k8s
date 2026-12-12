@@ -44,8 +44,8 @@ async fn migration_0009_extends_backup_schema_preserving_24_tables_worm_and_arch
     .await
     .expect("query logical tables");
     assert!(
-        table_names.len() >= 46,
-        "migrations through 0021 must yield >= 46 PG16 tables; found {}: {table_names:?}",
+        table_names.len() >= 48,
+        "migrations through 0022 must yield >= 48 PG16 tables; found {}: {table_names:?}",
         table_names.len()
     );
     for required in [
@@ -56,6 +56,8 @@ async fn migration_0009_extends_backup_schema_preserving_24_tables_worm_and_arch
         "pg_ha_clusters",
         "incident_rca_reports",
         "gitops_webhook_endpoints",
+        "git_providers",
+        "git_webhook_deliveries",
     ] {
         assert!(
             table_names.iter().any(|t| t == required),

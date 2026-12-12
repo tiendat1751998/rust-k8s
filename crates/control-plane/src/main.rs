@@ -294,6 +294,7 @@ mod tests {
             metrics_1m_days: 90,
             audit_events_days: 365,
             otel_spans_days: 7,
+            git_webhook_deliveries_days: 30,
             raw_upcoming_days: 3,
             monthly_upcoming_months: 2,
         }

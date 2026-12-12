@@ -10,7 +10,7 @@ use common::{
     MAX_DEPLOY_MEMORY_MB, MAX_DEPLOY_VOLUME_BINDINGS, MIN_DEPLOY_CPU_MILLICORES,
     MIN_DEPLOY_HEALTHCHECK_TIMEOUT_SECS, MIN_DEPLOY_MEMORY_MB, NodeId, UserId, WorkspaceId,
     is_valid_docker_name, validate_deploy_slug, validate_git_branch, validate_healthcheck_path,
-    validate_nginx_server_name, validate_relative_repo_path,
+    validate_nginx_server_name, validate_relative_repo_path, validate_repo_full_name,
 };
 use rand::RngCore;
 use rand::rngs::OsRng;
@@ -34,7 +34,8 @@ use crate::workloads::rbac_scope::RequestAuditCtx;
 use super::{DeployAppDto, DeployAppLastStatus, build_kind_as_str, parse_build_kind_db};
 
 pub(crate) const DEPLOY_APP_COLS: &str = "id, workspace_id, name, slug, build_kind, node_id, \
-    cluster_id, k8s_namespace, repo_url, branch, git_username, dockerfile_path, compose_path, \
+    cluster_id, k8s_namespace, git_provider_id, repo_full_name, repo_url, branch, git_username, \
+    dockerfile_path, compose_path, \
     manifest_path, build_context_dir, target_port, host_port, public_domain, healthcheck_kind, \
     healthcheck_path, healthcheck_timeout_secs, nginx_auto_proxy, active_slot, \
     active_upstream_port, memory_mb, cpu_millicores, docker_network, volume_bindings_json, \
@@ -56,6 +57,8 @@ pub(crate) struct RawAppSpec<'a> {
     pub node_id: Option<NodeId>,
     pub cluster_id: Option<ClusterId>,
     pub k8s_namespace: Option<&'a str>,
+    pub git_provider_id: Option<Uuid>,
+    pub repo_full_name: Option<&'a str>,
     pub repo_url: &'a str,
     pub branch: &'a str,
     pub git_username: Option<&'a str>,
@@ -88,6 +91,8 @@ pub(crate) struct NormalizedAppSpec {
     pub node_id: Option<NodeId>,
     pub cluster_id: Option<ClusterId>,
     pub k8s_namespace: Option<String>,
+    pub git_provider_id: Option<Uuid>,
+    pub repo_full_name: Option<String>,
     pub repo_url: String,
     pub branch: String,
     pub git_username: Option<String>,
@@ -221,6 +226,10 @@ pub(crate) fn normalize_app_spec(
     let slug = raw.slug.trim().to_owned();
     validate_deploy_slug(&slug)?;
     let repo_url = validate_repo_url(state, raw.repo_url)?;
+    let repo_full_name = match raw.repo_full_name.map(str::trim).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(full) => Some(validate_repo_full_name(full)?),
+    };
     let branch = raw.branch.trim().to_owned();
     validate_git_branch(&branch)?;
     let git_username = match raw.git_username.map(str::trim).filter(|s| !s.is_empty()) {
@@ -405,6 +414,8 @@ pub(crate) fn normalize_app_spec(
         node_id,
         cluster_id,
         k8s_namespace,
+        git_provider_id: raw.git_provider_id,
+        repo_full_name,
         repo_url,
         branch,
         git_username,
@@ -491,6 +502,8 @@ pub(crate) fn row_to_app_dto(
             .try_get::<Option<Uuid>, _>("cluster_id")?
             .map(ClusterId::from_uuid),
         k8s_namespace: row.try_get("k8s_namespace")?,
+        git_provider_id: row.try_get("git_provider_id")?,
+        repo_full_name: row.try_get("repo_full_name")?,
         repo_url: row.try_get("repo_url")?,
         branch: row.try_get("branch")?,
         git_username: row.try_get("git_username")?,
@@ -542,6 +555,7 @@ pub(crate) async fn verify_targets_exist_in_tx(
     ws_id: WorkspaceId,
     node_id: Option<NodeId>,
     cluster_id: Option<ClusterId>,
+    git_provider_id: Option<Uuid>,
 ) -> Result<(), AppError> {
     if let Some(nid) = node_id {
         let ok: bool = sqlx::query_scalar(
@@ -566,6 +580,20 @@ pub(crate) async fn verify_targets_exist_in_tx(
         if !ok {
             return Err(bad_in(
                 "target cluster_id does not exist as a Kubernetes cluster in active workspace",
+            ));
+        }
+    }
+    if let Some(gid) = git_provider_id {
+        let ok: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM git_providers WHERE id = $1 AND workspace_id = $2)",
+        )
+        .bind(gid)
+        .bind(ws_id.as_uuid())
+        .fetch_one(&mut **tx)
+        .await?;
+        if !ok {
+            return Err(bad_in(
+                "target git_provider_id does not exist in active workspace",
             ));
         }
     }
@@ -755,6 +783,7 @@ pub(crate) struct DeployAppUpdateClearFlags {
     pub clear_memory_mb: bool,
     pub clear_cpu_millicores: bool,
     pub clear_docker_network: bool,
+    pub clear_git_provider: bool,
 }
 
 fn insert_stage6_spec_approval_fields(
@@ -793,6 +822,12 @@ fn insert_stage6_spec_approval_fields(
             "healthcheck_timeout_secs".to_owned(),
             json!(spec.healthcheck_timeout_secs),
         );
+    }
+    if let Some(gid) = spec.git_provider_id {
+        obj.insert("git_provider_id".to_owned(), json!(gid));
+    }
+    if let Some(ref rfn) = spec.repo_full_name {
+        obj.insert("repo_full_name".to_owned(), json!(rfn));
     }
 }
 
@@ -891,6 +926,9 @@ pub(crate) fn deploy_app_update_payload_sha(
         }
         if clear.clear_docker_network {
             obj.insert("clear_docker_network".to_owned(), json!(true));
+        }
+        if clear.clear_git_provider {
+            obj.insert("clear_git_provider".to_owned(), json!(true));
         }
     }
     canonical_payload_sha256(&payload)
@@ -999,6 +1037,8 @@ mod tests {
             node_id: Some(NodeId::new_v4()),
             cluster_id: None,
             k8s_namespace: None,
+            git_provider_id: None,
+            repo_full_name: None,
             repo_url: "https://git.example.com/acme/api.git".to_owned(),
             branch: "main".to_owned(),
             git_username: None,

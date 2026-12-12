@@ -12,8 +12,8 @@ use axum::response::IntoResponse;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use common::redactor::InStreamRedactor;
 use common::{
-    AgentCommand, AgentResponse, ErrorCode, MAX_TOKEN_GRACE_SECS, MIN_TOKEN_GRACE_SECS, NodeId,
-    RotateAgentTokenRequest, WorkspaceId,
+    AgentCommand, AgentResponse, Capability, ErrorCode, MAX_TOKEN_GRACE_SECS, MIN_TOKEN_GRACE_SECS,
+    NodeId, RotateAgentTokenRequest, WorkspaceId,
 };
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
@@ -83,8 +83,15 @@ pub async fn rotate_host_token(
     Path(raw_id): Path<String>,
     payload_res: Result<Json<RotateHostTokenHttpRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
     let node_id: NodeId = raw_id.parse()?;
+    ctx.policy
+        .require_node_lookup(
+            &state,
+            Capability::HostsWrite,
+            node_id,
+            WorkspaceRole::Admin,
+        )
+        .await?;
     let target_binding = node_id.to_string();
 
     let peeked = StepUpVerified::peek_with_governance(
@@ -253,8 +260,15 @@ pub async fn revoke_prev_host_token(
     ctx: RequestAuditCtx,
     Path(raw_id): Path<String>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
     let node_id: NodeId = raw_id.parse()?;
+    ctx.policy
+        .require_node_lookup(
+            &state,
+            Capability::HostsWrite,
+            node_id,
+            WorkspaceRole::Admin,
+        )
+        .await?;
     let target_binding = node_id.to_string();
 
     StepUpVerified::peek_with_governance(

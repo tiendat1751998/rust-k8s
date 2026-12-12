@@ -10,7 +10,7 @@ use common::pki::{
     AgentEnrollRequest, AgentRenewRequest, ENROLL_TOKEN_PREFIX, parse_enroll_spiffe_uri,
     parse_enroll_token, parse_node_spiffe_uri, verify_agent_csr,
 };
-use common::{ErrorCode, NodeId, WorkspaceId};
+use common::{Capability, ErrorCode, NodeId, WorkspaceId};
 use rand::RngCore;
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
@@ -20,7 +20,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::auth::profile::ClientIp;
-use crate::auth::rbac::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
+use crate::auth::rbac::{StepUpVerified, WorkspaceRole};
 use crate::automation::load_effective_workspace_policy_in_tx;
 use crate::db::begin_workspace_tx;
 use crate::error::AppError;
@@ -31,6 +31,7 @@ use crate::inventory::mtls_auth::{
     record_pki_audit, require_ca_signer,
 };
 use crate::inventory::tokens::validate_hostname;
+use crate::workloads::rbac_scope::RequestAuditCtx;
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -53,18 +54,22 @@ pub struct RevokeHostCertResponse {
     pub revoked_count: usize,
 }
 
-/// `POST /api/v1/hosts/enroll-tokens` (`admin` + bound Step-Up `host.enroll_token`) — Mints 15m single-use `k8se_` token.
-#[tracing::instrument(skip(state, headers, body), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id))]
+/// `POST /api/v1/hosts/enroll-tokens` (`hosts:write` / `admin` + bound Step-Up `host.enroll_token`) — Mints 15m single-use `k8se_` token.
+#[tracing::instrument(skip(state, ctx, body), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id))]
 pub async fn issue_enroll_token(
     State(state): State<AppState>,
-    req_id: RequestId,
-    ClientIp(ip_addr): ClientIp,
-    auth: AuthUser,
-    ws: WorkspaceContext,
-    headers: HeaderMap,
+    ctx: RequestAuditCtx,
     body: Bytes,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Admin)?;
+    let RequestAuditCtx {
+        req_id,
+        ip_addr,
+        auth,
+        ws,
+        policy,
+        headers,
+    } = ctx;
+    policy.require_workspace(Capability::HostsWrite, WorkspaceRole::Admin)?;
     let req: IssueEnrollTokenRequest = if body.is_empty() {
         IssueEnrollTokenRequest::default()
     } else {
@@ -341,19 +346,31 @@ pub async fn renew_agent(
     Ok((StatusCode::OK, ok_json(&req_id, resp)))
 }
 
-/// `POST /api/v1/hosts/{id}/revoke-cert` (`admin` + bound Step-Up `host.revoke_cert`) — Revokes active certs & cuts tunnel.
-#[tracing::instrument(skip(state, headers), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id, host_id = %raw_id))]
+/// `POST /api/v1/hosts/{id}/revoke-cert` (`hosts:write` / `admin` + bound Step-Up `host.revoke_cert`) — Revokes active certs & cuts tunnel.
+#[tracing::instrument(skip(state, ctx), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id, host_id = %raw_id))]
 pub async fn revoke_host_cert(
     State(state): State<AppState>,
-    req_id: RequestId,
-    ClientIp(ip_addr): ClientIp,
-    auth: AuthUser,
-    ws: WorkspaceContext,
-    headers: HeaderMap,
+    ctx: RequestAuditCtx,
     Path(raw_id): Path<String>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Admin)?;
+    let RequestAuditCtx {
+        req_id,
+        ip_addr,
+        auth,
+        ws,
+        policy,
+        headers,
+    } = ctx;
     let node_id: NodeId = raw_id.parse()?;
+    policy
+        .require_node_lookup(
+            &state,
+            Capability::HostsWrite,
+            node_id,
+            WorkspaceRole::Admin,
+        )
+        .await?;
+    policy.require_workspace_admin()?;
     let node_target = node_id.to_string();
     StepUpVerified::peek_with_governance(
         &state,

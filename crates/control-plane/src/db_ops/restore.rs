@@ -16,9 +16,9 @@ use axum::extract::{Path, State};
 use axum::response::IntoResponse;
 use chrono::Utc;
 use common::{
-    AgentCommand, AgentResponse, DbConnectionCredentials, DbEngine, DbRestoreAbortRequest,
-    DbRestoreBeginRequest, DbRestoreChunkRequest, DbRestoreCommitRequest, DbTargetSpec, ErrorCode,
-    NodeId, WorkspaceId,
+    AgentCommand, AgentResponse, Capability, DbConnectionCredentials, DbEngine,
+    DbRestoreAbortRequest, DbRestoreBeginRequest, DbRestoreChunkRequest, DbRestoreCommitRequest,
+    DbTargetSpec, ErrorCode, NodeId, WorkspaceId,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -33,11 +33,12 @@ use crate::config::{
 };
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::db_ops::consume_db_mandatory_gov_in_tx;
-use crate::db_ops::pg_inspector::{map_host_db_agent_err, resolve_host_db_target_and_creds};
+use crate::db_ops::pg_inspector::{
+    ensure_host_node_exists_and_cluster, map_host_db_agent_err, resolve_host_db_target_and_creds,
+};
 use crate::ephemeral::{EphemeralTokenKind, EphemeralTokenPayload};
 use crate::error::AppError;
 use crate::http::ok_json;
-use crate::inventory::host_files::ensure_node_in_workspace_pg;
 use crate::workloads::docker_exec::unexpected_resp_err;
 use crate::workloads::rbac_scope::RequestAuditCtx;
 
@@ -116,7 +117,8 @@ pub async fn begin_pg_restore(
     Path(raw_id): Path<String>,
     payload: Result<Json<HostDbRestoreBeginRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_any_scope(Capability::PostgresWrite, WorkspaceRole::Admin)?;
     let node_id: NodeId = raw_id.parse()?;
     let req = map_json_rejection(payload)?;
     if req.restore_id.is_some() {
@@ -131,6 +133,8 @@ pub async fn begin_pg_restore(
         &ctx,
         node_id,
         DbEngine::Postgres,
+        Capability::PostgresWrite,
+        WorkspaceRole::Admin,
         req.connection_id,
         req.target,
         req.credentials,
@@ -186,6 +190,7 @@ pub async fn begin_pg_restore(
                         metadata: json!({
                             "node_id": node_id,
                             "restore_id": restore_id,
+                            "connection_id": req.connection_id,
                             "target_sha256": &target_sha256,
                             "expected_sha256": &expected_sha256,
                         }),
@@ -225,11 +230,13 @@ pub async fn append_pg_restore_chunk(
     Path(raw_id): Path<String>,
     payload: Result<Json<DbRestoreChunkRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_any_scope(Capability::PostgresWrite, WorkspaceRole::Admin)?;
     let node_id: NodeId = raw_id.parse()?;
     let req = map_json_rejection(payload)?;
     req.validate()?;
-    ensure_node_in_workspace_pg(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
+    let cluster_id =
+        ensure_host_node_exists_and_cluster(&state, ctx.ws.workspace_id, node_id).await?;
 
     let binding_key = restore_binding_token_key(ctx.ws.workspace_id, node_id, req.restore_id);
     let binding = state
@@ -248,6 +255,7 @@ pub async fn append_pg_restore_chunk(
             "staged database restore session belongs to another actor",
         ));
     }
+    enforce_restore_binding_policy(&ctx, &binding.metadata, node_id, cluster_id)?;
 
     let resp = state
         .tunnel_hub
@@ -273,13 +281,15 @@ pub async fn commit_pg_restore(
     Path(raw_id): Path<String>,
     payload: Result<Json<DbRestoreCommitRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_any_scope(Capability::PostgresWrite, WorkspaceRole::Admin)?;
     let node_id: NodeId = raw_id.parse()?;
     let mut req = map_json_rejection(payload)?;
     let expected_sha256 = require_normalized_expected_sha256(req.expected_sha256.take())?;
     req.expected_sha256 = Some(expected_sha256.clone());
     req.validate()?;
-    ensure_node_in_workspace_pg(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
+    let cluster_id =
+        ensure_host_node_exists_and_cluster(&state, ctx.ws.workspace_id, node_id).await?;
 
     let binding_key = restore_binding_token_key(ctx.ws.workspace_id, node_id, req.restore_id);
     let peeked_binding = state
@@ -300,6 +310,7 @@ pub async fn commit_pg_restore(
             "staged database restore session belongs to another actor",
         ));
     }
+    enforce_restore_binding_policy(&ctx, &peeked_binding.metadata, node_id, cluster_id)?;
     let stored_expected_sha = peeked_binding
         .metadata
         .get("expected_sha256")
@@ -512,7 +523,35 @@ async fn record_restore_failed_audit(
     }
 }
 
-/// `POST /api/v1/hosts/{id}/db/restore/abort` (`admin`).
+fn enforce_restore_binding_policy(
+    ctx: &RequestAuditCtx,
+    metadata: &serde_json::Value,
+    node_id: NodeId,
+    cluster_id: Option<common::ClusterId>,
+) -> Result<(), AppError> {
+    if let Some(conn_id) = metadata
+        .get("connection_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok())
+    {
+        ctx.policy.require_db_connection(
+            Capability::PostgresWrite,
+            conn_id,
+            Some(node_id),
+            cluster_id,
+            WorkspaceRole::Admin,
+        )
+    } else {
+        ctx.policy.require_inline_db_target(
+            Capability::PostgresWrite,
+            node_id,
+            cluster_id,
+            WorkspaceRole::Admin,
+        )
+    }
+}
+
+/// `POST /api/v1/hosts/{id}/db/restore/abort` (`postgres:write` / `admin`).
 #[tracing::instrument(skip(state, ctx, payload), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id, node_id = %raw_id))]
 pub async fn abort_pg_restore(
     State(state): State<AppState>,
@@ -520,11 +559,29 @@ pub async fn abort_pg_restore(
     Path(raw_id): Path<String>,
     payload: Result<Json<DbRestoreAbortRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_any_scope(Capability::PostgresWrite, WorkspaceRole::Admin)?;
     let node_id: NodeId = raw_id.parse()?;
     let req = map_json_rejection(payload)?;
     req.validate()?;
-    ensure_node_in_workspace_pg(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
+    let cluster_id =
+        match ensure_host_node_exists_and_cluster(&state, ctx.ws.workspace_id, node_id).await {
+            Ok(c) => c,
+            Err(err) if err.code() == ErrorCode::NotFound => {
+                if !ctx.policy.allows(
+                    Capability::PostgresWrite,
+                    crate::auth::policy::PolicyResource::Workspace,
+                    WorkspaceRole::Admin,
+                ) {
+                    return Err(AppError::new(
+                        ErrorCode::Forbidden,
+                        "insufficient permissions for host database restore abort",
+                    ));
+                }
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        };
 
     let restore_id = req.restore_id;
     let binding_key = restore_binding_token_key(ctx.ws.workspace_id, node_id, restore_id);
@@ -539,10 +596,19 @@ pub async fn abort_pg_restore(
                 "staged database restore session belongs to another actor",
             ));
         }
+        enforce_restore_binding_policy(&ctx, &binding.metadata, node_id, cluster_id)?;
         let _consumed = state
             .ephemeral_tokens
             .consume_async(&binding_key, EphemeralTokenKind::DbRestoreBinding)
             .await;
+    } else {
+        ctx.policy.require_node(
+            Capability::PostgresWrite,
+            node_id,
+            cluster_id,
+            WorkspaceRole::Admin,
+        )?;
+        ctx.policy.require_workspace_admin()?;
     }
 
     let resp = state

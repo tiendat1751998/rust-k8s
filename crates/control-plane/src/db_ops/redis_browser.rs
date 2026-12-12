@@ -11,9 +11,9 @@ use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::response::IntoResponse;
 use common::{
-    AgentCommand, AgentResponse, DEFAULT_REDIS_BROWSE_COUNT, DbConnectionCredentials, DbEngine,
-    DbTargetSpec, MAX_REDIS_GET_ITEMS, NodeId, RedisBrowseKeysRequest, RedisGetKeyRequest,
-    RedisMutateAction, RedisMutateKeyRequest,
+    AgentCommand, AgentResponse, Capability, DEFAULT_REDIS_BROWSE_COUNT, DbConnectionCredentials,
+    DbEngine, DbTargetSpec, MAX_REDIS_GET_ITEMS, NodeId, RedisBrowseKeysRequest,
+    RedisGetKeyRequest, RedisMutateAction, RedisMutateKeyRequest,
 };
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
@@ -140,7 +140,8 @@ pub async fn browse_redis_keys(
     Path(raw_id): Path<String>,
     payload: Result<Json<HostRedisBrowseKeysRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Viewer)?;
+    ctx.policy
+        .require_any_scope(Capability::RedisRead, WorkspaceRole::Viewer)?;
     let node_id: NodeId = raw_id.parse()?;
     let req = map_json_rejection(payload)?;
     let (target, credentials) = resolve_host_db_target_and_creds(
@@ -148,6 +149,8 @@ pub async fn browse_redis_keys(
         &ctx,
         node_id,
         DbEngine::Redis,
+        Capability::RedisRead,
+        WorkspaceRole::Viewer,
         req.connection_id,
         req.target,
         req.credentials,
@@ -189,7 +192,8 @@ pub async fn get_redis_key(
     Path(raw_id): Path<String>,
     payload: Result<Json<HostRedisGetKeyRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Viewer)?;
+    ctx.policy
+        .require_any_scope(Capability::RedisRead, WorkspaceRole::Viewer)?;
     let node_id: NodeId = raw_id.parse()?;
     let req = map_json_rejection(payload)?;
     let (target, credentials) = resolve_host_db_target_and_creds(
@@ -197,6 +201,8 @@ pub async fn get_redis_key(
         &ctx,
         node_id,
         DbEngine::Redis,
+        Capability::RedisRead,
+        WorkspaceRole::Viewer,
         req.connection_id,
         req.target,
         req.credentials,
@@ -237,7 +243,8 @@ pub async fn mutate_redis_key(
     Path(raw_id): Path<String>,
     payload: Result<Json<HostRedisMutateKeyRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_any_scope(Capability::RedisWrite, WorkspaceRole::Admin)?;
     let node_id: NodeId = raw_id.parse()?;
     let req = map_json_rejection(payload)?;
     let (target, credentials) = resolve_host_db_target_and_creds(
@@ -245,6 +252,8 @@ pub async fn mutate_redis_key(
         &ctx,
         node_id,
         DbEngine::Redis,
+        Capability::RedisWrite,
+        WorkspaceRole::Admin,
         req.connection_id,
         req.target,
         req.credentials,

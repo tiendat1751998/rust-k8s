@@ -6,8 +6,8 @@ use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::response::IntoResponse;
 use common::{
-    AddFirewallRuleRequest, AgentCommand, AgentResponse, DeleteFirewallRuleRequest, ErrorCode,
-    InStreamRedactor, InspectHostFirewallRequest, NodeId,
+    AddFirewallRuleRequest, AgentCommand, AgentResponse, Capability, DeleteFirewallRuleRequest,
+    ErrorCode, InStreamRedactor, InspectHostFirewallRequest, NodeId,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -22,7 +22,7 @@ use crate::workloads::docker_exec::unexpected_resp_err;
 use crate::workloads::rbac_scope::RequestAuditCtx;
 
 use super::{
-    AuditContextOwned, authorize_sysops_mutation, load_node_hostname, map_query_rejection,
+    AuditContextOwned, authorize_sysops_mutation, load_authorized_sysops_node, map_query_rejection,
     map_sysops_agent_err, record_sysops_audit,
 };
 
@@ -93,9 +93,17 @@ pub async fn inspect_host_firewall(
     ctx: RequestAuditCtx,
     Path(raw_id): Path<String>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Viewer)?;
+    ctx.policy
+        .require_any_scope(Capability::SysopsRead, WorkspaceRole::Viewer)?;
     let node_id: NodeId = raw_id.parse()?;
-    let _ = load_node_hostname(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
+    let _ = load_authorized_sysops_node(
+        &state,
+        &ctx.policy,
+        node_id,
+        Capability::SysopsRead,
+        WorkspaceRole::Viewer,
+    )
+    .await?;
 
     let cmd = AgentCommand::InspectHostFirewall(InspectHostFirewallRequest {});
     let resp = state
@@ -123,8 +131,17 @@ pub async fn add_firewall_rule(
     Path(raw_id): Path<String>,
     payload: Result<Json<AddFirewallRuleRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_any_scope(Capability::SysopsWrite, WorkspaceRole::Admin)?;
     let node_id: NodeId = raw_id.parse()?;
+    let _ = load_authorized_sysops_node(
+        &state,
+        &ctx.policy,
+        node_id,
+        Capability::SysopsWrite,
+        WorkspaceRole::Admin,
+    )
+    .await?;
     let req = map_json_rejection(payload)?;
     req.validate()?;
 
@@ -236,8 +253,17 @@ pub async fn delete_firewall_rule(
     query: Result<Query<DeleteFirewallRuleQuery>, QueryRejection>,
     raw_body: Bytes,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_any_scope(Capability::SysopsWrite, WorkspaceRole::Admin)?;
     let node_id: NodeId = raw_id.parse()?;
+    let _ = load_authorized_sysops_node(
+        &state,
+        &ctx.policy,
+        node_id,
+        Capability::SysopsWrite,
+        WorkspaceRole::Admin,
+    )
+    .await?;
     let rule_number = parse_rule_number(&raw_num)?;
     let query = map_query_rejection(query)?;
     let expected_rule_fingerprint =

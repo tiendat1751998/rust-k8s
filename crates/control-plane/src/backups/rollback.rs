@@ -4,7 +4,7 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
-use common::{BackupDestKind, BackupRunId, ErrorCode, SecretRefName};
+use common::{BackupDestKind, BackupRunId, Capability, ErrorCode, SecretRefName};
 use secrecy::SecretString;
 use serde::Deserialize;
 use serde_json::json;
@@ -15,6 +15,7 @@ use crate::approvals::{
     ACTION_BACKUP_ROLLBACK, canonical_payload_sha256,
     consume_four_eyes_defer_audit_in_tx_with_governance,
 };
+use crate::auth::policy::PolicyEngine;
 use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
 use crate::backups::net_guard::validate_contained_artifact_uri;
@@ -56,12 +57,13 @@ impl core::fmt::Debug for RollbackRequest {
 pub async fn rollback_run(
     State(state): State<AppState>,
     req_id: RequestId,
-    (auth, ws, ClientIp(ip_addr)): (AuthUser, WorkspaceContext, ClientIp),
+    (auth, ws, policy, ClientIp(ip_addr)): (AuthUser, WorkspaceContext, PolicyEngine, ClientIp),
     headers: HeaderMap,
     Path(source_run_id): Path<BackupRunId>,
     Json(req): Json<RollbackRequest>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Admin)?;
+    policy.require_workspace(Capability::BackupsWrite, WorkspaceRole::Admin)?;
+    policy.require_workspace_admin()?;
     let wire_private_key = decode_wire_private_key(&req.x25519_private_key)?;
     let override_secret_ref = normalize_optional_secret_ref(req.secret_ref.as_deref())?;
 

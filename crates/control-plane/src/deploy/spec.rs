@@ -2,17 +2,15 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashSet;
-
 use common::ssrf::validate_https_url_with_allowed_private;
 use common::{
-    ClusterId, DEFAULT_DEPLOY_HEALTHCHECK_PATH, DEFAULT_DEPLOY_HEALTHCHECK_TIMEOUT_SECS,
-    DeployBuildKind, DeploySlot, DeployVolumeBinding, ErrorCode, HealthcheckKind,
-    MAX_DEPLOY_CPU_MILLICORES, MAX_DEPLOY_HEALTHCHECK_TIMEOUT_SECS, MAX_DEPLOY_MEMORY_MB,
-    MAX_DEPLOY_VOLUME_BINDINGS, MIN_DEPLOY_CPU_MILLICORES, MIN_DEPLOY_HEALTHCHECK_TIMEOUT_SECS,
-    MIN_DEPLOY_MEMORY_MB, NodeId, UserId, WorkspaceId, is_valid_docker_name, validate_deploy_slug,
-    validate_git_branch, validate_healthcheck_path, validate_nginx_server_name,
-    validate_relative_repo_path,
+    Capability, ClusterId, DEFAULT_DEPLOY_HEALTHCHECK_PATH,
+    DEFAULT_DEPLOY_HEALTHCHECK_TIMEOUT_SECS, DeployBuildKind, DeploySlot, DeployVolumeBinding,
+    ErrorCode, HealthcheckKind, MAX_DEPLOY_CPU_MILLICORES, MAX_DEPLOY_HEALTHCHECK_TIMEOUT_SECS,
+    MAX_DEPLOY_MEMORY_MB, MAX_DEPLOY_VOLUME_BINDINGS, MIN_DEPLOY_CPU_MILLICORES,
+    MIN_DEPLOY_HEALTHCHECK_TIMEOUT_SECS, MIN_DEPLOY_MEMORY_MB, NodeId, UserId, WorkspaceId,
+    is_valid_docker_name, validate_deploy_slug, validate_git_branch, validate_healthcheck_path,
+    validate_nginx_server_name, validate_relative_repo_path,
 };
 use rand::RngCore;
 use rand::rngs::OsRng;
@@ -26,13 +24,12 @@ use crate::approvals::{
     GovernanceApprovalAudit, canonical_payload_sha256,
     consume_mandatory_four_eyes_defer_audit_in_tx_with_governance,
 };
+use crate::auth::policy::{PolicyEngine, PolicyResource};
 use crate::auth::{AuthUser, StepUpVerified, WorkspaceRole};
 use crate::db::begin_workspace_tx;
 use crate::error::AppError;
 use crate::workloads::k8s::validate_k8s_dns_label;
-use crate::workloads::rbac_scope::{
-    MemberRbacScope, RequestAuditCtx, check_docker_node_scope, load_member_rbac_scope,
-};
+use crate::workloads::rbac_scope::RequestAuditCtx;
 
 use super::{DeployAppDto, DeployAppLastStatus, build_kind_as_str, parse_build_kind_db};
 
@@ -540,43 +537,6 @@ pub(crate) fn row_to_app_dto(
     })
 }
 
-pub(crate) async fn check_app_member_scope(
-    state: &AppState,
-    ws_id: WorkspaceId,
-    auth: &crate::auth::AuthUser,
-    node_id: Option<NodeId>,
-    cluster_id: Option<ClusterId>,
-    k8s_namespace: Option<&str>,
-) -> Result<MemberRbacScope, AppError> {
-    let scope = load_member_rbac_scope(state, ws_id, auth).await?;
-    if let Some(nid) = node_id {
-        check_docker_node_scope(state, ws_id, auth, nid).await?;
-    }
-    if let Some(cid) = cluster_id {
-        scope.check_cluster(cid)?;
-    }
-    if let Some(ns) = k8s_namespace {
-        scope.check_namespace(ns)?;
-    }
-    Ok(scope)
-}
-
-pub(crate) fn app_visible_to_scope(
-    dto: &DeployAppDto,
-    scope: &MemberRbacScope,
-    allowed_nodes: Option<&HashSet<NodeId>>,
-) -> bool {
-    dto.node_id
-        .is_none_or(|nid| allowed_nodes.is_none_or(|set| set.contains(&nid)))
-        && dto
-            .cluster_id
-            .is_none_or(|cid| scope.check_cluster(cid).is_ok())
-        && dto
-            .k8s_namespace
-            .as_deref()
-            .is_none_or(|ns| scope.check_namespace(ns).is_ok())
-}
-
 pub(crate) async fn verify_targets_exist_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     ws_id: WorkspaceId,
@@ -616,37 +576,58 @@ pub(crate) async fn load_deploy_app_for_member(
     state: &AppState,
     ctx: &RequestAuditCtx,
     app_id: Uuid,
-) -> Result<(DeployAppDto, MemberRbacScope), AppError> {
+    cap: Capability,
+    legacy_min_role: WorkspaceRole,
+) -> Result<(DeployAppDto, Option<ClusterId>), AppError> {
     let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
-    let sql =
-        format!("SELECT {DEPLOY_APP_COLS} FROM deploy_apps WHERE id = $1 AND workspace_id = $2");
+    let sql = format!(
+        "SELECT {DEPLOY_APP_COLS}, \
+                (SELECT n.cluster_id FROM nodes n WHERE n.id = deploy_apps.node_id AND n.workspace_id = deploy_apps.workspace_id) AS node_cluster_id \
+         FROM deploy_apps WHERE id = $1 AND workspace_id = $2"
+    );
     let row = sqlx::query(&sql)
         .bind(app_id)
         .bind(ctx.ws.workspace_id.as_uuid())
         .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(not_found)?;
+        .await?;
     tx.commit().await?;
+    let Some(row) = row else {
+        if !ctx
+            .policy
+            .allows(cap, PolicyResource::Workspace, legacy_min_role)
+        {
+            return Err(AppError::new(
+                ErrorCode::Forbidden,
+                "insufficient permissions for deploy app",
+            ));
+        }
+        return Err(not_found());
+    };
     let dto = row_to_app_dto(&row, None)?;
-    let scope = check_app_member_scope(
-        state,
-        ctx.ws.workspace_id,
-        &ctx.auth,
+    let node_cluster = row
+        .try_get::<Option<Uuid>, _>("node_cluster_id")?
+        .map(ClusterId::from_uuid);
+    let effective_cluster = dto.cluster_id.or(node_cluster);
+    ctx.policy.require_deploy_app(
+        cap,
+        app_id,
         dto.node_id,
-        dto.cluster_id,
+        effective_cluster,
         dto.k8s_namespace.as_deref(),
-    )
-    .await?;
-    Ok((dto, scope))
+        legacy_min_role,
+    )?;
+    Ok((dto, effective_cluster))
 }
 
 pub(crate) async fn load_deploy_app_for_update_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     ws_id: WorkspaceId,
     app_id: Uuid,
-) -> Result<DeployAppDto, AppError> {
+) -> Result<(DeployAppDto, Option<ClusterId>), AppError> {
     let sql = format!(
-        "SELECT {DEPLOY_APP_COLS} FROM deploy_apps WHERE id = $1 AND workspace_id = $2 FOR UPDATE"
+        "SELECT {DEPLOY_APP_COLS}, \
+                (SELECT n.cluster_id FROM nodes n WHERE n.id = deploy_apps.node_id AND n.workspace_id = deploy_apps.workspace_id) AS node_cluster_id \
+         FROM deploy_apps WHERE id = $1 AND workspace_id = $2 FOR UPDATE"
     );
     let row = sqlx::query(&sql)
         .bind(app_id)
@@ -654,32 +635,31 @@ pub(crate) async fn load_deploy_app_for_update_in_tx(
         .fetch_optional(&mut **tx)
         .await?
         .ok_or_else(not_found)?;
-    row_to_app_dto(&row, None)
+    let dto = row_to_app_dto(&row, None)?;
+    let node_cluster = row
+        .try_get::<Option<Uuid>, _>("node_cluster_id")?
+        .map(ClusterId::from_uuid);
+    let effective_cluster = dto.cluster_id.or(node_cluster);
+    Ok((dto, effective_cluster))
 }
 
-/// Verifies live `users.is_active` and `workspace_members.role` inside an active write TX.
+/// Verifies live `users.is_active` and `PolicyEngine` `deploy:trigger` permission inside an active write TX.
 pub(crate) async fn verify_active_deploy_creator_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     ws_id: WorkspaceId,
-    created_by: Option<UserId>,
-    require_admin: bool,
-) -> Result<(AuthUser, WorkspaceRole), AppError> {
-    let Some(uid) = created_by else {
+    app: &DeployAppDto,
+    effective_cluster: Option<ClusterId>,
+) -> Result<(AuthUser, PolicyEngine), AppError> {
+    let Some(uid) = app.created_by else {
         return Err(AppError::new(
             ErrorCode::Forbidden,
             "deploy app has no active creator for webhook execution",
         ));
     };
-    let row = sqlx::query(
-        "SELECT m.role, u.is_active, u.is_superadmin \
-         FROM workspace_members m \
-         JOIN users u ON u.id = m.user_id \
-         WHERE m.workspace_id = $1 AND m.user_id = $2",
-    )
-    .bind(ws_id.as_uuid())
-    .bind(uid.as_uuid())
-    .fetch_optional(&mut **tx)
-    .await?;
+    let row = sqlx::query("SELECT is_active, is_superadmin FROM users WHERE id = $1")
+        .bind(uid.as_uuid())
+        .fetch_optional(&mut **tx)
+        .await?;
     let Some(row) = row else {
         return Err(AppError::new(
             ErrorCode::Forbidden,
@@ -688,13 +668,34 @@ pub(crate) async fn verify_active_deploy_creator_in_tx(
     };
     let is_active: bool = row.try_get("is_active")?;
     let is_superadmin: bool = row.try_get("is_superadmin")?;
-    let role: WorkspaceRole = row.try_get::<String, _>("role")?.parse()?;
-    let min_role = if require_admin {
+    if !is_active {
+        return Err(AppError::new(
+            ErrorCode::Forbidden,
+            "deploy app creator is inactive",
+        ));
+    }
+    let Some(policy) = PolicyEngine::load_in_tx(tx, ws_id, uid, is_superadmin, None).await? else {
+        return Err(AppError::new(
+            ErrorCode::Forbidden,
+            "deploy app creator is no longer an active workspace member",
+        ));
+    };
+    let min_role = if app.is_privileged_config() {
         WorkspaceRole::Admin
     } else {
         WorkspaceRole::Operator
     };
-    if !is_active || !role.satisfies(min_role) {
+    if !policy.allows(
+        Capability::DeployTrigger,
+        PolicyResource::DeployApp {
+            app_id: app.id,
+            node_id: app.node_id,
+            cluster_id: effective_cluster,
+            namespace: app.k8s_namespace.as_deref(),
+        },
+        min_role,
+    ) || (app.is_privileged_config() && !policy.is_workspace_admin())
+    {
         return Err(AppError::new(
             ErrorCode::Forbidden,
             "deploy app creator lacks active permission for webhook auto-deploy",
@@ -707,7 +708,7 @@ pub(crate) async fn verify_active_deploy_creator_in_tx(
             session_id: None,
             token_session_id: None,
         },
-        role,
+        policy,
     ))
 }
 

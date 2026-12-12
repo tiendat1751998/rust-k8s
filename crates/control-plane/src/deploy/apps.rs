@@ -8,12 +8,12 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use common::{
-    AgentCommand, AgentResponse, DEFAULT_DEPLOY_HEALTHCHECK_PATH,
+    AgentCommand, AgentResponse, Capability, ClusterId, DEFAULT_DEPLOY_HEALTHCHECK_PATH,
     DEFAULT_DEPLOY_HEALTHCHECK_TIMEOUT_SECS, DomainError, ErrorCode, GitDeployTeardownRequest,
     GitDeployTeardownResult, HealthcheckKind, InStreamRedactor, PageCursor, clamp_limit,
 };
 use serde_json::{Value, json};
-use sqlx::{Postgres, QueryBuilder, Transaction};
+use sqlx::{Postgres, QueryBuilder, Row, Transaction};
 use uuid::Uuid;
 
 use crate::AppState;
@@ -22,23 +22,20 @@ use crate::approvals::{
     ACTION_DEPLOY_APP_DELETE, ACTION_DEPLOY_APP_MUTATE, GovernanceApprovalAudit,
     canonical_payload_sha256,
 };
-use crate::auth::{StepUpVerified, WorkspaceRole};
+use crate::auth::{PolicyResource, StepUpVerified, WorkspaceRole};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::ephemeral::{release_lease_async, try_acquire_lease_async};
 use crate::error::AppError;
 use crate::http::{ok_json, paginated_json};
 use crate::workloads::docker_exec::OwnedAuditCtx;
-use crate::workloads::rbac_scope::{
-    RequestAuditCtx, load_allowed_node_ids, load_member_rbac_scope,
-};
+use crate::workloads::rbac_scope::RequestAuditCtx;
 
 use super::spec::{
     DEFAULT_BRANCH, DEFAULT_CONTEXT_DIR, DEPLOY_APP_COLS, DeployAppUpdateClearFlags,
-    NormalizedAppSpec, RawAppSpec, app_visible_to_scope, bad_in, check_app_member_scope,
-    consume_deploy_mandatory_gov_in_tx, deploy_app_create_payload_sha,
-    deploy_app_delete_payload_sha, deploy_app_update_payload_sha, generate_webhook_secret_hex,
-    load_deploy_app_for_member, load_deploy_app_for_update_in_tx, map_unique_err,
-    normalize_app_spec, not_found, row_to_app_dto, validate_optional_deploy_token,
+    NormalizedAppSpec, RawAppSpec, bad_in, consume_deploy_mandatory_gov_in_tx,
+    deploy_app_create_payload_sha, deploy_app_delete_payload_sha, deploy_app_update_payload_sha,
+    generate_webhook_secret_hex, load_deploy_app_for_member, load_deploy_app_for_update_in_tx,
+    map_unique_err, normalize_app_spec, not_found, row_to_app_dto, validate_optional_deploy_token,
     verify_targets_exist_in_tx,
 };
 use super::{
@@ -184,7 +181,8 @@ pub async fn list_apps(
     ctx: RequestAuditCtx,
     query: Result<Query<ListDeployAppsQuery>, QueryRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Viewer)?;
+    ctx.policy
+        .require_any_scope(Capability::DeployRead, WorkspaceRole::Viewer)?;
     let Query(q) = query.map_err(|e| bad_in(format!("invalid query parameters: {e}")))?;
     let limit = clamp_limit(q.limit)?;
     let cursor = match q.cursor.as_deref() {
@@ -197,11 +195,11 @@ pub async fn list_apps(
         }
         None => None,
     };
-    let scope = load_member_rbac_scope(&state, ctx.ws.workspace_id, &ctx.auth).await?;
-    let allowed_nodes = load_allowed_node_ids(&state, ctx.ws.workspace_id, &scope).await?;
 
     let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(format!(
-        "SELECT {DEPLOY_APP_COLS} FROM deploy_apps WHERE workspace_id = "
+        "SELECT {DEPLOY_APP_COLS}, \
+                (SELECT n.cluster_id FROM nodes n WHERE n.id = deploy_apps.node_id AND n.workspace_id = deploy_apps.workspace_id) AS node_cluster_id \
+         FROM deploy_apps WHERE workspace_id = "
     ));
     qb.push_bind(ctx.ws.workspace_id.as_uuid());
     if let Some(bk) = q.build_kind {
@@ -227,8 +225,21 @@ pub async fn list_apps(
     let mut last_cursor_row = None;
     for row in rows.into_iter().take(usize::from(limit)) {
         let dto = row_to_app_dto(&row, None)?;
+        let node_cluster = row
+            .try_get::<Option<Uuid>, _>("node_cluster_id")?
+            .map(ClusterId::from_uuid);
+        let eff_cluster = dto.cluster_id.or(node_cluster);
         last_cursor_row = Some((dto.created_at, dto.id));
-        if app_visible_to_scope(&dto, &scope, allowed_nodes.as_ref()) {
+        if ctx.policy.allows(
+            Capability::DeployRead,
+            PolicyResource::DeployApp {
+                app_id: dto.id,
+                node_id: dto.node_id,
+                cluster_id: eff_cluster,
+                namespace: dto.k8s_namespace.as_deref(),
+            },
+            WorkspaceRole::Viewer,
+        ) {
             items.push(dto);
         }
     }
@@ -255,26 +266,35 @@ pub async fn list_apps(
     ))
 }
 
-/// `GET /api/v1/deploy/apps/{id}` (`viewer+`, `MemberRbacScope` enforced).
+/// `GET /api/v1/deploy/apps/{id}` (`deploy:read` / `viewer+`).
 #[tracing::instrument(skip(state, ctx), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id, app_id = %id))]
 pub async fn get_app(
     State(state): State<AppState>,
     ctx: RequestAuditCtx,
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Viewer)?;
-    let (dto, _) = load_deploy_app_for_member(&state, &ctx, id).await?;
+    ctx.policy
+        .require_any_scope(Capability::DeployRead, WorkspaceRole::Viewer)?;
+    let (dto, _) = load_deploy_app_for_member(
+        &state,
+        &ctx,
+        id,
+        Capability::DeployRead,
+        WorkspaceRole::Viewer,
+    )
+    .await?;
     Ok(ok_json(&ctx.req_id, dto))
 }
 
-/// `POST /api/v1/deploy/apps` (`operator+`; `admin` + Step-Up + mandatory 4-Eyes if privileged).
+/// `POST /api/v1/deploy/apps` (`deploy:write` / `operator+`; `admin` + Step-Up + mandatory 4-Eyes if privileged).
 #[tracing::instrument(skip(state, ctx, payload), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id))]
 pub async fn create_app(
     State(state): State<AppState>,
     ctx: RequestAuditCtx,
     payload: Result<Json<CreateDeployAppRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Operator)?;
+    ctx.policy
+        .require_any_scope(Capability::DeployWrite, WorkspaceRole::Operator)?;
     let req = map_json_rejection(payload)?;
     let spec = normalize_app_spec(
         &state,
@@ -317,19 +337,32 @@ pub async fn create_app(
             require_approval: req.require_approval,
         },
     )?;
-    if spec.is_privileged() {
-        ctx.ws.require(WorkspaceRole::Admin)?;
-    }
+    let min_role = if spec.is_privileged() {
+        WorkspaceRole::Admin
+    } else {
+        WorkspaceRole::Operator
+    };
     let token_raw = validate_optional_deploy_token(req.deploy_token.as_ref())?;
-    check_app_member_scope(
-        &state,
-        ctx.ws.workspace_id,
-        &ctx.auth,
-        spec.node_id,
-        spec.cluster_id,
-        spec.k8s_namespace.as_deref(),
-    )
-    .await?;
+    if let Some(nid) = spec.node_id {
+        ctx.policy
+            .require_node_lookup(&state, Capability::DeployWrite, nid, min_role)
+            .await?;
+    }
+    if spec.cluster_id.is_some() || spec.k8s_namespace.is_some() {
+        ctx.policy.require_cluster(
+            Capability::DeployWrite,
+            spec.cluster_id,
+            spec.k8s_namespace.as_deref(),
+            min_role,
+        )?;
+    }
+    if spec.node_id.is_none() && spec.cluster_id.is_none() {
+        ctx.policy
+            .require_workspace(Capability::DeployWrite, min_role)?;
+    }
+    if spec.is_privileged() {
+        ctx.policy.require_workspace_admin()?;
+    }
 
     if spec.is_privileged() {
         StepUpVerified::peek_with_governance(
@@ -477,7 +510,8 @@ pub async fn update_app(
     Path(id): Path<Uuid>,
     payload: Result<Json<UpdateDeployAppRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Operator)?;
+    ctx.policy
+        .require_any_scope(Capability::DeployWrite, WorkspaceRole::Operator)?;
     let req = map_json_rejection(payload)?;
     if (req.deploy_token.is_some() && req.clear_deploy_token)
         || (req.git_username.is_some() && req.clear_git_username)
@@ -492,7 +526,14 @@ pub async fn update_app(
     }
     let token_raw = validate_optional_deploy_token(req.deploy_token.as_ref())?;
     let replacing_token = token_raw.is_some();
-    let (existing, _) = load_deploy_app_for_member(&state, &ctx, id).await?;
+    let (existing, existing_eff_cluster) = load_deploy_app_for_member(
+        &state,
+        &ctx,
+        id,
+        Capability::DeployWrite,
+        WorkspaceRole::Operator,
+    )
+    .await?;
     let pre_spec = normalize_update_spec(&state, &existing, &req)?;
     if !common::origins_match(&existing.repo_url, &pre_spec.repo_url)
         && existing.has_deploy_token
@@ -528,18 +569,40 @@ pub async fn update_app(
         || pre_spec.is_privileged()
         || pre_repo_change_retains_token
         || pre_repo_change_with_secrets;
+    let pre_min_role = if pre_privileged {
+        WorkspaceRole::Admin
+    } else {
+        WorkspaceRole::Operator
+    };
     if pre_privileged {
-        ctx.ws.require(WorkspaceRole::Admin)?;
+        ctx.policy.require_deploy_app(
+            Capability::DeployWrite,
+            id,
+            existing.node_id,
+            existing_eff_cluster,
+            existing.k8s_namespace.as_deref(),
+            WorkspaceRole::Admin,
+        )?;
+        ctx.policy.require_workspace_admin()?;
     }
-    check_app_member_scope(
-        &state,
-        ctx.ws.workspace_id,
-        &ctx.auth,
-        pre_spec.node_id,
-        pre_spec.cluster_id,
-        pre_spec.k8s_namespace.as_deref(),
-    )
-    .await?;
+    if pre_spec.node_id != existing.node_id
+        && let Some(nid) = pre_spec.node_id
+    {
+        ctx.policy
+            .require_node_lookup(&state, Capability::DeployWrite, nid, pre_min_role)
+            .await?;
+    }
+    if (pre_spec.cluster_id != existing.cluster_id
+        || pre_spec.k8s_namespace != existing.k8s_namespace)
+        && (pre_spec.cluster_id.is_some() || pre_spec.k8s_namespace.is_some())
+    {
+        ctx.policy.require_cluster(
+            Capability::DeployWrite,
+            pre_spec.cluster_id,
+            pre_spec.k8s_namespace.as_deref(),
+            pre_min_role,
+        )?;
+    }
 
     let target_binding = id.to_string();
     if pre_privileged {
@@ -568,7 +631,8 @@ pub async fn update_app(
 
     // Re-load locked row FOR UPDATE inside write TX to eliminate TOCTOU on require_approval/privileged/origin state.
     let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
-    let locked = load_deploy_app_for_update_in_tx(&mut tx, ctx.ws.workspace_id, id).await?;
+    let (locked, locked_eff_cluster) =
+        load_deploy_app_for_update_in_tx(&mut tx, ctx.ws.workspace_id, id).await?;
     let spec = normalize_update_spec(&state, &locked, &req)?;
     if !common::origins_match(&locked.repo_url, &spec.repo_url)
         && locked.has_deploy_token
@@ -602,7 +666,15 @@ pub async fn update_app(
         || repo_change_retains_token
         || repo_change_with_secrets;
     if requires_privileged {
-        ctx.ws.require(WorkspaceRole::Admin)?;
+        ctx.policy.require_deploy_app(
+            Capability::DeployWrite,
+            id,
+            locked.node_id,
+            locked_eff_cluster,
+            locked.k8s_namespace.as_deref(),
+            WorkspaceRole::Admin,
+        )?;
+        ctx.policy.require_workspace_admin()?;
     }
     verify_targets_exist_in_tx(&mut tx, ctx.ws.workspace_id, spec.node_id, spec.cluster_id).await?;
 
@@ -722,14 +794,23 @@ pub async fn delete_app(
     Path(id): Path<Uuid>,
     query: Result<Query<DeleteDeployAppQuery>, QueryRejection>,
 ) -> Result<Response, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_any_scope(Capability::DeployWrite, WorkspaceRole::Admin)?;
+    ctx.policy.require_workspace_admin()?;
     let Query(q) = query.map_err(|e| bad_in(format!("invalid query parameters: {e}")))?;
     if q.remove_nginx_vhost && !q.teardown_runtime {
         return Err(bad_in(
             "remove_nginx_vhost=true requires teardown_runtime=true",
         ));
     }
-    let (existing, _) = load_deploy_app_for_member(&state, &ctx, id).await?;
+    let (existing, _) = load_deploy_app_for_member(
+        &state,
+        &ctx,
+        id,
+        Capability::DeployWrite,
+        WorkspaceRole::Admin,
+    )
+    .await?;
     let target_binding = id.to_string();
     StepUpVerified::peek_with_governance(
         &state,
@@ -743,7 +824,8 @@ pub async fn delete_app(
     let sha = deploy_app_delete_payload_sha(id, q.teardown_runtime, q.remove_nginx_vhost);
     if !q.teardown_runtime {
         let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
-        let locked = load_deploy_app_for_update_in_tx(&mut tx, ctx.ws.workspace_id, id).await?;
+        let (locked, _) =
+            load_deploy_app_for_update_in_tx(&mut tx, ctx.ws.workspace_id, id).await?;
         let (used_totp, approval_audit) = consume_deploy_mandatory_gov_in_tx(
             &mut tx,
             &state,
@@ -855,7 +937,8 @@ pub async fn delete_app(
     // TX1: lock app row FOR UPDATE, read locked.node_id, consume Step-Up + 4-Eyes, audit teardown start.
     let (locked, locked_node_id, used_totp) = {
         let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
-        let locked = load_deploy_app_for_update_in_tx(&mut tx, ctx.ws.workspace_id, id).await?;
+        let (locked, _) =
+            load_deploy_app_for_update_in_tx(&mut tx, ctx.ws.workspace_id, id).await?;
         let locked_node_id = locked.node_id.ok_or_else(|| {
             bad_in(
                 "teardown_runtime=true requires a host-deployed Dockerfile or Compose app with node_id",
@@ -1080,8 +1163,17 @@ pub async fn rotate_webhook_secret(
     ctx: RequestAuditCtx,
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
-    let (_existing, _) = load_deploy_app_for_member(&state, &ctx, id).await?;
+    ctx.policy
+        .require_any_scope(Capability::DeployWrite, WorkspaceRole::Admin)?;
+    ctx.policy.require_workspace_admin()?;
+    let (_existing, _) = load_deploy_app_for_member(
+        &state,
+        &ctx,
+        id,
+        Capability::DeployWrite,
+        WorkspaceRole::Admin,
+    )
+    .await?;
     let target_binding = id.to_string();
     StepUpVerified::peek_with_governance(
         &state,
@@ -1103,7 +1195,7 @@ pub async fn rotate_webhook_secret(
         .await?;
 
     let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
-    let locked = load_deploy_app_for_update_in_tx(&mut tx, ctx.ws.workspace_id, id).await?;
+    let (locked, _) = load_deploy_app_for_update_in_tx(&mut tx, ctx.ws.workspace_id, id).await?;
     let sha = canonical_payload_sha256(&json!({ "app_id": id, "op": "rotate_webhook_secret" }));
     let (used_totp, approval_audit) = consume_deploy_mandatory_gov_in_tx(
         &mut tx,

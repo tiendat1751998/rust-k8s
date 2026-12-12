@@ -5,8 +5,9 @@ use axum::extract::rejection::QueryRejection;
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use common::{
-    AgentCommand, AgentResponse, ApplyHostNginxVhostRequest, ErrorCode, HostNginxVhostApplied,
-    NginxVhostLayout, NodeId, clamp_limit, validate_nginx_vhost_name, validate_sha256_hex,
+    AgentCommand, AgentResponse, ApplyHostNginxVhostRequest, Capability, ErrorCode,
+    HostNginxVhostApplied, NginxVhostLayout, NodeId, clamp_limit, validate_nginx_vhost_name,
+    validate_sha256_hex,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -14,6 +15,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::approvals::ACTION_HOST_NGINX_MUTATE;
+use crate::auth::PolicyResource;
 use crate::auth::rbac::WorkspaceRole;
 use crate::error::AppError;
 use crate::http::ok_json;
@@ -29,7 +31,7 @@ use super::nginx_store::{
 };
 use super::{
     AuditContextOwned, LeasedSysOpsSpec, SysOpsLeaseKind, begin_leased_sysops_mutation,
-    load_node_hostname, map_query_rejection, map_sysops_agent_err,
+    load_sysops_node_or_forbidden, map_query_rejection, map_sysops_agent_err,
 };
 
 #[derive(Debug, Deserialize)]
@@ -77,15 +79,34 @@ pub async fn list_host_nginx_revisions(
     Path(raw_id): Path<String>,
     query: Result<Query<ListNginxRevisionsQuery>, QueryRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Viewer)?;
+    ctx.policy
+        .require_any_scope(Capability::NginxRead, WorkspaceRole::Viewer)?;
     let node_id: NodeId = raw_id.parse()?;
     let query = map_query_rejection(query)?;
     if let Some(ref vhost) = query.vhost_name {
         validate_nginx_vhost_name(vhost)?;
     }
     let limit = i64::from(clamp_limit(query.limit)?);
-    let _ = load_node_hostname(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
-    let items = list_revision_summaries(
+    let (_, cluster_id) = load_sysops_node_or_forbidden(
+        &state,
+        &ctx.policy,
+        node_id,
+        Capability::NginxRead,
+        WorkspaceRole::Viewer,
+    )
+    .await?;
+    if let Some(ref vhost) = query.vhost_name {
+        ctx.policy.require_nginx_vhost(
+            Capability::NginxRead,
+            node_id,
+            cluster_id,
+            vhost,
+            WorkspaceRole::Viewer,
+        )?;
+    } else {
+        ctx.policy.require_nginx_list(node_id, cluster_id)?;
+    }
+    let mut items = list_revision_summaries(
         &state,
         ctx.ws.workspace_id,
         node_id,
@@ -94,28 +115,77 @@ pub async fn list_host_nginx_revisions(
         limit,
     )
     .await?;
+    items.retain(|r| {
+        ctx.policy.allows(
+            Capability::NginxRead,
+            PolicyResource::NginxVhost {
+                node_id,
+                cluster_id,
+                vhost: Some(&r.header.vhost_name),
+            },
+            WorkspaceRole::Viewer,
+        )
+    });
     Ok(ok_json(&ctx.req_id, items))
 }
 
-/// `GET /api/v1/hosts/{id}/nginx/revisions/{rev_id}` (`admin` + RLS; includes raw `content_utf8`).
+/// `GET /api/v1/hosts/{id}/nginx/revisions/{rev_id}` (`nginx:read` / `admin` + RLS; includes raw `content_utf8`).
 #[tracing::instrument(skip(state, ctx), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id, node_id = %raw_id, rev_id = %raw_rev_id))]
 pub async fn get_host_nginx_revision(
     State(state): State<AppState>,
     ctx: RequestAuditCtx,
     Path((raw_id, raw_rev_id)): Path<(String, String)>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_any_scope(Capability::NginxRead, WorkspaceRole::Admin)?;
     let node_id: NodeId = raw_id.parse()?;
     let rev_id = Uuid::parse_str(raw_rev_id.trim())
         .map_err(|_| AppError::new(ErrorCode::InvalidInput, "invalid revision id UUID"))?;
-    let _ = load_node_hostname(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
-    Ok(ok_json(
-        &ctx.req_id,
-        load_revision_detail(&state, ctx.ws.workspace_id, node_id, rev_id).await?,
-    ))
+    let (_, cluster_id) = load_sysops_node_or_forbidden(
+        &state,
+        &ctx.policy,
+        node_id,
+        Capability::NginxRead,
+        WorkspaceRole::Admin,
+    )
+    .await?;
+    ctx.policy.require_nginx_node_entry(
+        Capability::NginxRead,
+        node_id,
+        cluster_id,
+        WorkspaceRole::Admin,
+    )?;
+    let rev = match load_revision_detail(&state, ctx.ws.workspace_id, node_id, rev_id).await {
+        Ok(rev) => rev,
+        Err(err)
+            if err.code() == ErrorCode::NotFound
+                && !ctx.policy.allows(
+                    Capability::NginxRead,
+                    PolicyResource::Node {
+                        node_id,
+                        cluster_id,
+                    },
+                    WorkspaceRole::Admin,
+                ) =>
+        {
+            return Err(AppError::new(
+                ErrorCode::Forbidden,
+                "insufficient permissions for requested nginx revision",
+            ));
+        }
+        Err(err) => return Err(err),
+    };
+    ctx.policy.require_nginx_vhost(
+        Capability::NginxRead,
+        node_id,
+        cluster_id,
+        &rev.header.vhost_name,
+        WorkspaceRole::Admin,
+    )?;
+    Ok(ok_json(&ctx.req_id, rev))
 }
 
-/// `POST /api/v1/hosts/{id}/nginx/revisions/{rev_id}/rollback` (`admin`, `long_ops_router`, PG `sysops_nginx_lease`).
+/// `POST /api/v1/hosts/{id}/nginx/revisions/{rev_id}/rollback` (`nginx:write` / `admin`, `long_ops_router`, PG `sysops_nginx_lease`).
 #[tracing::instrument(skip(state, ctx, raw_body), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id, node_id = %raw_id, rev_id = %raw_rev_id))]
 pub async fn rollback_host_nginx_revision(
     State(state): State<AppState>,
@@ -123,7 +193,8 @@ pub async fn rollback_host_nginx_revision(
     Path((raw_id, raw_rev_id)): Path<(String, String)>,
     raw_body: Bytes,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_any_scope(Capability::NginxWrite, WorkspaceRole::Admin)?;
     let node_id: NodeId = raw_id.parse()?;
     let rev_id = Uuid::parse_str(raw_rev_id.trim())
         .map_err(|_| AppError::new(ErrorCode::InvalidInput, "invalid revision id UUID"))?;
@@ -142,8 +213,47 @@ pub async fn rollback_host_nginx_revision(
         validate_sha256_hex(sha)?;
     }
 
-    let _ = load_node_hostname(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
-    let rev = load_revision_detail(&state, ctx.ws.workspace_id, node_id, rev_id).await?;
+    let (_, cluster_id) = load_sysops_node_or_forbidden(
+        &state,
+        &ctx.policy,
+        node_id,
+        Capability::NginxWrite,
+        WorkspaceRole::Admin,
+    )
+    .await?;
+    ctx.policy.require_nginx_node_entry(
+        Capability::NginxWrite,
+        node_id,
+        cluster_id,
+        WorkspaceRole::Admin,
+    )?;
+    let rev = match load_revision_detail(&state, ctx.ws.workspace_id, node_id, rev_id).await {
+        Ok(rev) => rev,
+        Err(err)
+            if err.code() == ErrorCode::NotFound
+                && !ctx.policy.allows(
+                    Capability::NginxWrite,
+                    PolicyResource::Node {
+                        node_id,
+                        cluster_id,
+                    },
+                    WorkspaceRole::Admin,
+                ) =>
+        {
+            return Err(AppError::new(
+                ErrorCode::Forbidden,
+                "insufficient permissions for requested nginx revision",
+            ));
+        }
+        Err(err) => return Err(err),
+    };
+    ctx.policy.require_nginx_vhost(
+        Capability::NginxWrite,
+        node_id,
+        cluster_id,
+        &rev.header.vhost_name,
+        WorkspaceRole::Admin,
+    )?;
     if rev.header.change_kind == NginxStoredRevisionKind::Delete || rev.content_utf8.is_empty() {
         return Err(AppError::new(
             ErrorCode::InvalidInput,

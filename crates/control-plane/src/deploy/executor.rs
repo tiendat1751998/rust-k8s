@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use common::{
-    AgentCommand, AgentResponse, DeployReleaseStatus, DeployRuntimeEnvSecret, DeploySlot,
-    ErrorCode, GitDeployBuildRequest, GitDeployOutcome, GitDeployRollbackRequest,
+    AgentCommand, AgentResponse, Capability, DeployReleaseStatus, DeployRuntimeEnvSecret,
+    DeploySlot, ErrorCode, GitDeployBuildRequest, GitDeployOutcome, GitDeployRollbackRequest,
     GitFetchManifestRequest, MAX_DEPLOY_BUILD_LOG_BYTES, NodeId, StreamFd, StreamOutputChunk,
     WorkspaceId, sha256_hex,
 };
@@ -18,6 +18,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::AppState;
+use crate::auth::WorkspaceRole;
 use crate::db::begin_workspace_tx;
 use crate::error::AppError;
 use crate::inventory::stream_bridge::{
@@ -307,7 +308,14 @@ pub(crate) async fn execute_k8s_manifest_release(
                 ),
             ));
         }
-        job.scope.check_namespace(doc_ns)?;
+        job.policy.require_deploy_app(
+            Capability::DeployTrigger,
+            job.app.id,
+            job.app.node_id,
+            Some(cluster_id),
+            Some(doc_ns),
+            WorkspaceRole::Operator,
+        )?;
     }
 
     let client =

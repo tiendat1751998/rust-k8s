@@ -17,17 +17,18 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use common::{
     AbortHostFileWriteRequest, AgentCommand, AgentResponse, AppendHostFileChunkRequest,
-    BeginHostFileWriteRequest, CommitHostFileWriteRequest, CreateHostDirRequest,
-    DeleteHostPathRequest, ErrorCode, GovernanceMode, HOST_FILE_CHUNK_BYTES, HostDirListing,
-    HostFileChunk, HostFileWriteResult, HostFileWriteStaged, InStreamRedactor, ListHostDirRequest,
-    MAX_HOST_FILE_EDIT_BYTES, MAX_HOST_FILE_TRANSFER_BYTES, NodeId, ReadHostFileChunkRequest,
-    WorkspaceId, WriteHostFileRequest, validate_host_file_mode, validate_host_file_path,
-    validate_sha256_hex,
+    BeginHostFileWriteRequest, Capability, ClusterId, CommitHostFileWriteRequest,
+    CreateHostDirRequest, DeleteHostPathRequest, ErrorCode, GovernanceMode, HOST_FILE_CHUNK_BYTES,
+    HostDirListing, HostFileChunk, HostFileWriteResult, HostFileWriteStaged, InStreamRedactor,
+    ListHostDirRequest, MAX_HOST_FILE_EDIT_BYTES, MAX_HOST_FILE_TRANSFER_BYTES, NodeId,
+    ReadHostFileChunkRequest, WorkspaceId, WriteHostFileRequest, validate_host_file_mode,
+    validate_host_file_path, validate_sha256_hex,
 };
 use futures_util::stream;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use sqlx::Row;
 
 use crate::AppState;
 use crate::alerts::rules::map_json_rejection;
@@ -35,12 +36,12 @@ use crate::approvals::{
     ACTION_HOST_FILE_MUTATE, canonical_payload_sha256,
     consume_mandatory_four_eyes_defer_audit_in_tx_with_governance,
 };
-use crate::auth::rbac::{AuthUser, StepUpVerified, WorkspaceRole};
+use crate::auth::rbac::{StepUpVerified, WorkspaceRole};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
 use crate::http::ok_json;
 use crate::workloads::docker_exec::unexpected_resp_err;
-use crate::workloads::rbac_scope::{RequestAuditCtx, check_docker_node_scope};
+use crate::workloads::rbac_scope::RequestAuditCtx;
 
 const MAX_DOWNLOAD_FILENAME_BYTES: usize = 180;
 const SHA256_BLOCKING_OFFLOAD_BYTES: usize = 256 * 1024;
@@ -157,20 +158,27 @@ fn validate_write_opts(expected_sha256: Option<&str>, mode: Option<u32>) -> Resu
 
 pub(crate) async fn ensure_node_in_workspace_pg(
     state: &AppState,
-    workspace_id: WorkspaceId,
-    auth: &AuthUser,
+    ctx: &RequestAuditCtx,
+    cap: Capability,
     node_id: NodeId,
 ) -> Result<(), AppError> {
-    let mut tx = begin_workspace_tx(&state.pool, workspace_id).await?;
-    let found: Option<uuid::Uuid> =
-        sqlx::query_scalar("SELECT id FROM nodes WHERE id = $1 AND workspace_id = $2")
-            .bind(node_id.as_uuid())
-            .bind(workspace_id.as_uuid())
-            .fetch_optional(&mut *tx)
-            .await?;
+    let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
+    let row = sqlx::query("SELECT cluster_id FROM nodes WHERE id = $1 AND workspace_id = $2")
+        .bind(node_id.as_uuid())
+        .bind(ctx.ws.workspace_id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await?;
     tx.commit().await?;
-    found.ok_or_else(|| AppError::new(ErrorCode::NotFound, "node not found"))?;
-    check_docker_node_scope(state, workspace_id, auth, node_id).await
+    let Some(row) = row else {
+        ctx.policy
+            .require_node(cap, node_id, None, WorkspaceRole::Admin)?;
+        return Err(AppError::new(ErrorCode::NotFound, "node not found"));
+    };
+    let cluster_id = row
+        .try_get::<Option<uuid::Uuid>, _>("cluster_id")?
+        .map(ClusterId::from_uuid);
+    ctx.policy
+        .require_node(cap, node_id, cluster_id, WorkspaceRole::Admin)
 }
 
 pub(crate) async fn dispatch_file_rpc(
@@ -549,11 +557,12 @@ pub async fn list_host_dir(
     Path(raw_id): Path<String>,
     query: Result<Query<ListHostDirQuery>, QueryRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_any_scope(Capability::HostFilesRead, WorkspaceRole::Admin)?;
     let node_id: NodeId = raw_id.parse()?;
     let query = map_query_rejection(query)?;
     validate_host_file_path(&query.path)?;
-    ensure_node_in_workspace_pg(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
+    ensure_node_in_workspace_pg(&state, &ctx, Capability::HostFilesRead, node_id).await?;
 
     let cmd = AgentCommand::ListHostDir(ListHostDirRequest { path: query.path });
     let listing: HostDirListing =
@@ -575,11 +584,12 @@ pub async fn read_host_file_content(
     Path(raw_id): Path<String>,
     query: Result<Query<HostFilePathQuery>, QueryRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_any_scope(Capability::HostFilesRead, WorkspaceRole::Admin)?;
     let node_id: NodeId = raw_id.parse()?;
     let query = map_query_rejection(query)?;
     validate_host_file_path(&query.path)?;
-    ensure_node_in_workspace_pg(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
+    ensure_node_in_workspace_pg(&state, &ctx, Capability::HostFilesRead, node_id).await?;
 
     let first = dispatch_read_chunk_with_mode(
         &state,
@@ -686,7 +696,8 @@ pub async fn write_host_file_content(
     Path(raw_id): Path<String>,
     payload: Result<Json<WriteHostFileContentRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_any_scope(Capability::HostFilesWrite, WorkspaceRole::Admin)?;
     let node_id: NodeId = raw_id.parse()?;
     let req = map_json_rejection(payload)?;
     validate_host_file_path(&req.path)?;
@@ -700,7 +711,7 @@ pub async fn write_host_file_content(
         ));
     }
     validate_write_opts(req.expected_sha256.as_deref(), req.mode)?;
-    ensure_node_in_workspace_pg(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
+    ensure_node_in_workspace_pg(&state, &ctx, Capability::HostFilesWrite, node_id).await?;
 
     let content_bytes = Bytes::from(req.content_utf8.into_bytes());
     let content_sha256 = compute_sha256_hex(content_bytes.clone()).await?;
@@ -780,11 +791,12 @@ pub async fn create_host_dir(
     Path(raw_id): Path<String>,
     payload: Result<Json<CreateHostDirRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_any_scope(Capability::HostFilesWrite, WorkspaceRole::Admin)?;
     let node_id: NodeId = raw_id.parse()?;
     let req = map_json_rejection(payload)?;
     req.validate()?;
-    ensure_node_in_workspace_pg(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
+    ensure_node_in_workspace_pg(&state, &ctx, Capability::HostFilesWrite, node_id).await?;
 
     let authz = authorize_host_file_mutation(
         &state,
@@ -830,11 +842,12 @@ pub async fn delete_host_path(
     Path(raw_id): Path<String>,
     query: Result<Query<DeleteHostPathQuery>, QueryRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_any_scope(Capability::HostFilesWrite, WorkspaceRole::Admin)?;
     let node_id: NodeId = raw_id.parse()?;
     let query = map_query_rejection(query)?;
     validate_host_file_path(&query.path)?;
-    ensure_node_in_workspace_pg(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
+    ensure_node_in_workspace_pg(&state, &ctx, Capability::HostFilesWrite, node_id).await?;
 
     let authz = authorize_host_file_mutation(
         &state,
@@ -887,7 +900,8 @@ pub async fn download_host_file(
     Path(raw_id): Path<String>,
     query: Result<Query<HostFilePathQuery>, QueryRejection>,
 ) -> Result<Response, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_any_scope(Capability::HostFilesRead, WorkspaceRole::Admin)?;
     let node_id: NodeId = raw_id.parse()?;
     let query = map_query_rejection(query)?;
     if query.from_end {
@@ -897,7 +911,7 @@ pub async fn download_host_file(
         ));
     }
     validate_host_file_path(&query.path)?;
-    ensure_node_in_workspace_pg(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
+    ensure_node_in_workspace_pg(&state, &ctx, Capability::HostFilesRead, node_id).await?;
 
     let first = dispatch_read_chunk(
         &state,
@@ -1004,7 +1018,8 @@ pub async fn upload_host_file(
     query: Result<Query<UploadHostFileQuery>, QueryRejection>,
     body: Bytes,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_any_scope(Capability::HostFilesWrite, WorkspaceRole::Admin)?;
     let node_id: NodeId = raw_id.parse()?;
     let query = map_query_rejection(query)?;
     validate_host_file_path(&query.path)?;
@@ -1018,7 +1033,7 @@ pub async fn upload_host_file(
         ));
     }
     validate_write_opts(query.expected_sha256.as_deref(), query.mode)?;
-    ensure_node_in_workspace_pg(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
+    ensure_node_in_workspace_pg(&state, &ctx, Capability::HostFilesWrite, node_id).await?;
 
     let content_sha256 = compute_sha256_hex(body.clone()).await?;
     let authz = authorize_host_file_mutation(

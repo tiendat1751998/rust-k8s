@@ -12,9 +12,10 @@ use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::response::IntoResponse;
 use common::{
-    AgentCommand, AgentResponse, DEFAULT_DB_TABLE_PREVIEW_ROWS, DbConnectionCredentials, DbEngine,
-    DbInspectTableRequest, DbListActivityRequest, DbListTablesRequest, DbSignalSessionRequest,
-    DbTargetSpec, ErrorCode, NodeId, PgSessionSignalKind,
+    AgentCommand, AgentResponse, Capability, ClusterId, DEFAULT_DB_TABLE_PREVIEW_ROWS,
+    DbConnectionCredentials, DbEngine, DbInspectTableRequest, DbListActivityRequest,
+    DbListTablesRequest, DbSignalSessionRequest, DbTargetSpec, ErrorCode, NodeId,
+    PgSessionSignalKind,
 };
 use secrecy::ExposeSecret as _;
 use serde::Deserialize;
@@ -24,14 +25,13 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::alerts::rules::map_json_rejection;
 use crate::approvals::{ACTION_DB_SESSION_SIGNAL, canonical_payload_sha256};
-use crate::auth::WorkspaceRole;
+use crate::auth::{PolicyResource, WorkspaceRole};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::db_ops::actions::decrypt_connection_credentials;
-use crate::db_ops::connections::load_db_connection_for_member;
+use crate::db_ops::connections::load_db_connection_with_cluster;
 use crate::db_ops::{consume_db_mandatory_gov_in_tx, reject_imds_host, scrub_db_text};
 use crate::error::AppError;
 use crate::http::ok_json;
-use crate::inventory::host_files::ensure_node_in_workspace_pg;
 use crate::workloads::docker_exec::unexpected_resp_err;
 use crate::workloads::rbac_scope::RequestAuditCtx;
 
@@ -41,17 +41,62 @@ const fn default_preview_limit() -> u16 {
     DEFAULT_DB_TABLE_PREVIEW_ROWS
 }
 
-/// Shared host DB target/credentials resolver supporting saved `connection_id` OR inline `(target, credentials)`.
+pub(crate) async fn ensure_host_node_exists_and_cluster(
+    state: &AppState,
+    workspace_id: common::WorkspaceId,
+    node_id: NodeId,
+) -> Result<Option<ClusterId>, AppError> {
+    let mut tx = begin_workspace_tx(&state.pool, workspace_id).await?;
+    let row: Option<Option<Uuid>> =
+        sqlx::query_scalar("SELECT cluster_id FROM nodes WHERE id = $1 AND workspace_id = $2")
+            .bind(node_id.as_uuid())
+            .bind(workspace_id.as_uuid())
+            .fetch_optional(&mut *tx)
+            .await?;
+    tx.commit().await?;
+    let Some(cluster_opt) = row else {
+        return Err(AppError::new(ErrorCode::NotFound, "node not found"));
+    };
+    Ok(cluster_opt.map(ClusterId::from_uuid))
+}
+
+/// Shared host DB target/credentials resolver supporting saved `connection_id` OR inline `(target, credentials)`
+/// with strict `PolicyEngine` isolation (`InlineDbTarget` NEVER matches `DbConnection`-only grants).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn resolve_host_db_target_and_creds(
     state: &AppState,
     ctx: &RequestAuditCtx,
     node_id: NodeId,
     expected_engine: DbEngine,
+    cap: Capability,
+    legacy_min_role: WorkspaceRole,
     connection_id: Option<Uuid>,
     inline_target: Option<DbTargetSpec>,
     inline_credentials: Option<DbConnectionCredentials>,
 ) -> Result<(DbTargetSpec, DbConnectionCredentials), AppError> {
-    ensure_node_in_workspace_pg(state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
+    let cluster_id =
+        match ensure_host_node_exists_and_cluster(state, ctx.ws.workspace_id, node_id).await {
+            Ok(c) => c,
+            Err(err) if err.code() == ErrorCode::NotFound => {
+                let check_role = if connection_id.is_none() {
+                    legacy_min_role.max(WorkspaceRole::Operator)
+                } else {
+                    legacy_min_role
+                };
+                if !ctx.policy.allows(
+                    cap,
+                    crate::auth::policy::PolicyResource::Workspace,
+                    check_role,
+                ) {
+                    return Err(AppError::new(
+                        ErrorCode::Forbidden,
+                        "insufficient permissions for host database target",
+                    ));
+                }
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        };
 
     let (target, creds) = if let Some(conn_id) = connection_id {
         if inline_target.is_some() {
@@ -60,7 +105,31 @@ pub(crate) async fn resolve_host_db_target_and_creds(
                 "specify either connection_id or inline target, not both",
             ));
         }
-        let loaded = load_db_connection_for_member(state, ctx, conn_id).await?;
+        let (loaded, conn_cluster) =
+            match load_db_connection_with_cluster(state, ctx.ws.workspace_id, conn_id).await {
+                Ok(pair) => pair,
+                Err(err) if err.code() == ErrorCode::NotFound => {
+                    if !ctx.policy.allows(
+                        cap,
+                        crate::auth::policy::PolicyResource::Workspace,
+                        legacy_min_role,
+                    ) {
+                        return Err(AppError::new(
+                            ErrorCode::Forbidden,
+                            "insufficient permissions for database connection",
+                        ));
+                    }
+                    return Err(err);
+                }
+                Err(err) => return Err(err),
+            };
+        ctx.policy.require_db_connection(
+            cap,
+            conn_id,
+            Some(loaded.dto.node_id),
+            conn_cluster.or(cluster_id),
+            legacy_min_role,
+        )?;
         if loaded.dto.node_id != node_id {
             return Err(AppError::new(
                 ErrorCode::InvalidInput,
@@ -71,12 +140,9 @@ pub(crate) async fn resolve_host_db_target_and_creds(
         let creds = decrypt_connection_credentials(state, &loaded).await?;
         (spec, creds)
     } else {
-        if !ctx.ws.role.satisfies(WorkspaceRole::Operator) {
-            return Err(AppError::new(
-                ErrorCode::Forbidden,
-                "viewers may only inspect saved database connections; inline targets require operator or admin role",
-            ));
-        }
+        let inline_min_role = legacy_min_role.max(WorkspaceRole::Operator);
+        ctx.policy
+            .require_inline_db_target(cap, node_id, cluster_id, inline_min_role)?;
         let spec = inline_target.ok_or_else(|| {
             AppError::new(
                 ErrorCode::InvalidInput,
@@ -91,11 +157,18 @@ pub(crate) async fn resolve_host_db_target_and_creds(
             .password
             .as_ref()
             .is_some_and(|p| p.expose_secret().trim().starts_with("env:"))
-            && ctx.ws.role != WorkspaceRole::Admin
+            && !ctx.policy.allows(
+                Capability::DbConnectionsManage,
+                PolicyResource::Node {
+                    node_id,
+                    cluster_id,
+                },
+                WorkspaceRole::Admin,
+            )
         {
             return Err(AppError::new(
                 ErrorCode::Forbidden,
-                "env: password references on inline database targets require admin role",
+                "env: password references on inline database targets require admin role or db_connections:manage",
             ));
         }
         (spec, creds)
@@ -252,7 +325,8 @@ pub async fn list_pg_tables(
     Path(raw_id): Path<String>,
     payload: Result<Json<HostDbListTablesRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Viewer)?;
+    ctx.policy
+        .require_any_scope(Capability::PostgresRead, WorkspaceRole::Viewer)?;
     let node_id: NodeId = raw_id.parse()?;
     let req = map_json_rejection(payload)?;
     let (target, credentials) = resolve_host_db_target_and_creds(
@@ -260,6 +334,8 @@ pub async fn list_pg_tables(
         &ctx,
         node_id,
         DbEngine::Postgres,
+        Capability::PostgresRead,
+        WorkspaceRole::Viewer,
         req.connection_id,
         req.target,
         req.credentials,
@@ -300,7 +376,8 @@ pub async fn inspect_pg_table(
     Path(raw_id): Path<String>,
     payload: Result<Json<HostDbInspectTableRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Viewer)?;
+    ctx.policy
+        .require_any_scope(Capability::PostgresRead, WorkspaceRole::Viewer)?;
     let node_id: NodeId = raw_id.parse()?;
     let req = map_json_rejection(payload)?;
     let (target, credentials) = resolve_host_db_target_and_creds(
@@ -308,6 +385,8 @@ pub async fn inspect_pg_table(
         &ctx,
         node_id,
         DbEngine::Postgres,
+        Capability::PostgresRead,
+        WorkspaceRole::Viewer,
         req.connection_id,
         req.target,
         req.credentials,
@@ -350,7 +429,8 @@ pub async fn list_pg_activity(
     Path(raw_id): Path<String>,
     payload: Result<Json<HostDbListActivityRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Viewer)?;
+    ctx.policy
+        .require_any_scope(Capability::PostgresRead, WorkspaceRole::Viewer)?;
     let node_id: NodeId = raw_id.parse()?;
     let req = map_json_rejection(payload)?;
     let (target, credentials) = resolve_host_db_target_and_creds(
@@ -358,6 +438,8 @@ pub async fn list_pg_activity(
         &ctx,
         node_id,
         DbEngine::Postgres,
+        Capability::PostgresRead,
+        WorkspaceRole::Viewer,
         req.connection_id,
         req.target,
         req.credentials,
@@ -397,7 +479,8 @@ pub async fn signal_pg_session(
     Path(raw_id): Path<String>,
     payload: Result<Json<HostDbSignalSessionRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_any_scope(Capability::PostgresWrite, WorkspaceRole::Admin)?;
     let node_id: NodeId = raw_id.parse()?;
     let req = map_json_rejection(payload)?;
     let (target, credentials) = resolve_host_db_target_and_creds(
@@ -405,6 +488,8 @@ pub async fn signal_pg_session(
         &ctx,
         node_id,
         DbEngine::Postgres,
+        Capability::PostgresWrite,
+        WorkspaceRole::Admin,
         req.connection_id,
         req.target,
         req.credentials,

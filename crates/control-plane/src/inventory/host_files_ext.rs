@@ -16,7 +16,7 @@ use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::response::IntoResponse;
 use common::{
-    AgentCommand, AgentResponse, ChmodHostPathRequest, CompressHostPathsRequest,
+    AgentCommand, AgentResponse, Capability, ChmodHostPathRequest, CompressHostPathsRequest,
     CopyHostPathRequest, ExtractHostArchiveRequest, HOST_FILE_CHUNK_BYTES, MoveHostPathRequest,
     NodeId, SearchHostFilesRequest, validate_host_file_path,
 };
@@ -56,7 +56,8 @@ pub async fn read_host_file_chunk(
     Path(raw_id): Path<String>,
     query: Result<Query<ReadHostFileChunkQuery>, QueryRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_any_scope(Capability::HostFilesRead, WorkspaceRole::Admin)?;
     let node_id: NodeId = raw_id.parse()?;
     let query = map_query_rejection(query)?;
     validate_host_file_path(&query.path)?;
@@ -64,7 +65,7 @@ pub async fn read_host_file_chunk(
         .length
         .unwrap_or(HOST_FILE_CHUNK_BYTES as u32)
         .clamp(1, HOST_FILE_CHUNK_BYTES as u32);
-    ensure_node_in_workspace_pg(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
+    ensure_node_in_workspace_pg(&state, &ctx, Capability::HostFilesRead, node_id).await?;
 
     let chunk = dispatch_read_chunk_with_mode(
         &state,
@@ -87,11 +88,12 @@ pub async fn move_host_path(
     Path(raw_id): Path<String>,
     payload: Result<Json<MoveHostPathRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_any_scope(Capability::HostFilesWrite, WorkspaceRole::Admin)?;
     let node_id: NodeId = raw_id.parse()?;
     let req = map_json_rejection(payload)?;
     req.validate()?;
-    ensure_node_in_workspace_pg(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
+    ensure_node_in_workspace_pg(&state, &ctx, Capability::HostFilesWrite, node_id).await?;
 
     let authz = authorize_host_file_mutation(
         &state,
@@ -147,11 +149,12 @@ pub async fn copy_host_path(
     Path(raw_id): Path<String>,
     payload: Result<Json<CopyHostPathRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_any_scope(Capability::HostFilesWrite, WorkspaceRole::Admin)?;
     let node_id: NodeId = raw_id.parse()?;
     let req = map_json_rejection(payload)?;
     req.validate()?;
-    ensure_node_in_workspace_pg(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
+    ensure_node_in_workspace_pg(&state, &ctx, Capability::HostFilesWrite, node_id).await?;
 
     let authz = authorize_host_file_mutation(
         &state,
@@ -210,11 +213,12 @@ pub async fn chmod_host_path(
     Path(raw_id): Path<String>,
     payload: Result<Json<ChmodHostPathRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_any_scope(Capability::HostFilesWrite, WorkspaceRole::Admin)?;
     let node_id: NodeId = raw_id.parse()?;
     let req = map_json_rejection(payload)?;
     req.validate()?;
-    ensure_node_in_workspace_pg(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
+    ensure_node_in_workspace_pg(&state, &ctx, Capability::HostFilesWrite, node_id).await?;
 
     let authz = authorize_host_file_mutation(
         &state,
@@ -267,11 +271,12 @@ pub async fn search_host_files(
     Path(raw_id): Path<String>,
     payload: Result<Json<SearchHostFilesRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_any_scope(Capability::HostFilesRead, WorkspaceRole::Admin)?;
     let node_id: NodeId = raw_id.parse()?;
     let req = map_json_rejection(payload)?;
     req.validate()?;
-    ensure_node_in_workspace_pg(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
+    ensure_node_in_workspace_pg(&state, &ctx, Capability::HostFilesRead, node_id).await?;
 
     match dispatch_file_rpc(
         &state,
@@ -295,11 +300,12 @@ pub async fn compress_host_paths(
     Path(raw_id): Path<String>,
     payload: Result<Json<CompressHostPathsRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_any_scope(Capability::HostFilesWrite, WorkspaceRole::Admin)?;
     let node_id: NodeId = raw_id.parse()?;
     let req = map_json_rejection(payload)?;
     req.validate()?;
-    ensure_node_in_workspace_pg(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
+    ensure_node_in_workspace_pg(&state, &ctx, Capability::HostFilesWrite, node_id).await?;
 
     let authz = authorize_host_file_mutation(
         &state,
@@ -359,11 +365,12 @@ pub async fn extract_host_archive(
     Path(raw_id): Path<String>,
     payload: Result<Json<ExtractHostArchiveRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_any_scope(Capability::HostFilesWrite, WorkspaceRole::Admin)?;
     let node_id: NodeId = raw_id.parse()?;
     let req = map_json_rejection(payload)?;
     req.validate()?;
-    ensure_node_in_workspace_pg(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
+    ensure_node_in_workspace_pg(&state, &ctx, Capability::HostFilesWrite, node_id).await?;
 
     let authz = authorize_host_file_mutation(
         &state,

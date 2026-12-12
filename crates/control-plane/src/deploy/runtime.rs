@@ -6,8 +6,8 @@ use axum::extract::{Path, State};
 use axum::response::IntoResponse;
 use chrono::{DateTime, Utc};
 use common::{
-    AgentCommand, AgentResponse, DEPLOY_IMAGE_PREFIX, DeploySlot, DockerContainerSummary,
-    ErrorCode, InStreamRedactor, NodeId,
+    AgentCommand, AgentResponse, Capability, DEPLOY_IMAGE_PREFIX, DeploySlot,
+    DockerContainerSummary, ErrorCode, InStreamRedactor, NodeId,
 };
 use serde::Serialize;
 use uuid::Uuid;
@@ -64,8 +64,16 @@ pub async fn inspect_deploy_app_runtime(
     ctx: RequestAuditCtx,
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Viewer)?;
-    let (app, _scope) = load_deploy_app_for_member(&state, &ctx, id).await?;
+    ctx.policy
+        .require_any_scope(Capability::DeployRead, WorkspaceRole::Viewer)?;
+    let (app, _effective_cluster) = load_deploy_app_for_member(
+        &state,
+        &ctx,
+        id,
+        Capability::DeployRead,
+        WorkspaceRole::Viewer,
+    )
+    .await?;
 
     let nginx_vhost_filename: Option<String> = {
         let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;

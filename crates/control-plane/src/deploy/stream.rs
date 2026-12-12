@@ -5,7 +5,7 @@
 
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
-use common::{ErrorCode, StreamFd, StreamOutputChunk, WorkspaceId};
+use common::{Capability, ErrorCode, StreamFd, StreamOutputChunk, WorkspaceId};
 use serde_json::json;
 use sqlx::Row;
 use uuid::Uuid;
@@ -179,8 +179,16 @@ pub async fn stream_deploy_release(
     ctx: RequestAuditCtx,
     Path((id, release_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Response, AppError> {
-    ctx.ws.require(WorkspaceRole::Viewer)?;
-    let (_app, _scope) = load_deploy_app_for_member(&state, &ctx, id).await?;
+    ctx.policy
+        .require_any_scope(Capability::DeployRead, WorkspaceRole::Viewer)?;
+    let (_app, _) = load_deploy_app_for_member(
+        &state,
+        &ctx,
+        id,
+        Capability::DeployRead,
+        WorkspaceRole::Viewer,
+    )
+    .await?;
     let quota_permit = state.stream_quota.try_acquire(
         StreamPoolKind::ReadSse,
         ctx.ws.workspace_id,
@@ -259,10 +267,26 @@ pub async fn cancel_deploy_release(
     ctx: RequestAuditCtx,
     Path((id, release_id)): Path<(Uuid, Uuid)>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Operator)?;
-    let (app, _scope) = load_deploy_app_for_member(&state, &ctx, id).await?;
+    ctx.policy
+        .require_any_scope(Capability::DeployTrigger, WorkspaceRole::Operator)?;
+    let (app, eff_cluster) = load_deploy_app_for_member(
+        &state,
+        &ctx,
+        id,
+        Capability::DeployTrigger,
+        WorkspaceRole::Operator,
+    )
+    .await?;
     if app.is_privileged_config() {
-        ctx.ws.require(WorkspaceRole::Admin)?;
+        ctx.policy.require_deploy_app(
+            Capability::DeployTrigger,
+            id,
+            app.node_id,
+            eff_cluster,
+            app.k8s_namespace.as_deref(),
+            WorkspaceRole::Admin,
+        )?;
+        ctx.policy.require_workspace_admin()?;
     }
 
     let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;

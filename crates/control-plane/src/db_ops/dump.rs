@@ -13,9 +13,9 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use common::{
-    AgentCommand, AgentResponse, DB_DUMP_CHUNK_BYTES, DbDumpDestination, DbDumpPrepareRequest,
-    DbDumpPreparedResult, DbDumpReadChunkRequest, ErrorCode, MAX_DB_DUMP_COMPRESSED_BYTES, NodeId,
-    WorkspaceId,
+    AgentCommand, AgentResponse, Capability, DB_DUMP_CHUNK_BYTES, DbDumpDestination,
+    DbDumpPrepareRequest, DbDumpPreparedResult, DbDumpReadChunkRequest, ErrorCode,
+    MAX_DB_DUMP_COMPRESSED_BYTES, NodeId, WorkspaceId,
 };
 use serde_json::json;
 use sqlx::PgPool;
@@ -35,7 +35,7 @@ use crate::inventory::TunnelHub;
 use crate::workloads::rbac_scope::RequestAuditCtx;
 
 use super::actions::decrypt_connection_credentials;
-use super::connections::{load_db_connection_for_member, load_db_connection_locked_in_tx};
+use super::connections::load_db_connection_locked_in_tx;
 use super::{
     DbDumpHttpRequest, DbDumpS3Response, LoadedDbConnection, consume_db_mandatory_gov_in_tx,
     db_conn_dump_payload_sha, db_dump_lease_key, scrub_db_text,
@@ -399,7 +399,10 @@ pub async fn dump_connection(
     Path(id): Path<Uuid>,
     raw_body: Bytes,
 ) -> Result<Response, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy.require_any_of_scopes(&[
+        (Capability::PostgresWrite, WorkspaceRole::Admin),
+        (Capability::RedisWrite, WorkspaceRole::Admin),
+    ])?;
     let req: DbDumpHttpRequest = if raw_body.iter().all(|b| b.is_ascii_whitespace()) {
         DbDumpHttpRequest::default()
     } else {
@@ -411,7 +414,16 @@ pub async fn dump_connection(
         })?
     };
 
-    let loaded = load_db_connection_for_member(&state, &ctx, id).await?;
+    let loaded = super::connections::load_authorized_db_connection(
+        &state,
+        &ctx,
+        id,
+        Capability::PostgresWrite,
+        Capability::RedisWrite,
+        false,
+        WorkspaceRole::Admin,
+    )
+    .await?;
     let resolved_s3_uri = match req.destination {
         DbDumpDestination::Download => {
             if req.s3_uri.is_some() {

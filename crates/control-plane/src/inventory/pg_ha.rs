@@ -6,7 +6,7 @@ use std::time::Duration;
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use chrono::{DateTime, Utc};
 use common::pg_ha::{
@@ -15,8 +15,8 @@ use common::pg_ha::{
     validate_pg_dsn_secret_ref,
 };
 use common::{
-    AgentCommand, AgentResponse, ErrorCode, InStreamRedactor, IncidentId, NodeId, SecretRefName,
-    WorkspaceId,
+    AgentCommand, AgentResponse, Capability, ErrorCode, InStreamRedactor, IncidentId, NodeId,
+    SecretRefName, WorkspaceId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -28,6 +28,7 @@ use crate::approvals::{
     ACTION_PG_PROMOTE, canonical_payload_sha256,
     consume_mandatory_four_eyes_defer_audit_in_tx_with_governance,
 };
+use crate::auth::policy::{PolicyEngine, PolicyResource};
 use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
@@ -258,11 +259,13 @@ pub async fn list_pg_ha_clusters(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
+    policy.require_any_scope(Capability::PostgresRead, WorkspaceRole::Viewer)?;
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     let rows = sqlx::query(
         "SELECT c.id, c.workspace_id, c.name, c.primary_node_id, n.hostname AS primary_hostname, \
+                n.cluster_id AS primary_cluster_id, \
                 c.standby_node_ids, c.dsn_secret_ref, c.pg_data_dir, c.max_lag_bytes, c.status, \
                 c.last_telemetry, c.last_error, c.locked_until, c.checked_at, c.created_at, c.updated_at \
          FROM pg_ha_clusters c \
@@ -278,7 +281,20 @@ pub async fn list_pg_ha_clusters(
 
     let mut out = Vec::with_capacity(rows.len());
     for row in &rows {
-        out.push(map_pg_ha_row(row)?);
+        let dto = map_pg_ha_row(row)?;
+        let primary_cluster = row
+            .try_get::<Option<Uuid>, _>("primary_cluster_id")?
+            .map(common::ClusterId::from_uuid);
+        if policy.allows(
+            Capability::PostgresRead,
+            PolicyResource::Node {
+                node_id: dto.primary_node_id,
+                cluster_id: primary_cluster,
+            },
+            WorkspaceRole::Viewer,
+        ) {
+            out.push(dto);
+        }
     }
     Ok(ok_json(&req_id, out))
 }
@@ -290,29 +306,56 @@ pub async fn get_pg_ha_cluster(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
+    policy.require_any_scope(Capability::PostgresRead, WorkspaceRole::Viewer)?;
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
-    let dto = fetch_cluster_dto_in_tx(&mut tx, ws.workspace_id, id)
-        .await?
-        .ok_or_else(|| AppError::new(ErrorCode::NotFound, "PG HA cluster not found"))?;
+    let dto = fetch_cluster_dto_in_tx(&mut tx, ws.workspace_id, id).await?;
     tx.commit().await?;
+    let Some(dto) = dto else {
+        if !policy.allows(
+            Capability::PostgresRead,
+            PolicyResource::Workspace,
+            WorkspaceRole::Viewer,
+        ) {
+            return Err(AppError::new(
+                ErrorCode::Forbidden,
+                "insufficient permissions for PG HA cluster",
+            ));
+        }
+        return Err(AppError::new(
+            ErrorCode::NotFound,
+            "PG HA cluster not found",
+        ));
+    };
+    policy
+        .require_node_lookup(
+            &state,
+            Capability::PostgresRead,
+            dto.primary_node_id,
+            WorkspaceRole::Viewer,
+        )
+        .await?;
     Ok(ok_json(&req_id, dto))
 }
 
-/// `POST /api/v1/hosts/pg-ha` (`admin` + Step-Up `pg.create_cluster`).
-#[tracing::instrument(skip(state, headers, payload), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id))]
+/// `POST /api/v1/hosts/pg-ha` (`postgres:write` / `admin` + Step-Up `pg.create_cluster`).
+#[tracing::instrument(skip(state, ctx, payload), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id))]
 pub async fn create_pg_ha_cluster(
     State(state): State<AppState>,
-    req_id: RequestId,
-    ClientIp(ip_addr): ClientIp,
-    auth: AuthUser,
-    ws: WorkspaceContext,
-    headers: HeaderMap,
+    ctx: RequestAuditCtx,
     payload: Result<Json<CreatePgHaClusterRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Admin)?;
+    let RequestAuditCtx {
+        req_id,
+        ip_addr,
+        auth,
+        ws,
+        policy,
+        headers,
+    } = ctx;
+    policy.require_workspace(Capability::PostgresWrite, WorkspaceRole::Admin)?;
     let req = map_json_rejection(payload)?;
     let name = validate_cluster_name(&req.name)?;
     let (dsn_secret_ref, pg_data_dir, standby_node_ids) = validate_topology(
@@ -414,9 +457,10 @@ pub async fn update_pg_ha_cluster(
         ip_addr,
         auth,
         ws,
+        policy,
         headers,
     } = ctx;
-    ws.require(WorkspaceRole::Admin)?;
+    policy.require_workspace(Capability::PostgresWrite, WorkspaceRole::Admin)?;
     let req = map_json_rejection(payload)?;
     let cluster_id_str = id.to_string();
 
@@ -544,9 +588,10 @@ pub async fn delete_pg_ha_cluster(
         ip_addr,
         auth,
         ws,
+        policy,
         headers,
     } = ctx;
-    ws.require(WorkspaceRole::Admin)?;
+    policy.require_workspace(Capability::PostgresWrite, WorkspaceRole::Admin)?;
     let cluster_id_str = id.to_string();
 
     StepUpVerified::peek_with_governance(
@@ -675,16 +720,31 @@ pub async fn inspect_pg_ha_cluster(
     ClientIp(ip_addr): ClientIp,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Operator)?;
+    policy.require_any_scope(Capability::PostgresRead, WorkspaceRole::Operator)?;
 
     let (name, primary_node_id, dsn_secret_ref, max_lag_bytes) = {
         let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
-        let dto = fetch_cluster_dto_in_tx(&mut tx, ws.workspace_id, id)
-            .await?
-            .ok_or_else(|| AppError::new(ErrorCode::NotFound, "PG HA cluster not found"))?;
+        let dto = fetch_cluster_dto_in_tx(&mut tx, ws.workspace_id, id).await?;
         tx.commit().await?;
+        let Some(dto) = dto else {
+            if !policy.allows(
+                Capability::PostgresRead,
+                PolicyResource::Workspace,
+                WorkspaceRole::Operator,
+            ) {
+                return Err(AppError::new(
+                    ErrorCode::Forbidden,
+                    "insufficient permissions for PG HA cluster",
+                ));
+            }
+            return Err(AppError::new(
+                ErrorCode::NotFound,
+                "PG HA cluster not found",
+            ));
+        };
         (
             dto.name,
             dto.primary_node_id,
@@ -692,6 +752,14 @@ pub async fn inspect_pg_ha_cluster(
             dto.max_lag_bytes,
         )
     };
+    policy
+        .require_node_lookup(
+            &state,
+            Capability::PostgresRead,
+            primary_node_id,
+            WorkspaceRole::Operator,
+        )
+        .await?;
 
     let parsed_secret_ref = SecretRefName::parse(&dsn_secret_ref).map_err(AppError::from)?;
     let cmd = AgentCommand::InspectPgReplication(InspectPgReplicationRequest {
@@ -868,9 +936,10 @@ pub async fn promote_pg_ha_cluster(
         ip_addr,
         auth,
         ws,
+        policy,
         headers,
     } = ctx;
-    ws.require(WorkspaceRole::Admin)?;
+    policy.require_workspace(Capability::PostgresWrite, WorkspaceRole::Admin)?;
     let req = map_json_rejection(payload)?;
     if !(MIN_PG_PROMOTE_WAIT_SECS..=MAX_PG_PROMOTE_WAIT_SECS).contains(&req.wait_secs) {
         return Err(AppError::new(

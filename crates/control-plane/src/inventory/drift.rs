@@ -12,8 +12,8 @@ use axum::response::IntoResponse;
 use chrono::{DateTime, Utc};
 use common::redactor::InStreamRedactor;
 use common::{
-    AgentCommand, AgentResponse, CaptureHostBaselineRequest, ClusterId, ErrorCode, IncidentId,
-    NodeId, WorkspaceId,
+    AgentCommand, AgentResponse, Capability, CaptureHostBaselineRequest, ClusterId, ErrorCode,
+    IncidentId, NodeId, WorkspaceId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -26,6 +26,7 @@ use crate::approvals::{
     ACTION_DRIFT_ACCEPT, canonical_payload_sha256,
     consume_four_eyes_defer_audit_in_tx_with_governance,
 };
+use crate::auth::policy::{PolicyEngine, PolicyResource};
 use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
@@ -54,6 +55,14 @@ impl DriftTargetKind {
         match self {
             Self::Node => "node",
             Self::Cluster => "cluster",
+        }
+    }
+
+    pub fn parse_db(raw: &str) -> Option<Self> {
+        match raw {
+            "node" => Some(Self::Node),
+            "cluster" => Some(Self::Cluster),
+            _ => None,
         }
     }
 }
@@ -379,11 +388,13 @@ pub async fn list_drift_baselines(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
+    policy.require_any_scope(Capability::HostsRead, WorkspaceRole::Viewer)?;
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     let rows = sqlx::query(
         "SELECT d.id, d.workspace_id, d.target_kind, d.node_id, d.cluster_id, \
+                n.cluster_id AS node_cluster_id, \
                 d.baseline_sha256, d.baseline_json, d.last_observed_sha256, \
                 d.last_observed_json, d.last_diff_json, d.drift_status, d.last_error, \
                 d.checked_at, d.approved_by, d.created_at, d.updated_at, \
@@ -404,7 +415,34 @@ pub async fn list_drift_baselines(
     let mut out = Vec::with_capacity(rows.len());
     for row in &rows {
         let name: String = row.try_get("target_name")?;
-        out.push(map_drift_row(row, name)?);
+        let dto = map_drift_row(row, name)?;
+        let node_cluster = row
+            .try_get::<Option<Uuid>, _>("node_cluster_id")?
+            .map(ClusterId::from_uuid);
+        let allowed = match DriftTargetKind::parse_db(&dto.target_kind) {
+            Some(DriftTargetKind::Node) => dto.node_id.is_some_and(|nid| {
+                policy.allows(
+                    Capability::HostsRead,
+                    PolicyResource::Node {
+                        node_id: nid,
+                        cluster_id: node_cluster,
+                    },
+                    WorkspaceRole::Viewer,
+                )
+            }),
+            Some(DriftTargetKind::Cluster) => policy.allows(
+                Capability::HostsRead,
+                PolicyResource::Cluster {
+                    cluster_id: dto.cluster_id,
+                    namespace: None,
+                },
+                WorkspaceRole::Viewer,
+            ),
+            None => false,
+        };
+        if allowed {
+            out.push(dto);
+        }
     }
     Ok(ok_json(&req_id, json!({ "items": out })))
 }
@@ -417,10 +455,31 @@ pub async fn check_drift(
     ClientIp(ip_addr): ClientIp,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     payload_res: Result<Json<CheckDriftRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Operator)?;
+    policy.require_any_scope(Capability::HostsWrite, WorkspaceRole::Operator)?;
     let payload = map_json_rejection(payload_res)?;
+    match payload.target_kind {
+        DriftTargetKind::Node => {
+            policy
+                .require_node_lookup(
+                    &state,
+                    Capability::HostsWrite,
+                    NodeId::from_uuid(payload.target_id),
+                    WorkspaceRole::Operator,
+                )
+                .await?;
+        }
+        DriftTargetKind::Cluster => {
+            policy.require_cluster(
+                Capability::HostsWrite,
+                Some(ClusterId::from_uuid(payload.target_id)),
+                None,
+                WorkspaceRole::Operator,
+            )?;
+        }
+    }
 
     // Short TX 1: verify target belongs to workspace before any network/tunnel RPC.
     let mut tx1 = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
@@ -673,7 +732,8 @@ pub async fn accept_drift_baseline(
     Path(id): Path<Uuid>,
     raw_body: axum::body::Bytes,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Operator)?;
+    ctx.policy
+        .require_workspace(Capability::HostsWrite, WorkspaceRole::Operator)?;
     let target_binding = id.to_string();
 
     let peeked = StepUpVerified::peek_with_governance(
@@ -870,9 +930,10 @@ pub async fn delete_drift_baseline(
     ClientIp(ip_addr): ClientIp,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Operator)?;
+    policy.require_workspace(Capability::HostsWrite, WorkspaceRole::Operator)?;
 
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     let row = sqlx::query(

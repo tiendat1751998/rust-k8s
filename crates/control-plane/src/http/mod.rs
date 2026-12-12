@@ -47,6 +47,7 @@ pub fn build_router(state: AppState) -> Router {
     )));
     let rest_routes = Router::new()
         .nest("/api/v1/auth", build_auth_router(auth_runtime))
+        .merge(crate::auth::iam_router())
         .merge(crate::inventory::rest_router())
         .merge(crate::telemetry::router())
         .merge(crate::logs::rest_router())

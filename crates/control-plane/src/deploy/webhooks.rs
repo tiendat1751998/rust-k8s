@@ -33,7 +33,7 @@ use super::runner::{
     DeployExecMode, DeployGovContext, EnqueueDeployParams, enqueue_and_spawn_deploy,
 };
 use super::spec::{
-    check_app_member_scope, deploy_trigger_payload_sha, load_deploy_app_for_update_in_tx,
+    deploy_trigger_payload_sha, load_deploy_app_for_update_in_tx,
     verify_active_deploy_creator_in_tx,
 };
 use super::{
@@ -342,12 +342,13 @@ pub async fn ingest_deploy_webhook(
         ReadyToDeploy {
             app: DeployAppDto,
             creator_auth: crate::auth::AuthUser,
+            creator_policy: crate::auth::PolicyEngine,
         },
     }
 
     let decision_res: Result<WebhookDecision, AppError> = async {
         let mut tx = begin_workspace_tx(&state.pool, ws_id).await?;
-        let app = load_deploy_app_for_update_in_tx(&mut tx, ws_id, app_id)
+        let (app, eff_cluster) = load_deploy_app_for_update_in_tx(&mut tx, ws_id, app_id)
             .await
             .map_err(|_| uniform_unauth())?;
         if !app.auto_deploy {
@@ -359,13 +360,8 @@ pub async fn ingest_deploy_webhook(
                 expected_branch: app.branch,
             });
         }
-        let (creator_auth, _creator_role) = verify_active_deploy_creator_in_tx(
-            &mut tx,
-            ws_id,
-            app.created_by,
-            app.is_privileged_config(),
-        )
-        .await?;
+        let (creator_auth, creator_policy) =
+            verify_active_deploy_creator_in_tx(&mut tx, ws_id, &app, eff_cluster).await?;
 
         // Privileged apps (`allow_bind_mounts` or `kube-system`) and `require_approval` apps
         // ALWAYS route to 4-Eyes approval rather than unauthenticated auto-execution.
@@ -388,7 +384,11 @@ pub async fn ingest_deploy_webhook(
             });
         }
         tx.commit().await?;
-        Ok(WebhookDecision::ReadyToDeploy { app, creator_auth })
+        Ok(WebhookDecision::ReadyToDeploy {
+            app,
+            creator_auth,
+            creator_policy,
+        })
     }
     .await;
 
@@ -441,29 +441,17 @@ pub async fn ingest_deploy_webhook(
                 ),
             ))
         }
-        WebhookDecision::ReadyToDeploy { app, creator_auth } => {
-            let scope_res = check_app_member_scope(
-                &state,
-                ws_id,
-                &creator_auth,
-                app.node_id,
-                app.cluster_id,
-                app.k8s_namespace.as_deref(),
-            )
-            .await;
-            let creator_scope = match scope_res {
-                Ok(s) => s,
-                Err(err) => {
-                    release_dedup_leases(&state.pool, &acquired_dedups).await;
-                    return Err(err);
-                }
-            };
+        WebhookDecision::ReadyToDeploy {
+            app,
+            creator_auth,
+            creator_policy,
+        } => {
             let branch = app.branch.clone();
             let release = match enqueue_and_spawn_deploy(
                 &state,
                 EnqueueDeployParams {
                     app,
-                    scope: creator_scope,
+                    policy: creator_policy,
                     actor_user_id: creator_auth.user_id,
                     request_id: req_id.as_uuid(),
                     ip_addr,

@@ -3,7 +3,8 @@
 use axum::extract::{Path, State};
 use axum::response::IntoResponse;
 use common::{
-    AgentCommand, AgentResponse, InStreamRedactor, InspectK8sClusterDiscoveryRequest, NodeId,
+    AgentCommand, AgentResponse, Capability, InStreamRedactor, InspectK8sClusterDiscoveryRequest,
+    NodeId,
 };
 use serde_json::json;
 
@@ -24,8 +25,15 @@ pub async fn inspect_host_k8s_discovery(
     ctx: RequestAuditCtx,
     Path(raw_id): Path<String>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Operator)?;
     let node_id: NodeId = raw_id.parse()?;
+    ctx.policy
+        .require_node_lookup(
+            &state,
+            Capability::K8sRead,
+            node_id,
+            WorkspaceRole::Operator,
+        )
+        .await?;
 
     let hostname = load_workspace_node_hostname(&state, ctx.ws.workspace_id, node_id).await?;
     let cmd =

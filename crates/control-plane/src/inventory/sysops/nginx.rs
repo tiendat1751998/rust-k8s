@@ -5,10 +5,10 @@ use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use common::{
-    AgentCommand, AgentResponse, ApplyHostNginxVhostRequest, DeleteHostNginxVhostRequest,
-    ErrorCode, HostNginxVhostDeleted, InStreamRedactor, InspectHostNginxRequest,
-    NginxConfigTestFailed, NginxVhostLayout, NodeId, ReadHostNginxVhostRequest, sha256_hex,
-    validate_nginx_vhost_for_layout, validate_sha256_hex,
+    AgentCommand, AgentResponse, ApplyHostNginxVhostRequest, Capability,
+    DeleteHostNginxVhostRequest, ErrorCode, HostNginxVhostDeleted, InStreamRedactor,
+    InspectHostNginxRequest, NginxConfigTestFailed, NginxVhostLayout, NodeId,
+    ReadHostNginxVhostRequest, sha256_hex, validate_nginx_vhost_for_layout, validate_sha256_hex,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -17,6 +17,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::alerts::rules::map_json_rejection;
 use crate::approvals::ACTION_HOST_NGINX_MUTATE;
+use crate::auth::PolicyResource;
 use crate::auth::rbac::WorkspaceRole;
 use crate::error::AppError;
 use crate::http::ok_json;
@@ -34,8 +35,8 @@ pub use super::nginx_store::{
 };
 use super::{
     AcquiredSysOpsLease, AuditContextOwned, LeasedSysOpsSpec, SysOpsLeaseKind,
-    begin_leased_sysops_mutation, load_node_hostname, map_query_rejection, map_sysops_agent_err,
-    record_sysops_audit, release_sysops_lease_with_warn,
+    begin_leased_sysops_mutation, load_sysops_node_or_forbidden, map_query_rejection,
+    map_sysops_agent_err, record_sysops_audit, release_sysops_lease_with_warn,
 };
 
 #[derive(Debug, Default, Deserialize)]
@@ -172,9 +173,18 @@ pub async fn inspect_host_nginx(
     ctx: RequestAuditCtx,
     Path(raw_id): Path<String>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Viewer)?;
+    ctx.policy
+        .require_any_scope(Capability::NginxRead, WorkspaceRole::Viewer)?;
     let node_id: NodeId = raw_id.parse()?;
-    let _ = load_node_hostname(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
+    let (_, cluster_id) = load_sysops_node_or_forbidden(
+        &state,
+        &ctx.policy,
+        node_id,
+        Capability::NginxRead,
+        WorkspaceRole::Viewer,
+    )
+    .await?;
+    ctx.policy.require_nginx_list(node_id, cluster_id)?;
     let cmd = AgentCommand::InspectHostNginx(InspectHostNginxRequest {});
     match state
         .tunnel_hub
@@ -186,7 +196,20 @@ pub async fn inspect_host_nginx(
         )
         .await?
     {
-        AgentResponse::HostNginxSnapshot(snap) => Ok(ok_json(&ctx.req_id, snap)),
+        AgentResponse::HostNginxSnapshot(mut snap) => {
+            snap.vhosts.retain(|v| {
+                ctx.policy.allows(
+                    Capability::NginxRead,
+                    PolicyResource::NginxVhost {
+                        node_id,
+                        cluster_id,
+                        vhost: Some(&v.name),
+                    },
+                    WorkspaceRole::Viewer,
+                )
+            });
+            Ok(ok_json(&ctx.req_id, snap))
+        }
         AgentResponse::Error { code, message } => Err(map_sysops_agent_err(code, &message)),
         other => Err(unexpected_resp_err(other)),
     }
@@ -226,16 +249,31 @@ pub async fn read_host_nginx_vhost(
     ctx: RequestAuditCtx,
     Path((raw_id, raw_layout, name)): Path<(String, String, String)>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_any_scope(Capability::NginxRead, WorkspaceRole::Admin)?;
     let node_id: NodeId = raw_id.parse()?;
     let layout: NginxVhostLayout = raw_layout.parse()?;
     validate_nginx_vhost_for_layout(&name, Some(layout))?;
-    let _ = load_node_hostname(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
+    let (_, cluster_id) = load_sysops_node_or_forbidden(
+        &state,
+        &ctx.policy,
+        node_id,
+        Capability::NginxRead,
+        WorkspaceRole::Admin,
+    )
+    .await?;
+    ctx.policy.require_nginx_vhost(
+        Capability::NginxRead,
+        node_id,
+        cluster_id,
+        &name,
+        WorkspaceRole::Admin,
+    )?;
     let content = dispatch_read_vhost(&state, ctx.ws.workspace_id, node_id, name, layout).await?;
     Ok(ok_json(&ctx.req_id, content))
 }
 
-/// `PUT /api/v1/hosts/{id}/nginx/vhosts` (`admin`, `long_ops_router`, `512 KiB` body cap, PG `sysops_nginx_lease`).
+/// `PUT /api/v1/hosts/{id}/nginx/vhosts` (`nginx:write` / `admin`, `long_ops_router`, `512 KiB` body cap, PG `sysops_nginx_lease`).
 #[tracing::instrument(skip(state, ctx, payload), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id, node_id = %raw_id))]
 pub async fn apply_host_nginx_vhost(
     State(state): State<AppState>,
@@ -243,10 +281,26 @@ pub async fn apply_host_nginx_vhost(
     Path(raw_id): Path<String>,
     payload: Result<Json<ApplyHostNginxVhostRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_any_scope(Capability::NginxWrite, WorkspaceRole::Admin)?;
     let node_id: NodeId = raw_id.parse()?;
     let req = map_json_rejection(payload)?;
     req.validate()?;
+    let (_, cluster_id) = load_sysops_node_or_forbidden(
+        &state,
+        &ctx.policy,
+        node_id,
+        Capability::NginxWrite,
+        WorkspaceRole::Admin,
+    )
+    .await?;
+    ctx.policy.require_nginx_vhost(
+        Capability::NginxWrite,
+        node_id,
+        cluster_id,
+        &req.name,
+        WorkspaceRole::Admin,
+    )?;
     let approval_payload = json!({
         "op": "apply", "node_id": node_id, "name": &req.name, "layout": req.layout,
         "enabled": req.enabled, "content_sha256": sha256_hex(req.content.as_bytes()),
@@ -277,10 +331,26 @@ pub async fn delete_host_nginx_vhost(
     Path((raw_id, raw_layout, name)): Path<(String, String, String)>,
     query: Result<Query<DeleteNginxVhostQuery>, QueryRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_any_scope(Capability::NginxWrite, WorkspaceRole::Admin)?;
     let node_id: NodeId = raw_id.parse()?;
     let layout: NginxVhostLayout = raw_layout.parse()?;
     validate_nginx_vhost_for_layout(&name, Some(layout))?;
+    let (_, cluster_id) = load_sysops_node_or_forbidden(
+        &state,
+        &ctx.policy,
+        node_id,
+        Capability::NginxWrite,
+        WorkspaceRole::Admin,
+    )
+    .await?;
+    ctx.policy.require_nginx_vhost(
+        Capability::NginxWrite,
+        node_id,
+        cluster_id,
+        &name,
+        WorkspaceRole::Admin,
+    )?;
     let query = map_query_rejection(query)?;
     if let Some(ref sha) = query.expected_sha256 {
         validate_sha256_hex(sha)?;

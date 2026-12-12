@@ -10,8 +10,8 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use common::{
-    DeployBuildKind, DeployTriggerKind, DomainError, ErrorCode, PageCursor, clamp_limit,
-    validate_commit_sha, validate_git_branch,
+    Capability, DeployBuildKind, DeployTriggerKind, DomainError, ErrorCode, PageCursor,
+    clamp_limit, validate_commit_sha, validate_git_branch,
 };
 use sqlx::{Postgres, QueryBuilder, Row};
 use uuid::Uuid;
@@ -42,7 +42,8 @@ pub async fn trigger_deploy(
     Path(id): Path<Uuid>,
     raw_body: Bytes,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Operator)?;
+    ctx.policy
+        .require_any_scope(Capability::DeployTrigger, WorkspaceRole::Operator)?;
     let req: TriggerDeployRequest = if raw_body.iter().all(|b| b.is_ascii_whitespace()) {
         TriggerDeployRequest::default()
     } else {
@@ -54,9 +55,24 @@ pub async fn trigger_deploy(
         })?
     };
 
-    let (app, scope) = load_deploy_app_for_member(&state, &ctx, id).await?;
+    let (app, eff_cluster) = load_deploy_app_for_member(
+        &state,
+        &ctx,
+        id,
+        Capability::DeployTrigger,
+        WorkspaceRole::Operator,
+    )
+    .await?;
     if app.is_privileged_config() {
-        ctx.ws.require(WorkspaceRole::Admin)?;
+        ctx.policy.require_deploy_app(
+            Capability::DeployTrigger,
+            id,
+            app.node_id,
+            eff_cluster,
+            app.k8s_namespace.as_deref(),
+            WorkspaceRole::Admin,
+        )?;
+        ctx.policy.require_workspace_admin()?;
     }
 
     let branch = match req.branch.as_deref() {
@@ -92,7 +108,7 @@ pub async fn trigger_deploy(
         &state,
         EnqueueDeployParams {
             app,
-            scope,
+            policy: ctx.policy.clone(),
             actor_user_id: ctx.auth.user_id,
             request_id: ctx.req_id.as_uuid(),
             ip_addr: ctx.ip_addr,
@@ -139,10 +155,26 @@ async fn execute_rollback_release(
     id: Uuid,
     release_id: Uuid,
 ) -> Result<Response, AppError> {
-    ctx.ws.require(WorkspaceRole::Operator)?;
-    let (app, scope) = load_deploy_app_for_member(state, ctx, id).await?;
+    ctx.policy
+        .require_any_scope(Capability::DeployTrigger, WorkspaceRole::Operator)?;
+    let (app, eff_cluster) = load_deploy_app_for_member(
+        state,
+        ctx,
+        id,
+        Capability::DeployTrigger,
+        WorkspaceRole::Operator,
+    )
+    .await?;
     if app.is_privileged_config() {
-        ctx.ws.require(WorkspaceRole::Admin)?;
+        ctx.policy.require_deploy_app(
+            Capability::DeployTrigger,
+            id,
+            app.node_id,
+            eff_cluster,
+            app.k8s_namespace.as_deref(),
+            WorkspaceRole::Admin,
+        )?;
+        ctx.policy.require_workspace_admin()?;
     }
 
     let (target_status, target_branch, target_sha, target_img) = {
@@ -218,7 +250,7 @@ async fn execute_rollback_release(
         state,
         EnqueueDeployParams {
             app,
-            scope,
+            policy: ctx.policy.clone(),
             actor_user_id: ctx.auth.user_id,
             request_id: ctx.req_id.as_uuid(),
             ip_addr: ctx.ip_addr,
@@ -248,8 +280,16 @@ pub async fn list_releases(
     Path(id): Path<Uuid>,
     query: Result<Query<ListDeployReleasesQuery>, QueryRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Viewer)?;
-    let (_app, _scope) = load_deploy_app_for_member(&state, &ctx, id).await?;
+    ctx.policy
+        .require_any_scope(Capability::DeployRead, WorkspaceRole::Viewer)?;
+    let (_app, _) = load_deploy_app_for_member(
+        &state,
+        &ctx,
+        id,
+        Capability::DeployRead,
+        WorkspaceRole::Viewer,
+    )
+    .await?;
     let Query(q) = query.map_err(|e| {
         AppError::new(
             ErrorCode::InvalidInput,
@@ -332,8 +372,16 @@ pub async fn get_release_log(
     ctx: RequestAuditCtx,
     Path((id, rid)): Path<(Uuid, Uuid)>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Viewer)?;
-    let (_app, _scope) = load_deploy_app_for_member(&state, &ctx, id).await?;
+    ctx.policy
+        .require_any_scope(Capability::DeployRead, WorkspaceRole::Viewer)?;
+    let (_app, _) = load_deploy_app_for_member(
+        &state,
+        &ctx,
+        id,
+        Capability::DeployRead,
+        WorkspaceRole::Viewer,
+    )
+    .await?;
 
     let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
     let row = sqlx::query(

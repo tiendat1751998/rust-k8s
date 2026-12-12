@@ -18,20 +18,23 @@ use std::time::Duration;
 
 use axum::extract::Query;
 use axum::extract::rejection::QueryRejection;
-use common::{ErrorCode, GovernanceMode, InStreamRedactor, NodeId, UserId, WorkspaceId};
+use common::{
+    Capability, ClusterId, ErrorCode, GovernanceMode, InStreamRedactor, NodeId, UserId, WorkspaceId,
+};
 use serde_json::Value;
-use sqlx::{Postgres, Transaction};
+use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use crate::AppState;
 use crate::approvals::{
     canonical_payload_sha256, consume_mandatory_four_eyes_defer_audit_in_tx_with_governance,
 };
-use crate::auth::rbac::{AuthUser, StepUpVerified};
+use crate::auth::rbac::StepUpVerified;
+use crate::auth::{PolicyEngine, PolicyResource, WorkspaceRole};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::ephemeral::{release_lease_async, try_acquire_lease_async};
 use crate::error::AppError;
-use crate::workloads::rbac_scope::{RequestAuditCtx, check_docker_node_scope};
+use crate::workloads::rbac_scope::RequestAuditCtx;
 
 /// Closed set of distributed PG16 `ephemeral_tokens` lease domains for SysOps long mutations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,17 +149,67 @@ pub(crate) async fn load_node_hostname_in_tx(
     hostname.ok_or_else(|| AppError::new(ErrorCode::NotFound, "node not found"))
 }
 
-pub(crate) async fn load_node_hostname(
+pub(crate) async fn load_node_hostname_and_cluster(
     state: &AppState,
     workspace_id: WorkspaceId,
-    auth: &AuthUser,
     node_id: NodeId,
-) -> Result<String, AppError> {
+) -> Result<(String, Option<ClusterId>), AppError> {
     let mut tx = begin_workspace_tx(&state.pool, workspace_id).await?;
-    let hostname = load_node_hostname_in_tx(&mut tx, workspace_id, node_id).await?;
+    let row =
+        sqlx::query("SELECT hostname, cluster_id FROM nodes WHERE id = $1 AND workspace_id = $2")
+            .bind(node_id.as_uuid())
+            .bind(workspace_id.as_uuid())
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| AppError::new(ErrorCode::NotFound, "node not found"))?;
     tx.commit().await?;
-    check_docker_node_scope(state, workspace_id, auth, node_id).await?;
-    Ok(hostname)
+    let hostname: String = row.try_get("hostname")?;
+    let cluster_id = row
+        .try_get::<Option<Uuid>, _>("cluster_id")?
+        .map(ClusterId::from_uuid);
+    Ok((hostname, cluster_id))
+}
+
+/// Loads `(hostname, cluster_id)` without leaking a `404` vs `403` node-existence oracle
+/// to non-workspace-scoped callers.
+pub(crate) async fn load_sysops_node_or_forbidden(
+    state: &AppState,
+    policy: &PolicyEngine,
+    node_id: NodeId,
+    cap: Capability,
+    legacy_min_role: WorkspaceRole,
+) -> Result<(String, Option<ClusterId>), AppError> {
+    match load_node_hostname_and_cluster(state, policy.workspace_id(), node_id).await {
+        Ok(pair) => Ok(pair),
+        Err(err) if err.code() == ErrorCode::NotFound => {
+            if !policy.allows(cap, PolicyResource::Workspace, legacy_min_role) {
+                return Err(AppError::new(
+                    ErrorCode::Forbidden,
+                    format!(
+                        "insufficient permissions for capability `{}` on requested node",
+                        cap.as_str()
+                    ),
+                ));
+            }
+            Err(err)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Loads `(hostname, cluster_id)` and enforces node-level capability authorization while
+/// preventing `404` vs `403` existence oracles for non-workspace-scoped callers.
+pub(crate) async fn load_authorized_sysops_node(
+    state: &AppState,
+    policy: &PolicyEngine,
+    node_id: NodeId,
+    cap: Capability,
+    legacy_min_role: WorkspaceRole,
+) -> Result<(String, Option<ClusterId>), AppError> {
+    let (hostname, cluster_id) =
+        load_sysops_node_or_forbidden(state, policy, node_id, cap, legacy_min_role).await?;
+    policy.require_node(cap, node_id, cluster_id, legacy_min_role)?;
+    Ok((hostname, cluster_id))
 }
 
 pub(crate) async fn record_sysops_audit_in_tx(
@@ -235,7 +288,7 @@ pub(crate) async fn authorize_sysops_mutation(
     approval_payload: &Value,
 ) -> Result<AuthorizedSysOpsMutation, AppError> {
     let target = node_id.to_string();
-    let hostname = load_node_hostname(state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
+    let (hostname, _) = load_node_hostname_and_cluster(state, ctx.ws.workspace_id, node_id).await?;
     let peeked = StepUpVerified::peek_with_governance(
         state,
         &ctx.headers,
@@ -306,7 +359,7 @@ pub(crate) async fn begin_leased_sysops_mutation(
 ) -> Result<AcquiredSysOpsLease, AppError> {
     let node_id = spec.node_id;
     let node_str = node_id.to_string();
-    let _ = load_node_hostname(state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
+    let _ = load_node_hostname_and_cluster(state, ctx.ws.workspace_id, node_id).await?;
     let peeked = StepUpVerified::peek_with_governance(
         state,
         &ctx.headers,

@@ -9,12 +9,12 @@ use aes_gcm::{Aes256Gcm, Key, Nonce};
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use chrono::{DateTime, Utc};
 use common::{
-    ClusterId, DomainError, ErrorCode, InStreamRedactor, NodeId, PageCursor, WorkspaceId,
-    clamp_limit,
+    Capability, ClusterId, DomainError, ErrorCode, InStreamRedactor, NodeId, PageCursor,
+    WorkspaceId, clamp_limit,
 };
 use rand::RngCore;
 use rand::rngs::OsRng;
@@ -31,7 +31,7 @@ use crate::approvals::{
     ACTION_CLUSTER_MUTATE, canonical_payload_sha256,
     consume_four_eyes_defer_audit_in_tx_with_governance,
 };
-use crate::auth::profile::ClientIp;
+use crate::auth::policy::{PolicyEngine, PolicyResource};
 use crate::auth::rbac::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
 use crate::aws::AwsCredentialProvider;
 use crate::config::{AwsEnvConfig, K8sSecurityConfig};
@@ -97,9 +97,10 @@ pub async fn list_clusters(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Query(query): Query<ListClustersQuery>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
+    policy.require_any_scope(Capability::K8sRead, WorkspaceRole::Viewer)?;
     let limit = clamp_limit(query.limit)?;
     let cursor = match query.cursor.as_deref() {
         Some(raw) => {
@@ -134,17 +135,28 @@ pub async fn list_clusters(
 
     let has_more = rows.len() > usize::from(limit);
     let mut items = Vec::with_capacity(rows.len().min(usize::from(limit)));
+    let mut last_cursor_row: Option<(String, Uuid)> = None;
     for row in rows.into_iter().take(usize::from(limit)) {
-        items.push(map_cluster_row(&row)?);
+        let cluster = map_cluster_row(&row)?;
+        last_cursor_row = Some((cluster.name.clone(), cluster.id.as_uuid()));
+        if policy.allows(
+            Capability::K8sRead,
+            PolicyResource::Cluster {
+                cluster_id: Some(cluster.id),
+                namespace: None,
+            },
+            WorkspaceRole::Viewer,
+        ) {
+            items.push(cluster);
+        }
     }
     let next_cursor = if has_more {
-        items
-            .last()
-            .map(|c| {
+        last_cursor_row
+            .map(|(name, id)| {
                 PageCursor {
                     ts: None,
-                    sort_key: Some(c.name.clone()),
-                    id: c.id.as_uuid(),
+                    sort_key: Some(name),
+                    id,
                 }
                 .encode()
             })
@@ -162,10 +174,16 @@ pub async fn get_cluster(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Path(raw_id): Path<String>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
     let cluster_id: ClusterId = raw_id.parse()?;
+    policy.require_cluster(
+        Capability::K8sRead,
+        Some(cluster_id),
+        None,
+        WorkspaceRole::Viewer,
+    )?;
 
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     let get_sql =
@@ -183,18 +201,22 @@ pub async fn get_cluster(
     Ok(ok_json(&req_id, map_cluster_row(&row)?))
 }
 
-/// `POST /api/v1/clusters` (`admin`; requires `StepUpVerified` + 4-Eyes when `connection_mode='agent_tunnel'`) — Validates endpoint SSRF policy, encrypts credentials (`AES-256-GCM`), inserts `'unknown'`.
-#[tracing::instrument(skip(state, headers, payload), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id))]
+/// `POST /api/v1/clusters` (`k8s:write` / `admin`; requires `StepUpVerified` + 4-Eyes when `connection_mode='agent_tunnel'`) — Validates endpoint SSRF policy, encrypts credentials (`AES-256-GCM`), inserts `'unknown'`.
+#[tracing::instrument(skip(state, ctx, payload), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id))]
 pub async fn create_cluster(
     State(state): State<AppState>,
-    req_id: RequestId,
-    ClientIp(ip_addr): ClientIp,
-    auth: AuthUser,
-    ws: WorkspaceContext,
-    headers: HeaderMap,
+    ctx: RequestAuditCtx,
     payload: Result<Json<CreateClusterRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Admin)?;
+    let RequestAuditCtx {
+        req_id,
+        ip_addr,
+        auth,
+        ws,
+        policy,
+        headers,
+    } = ctx;
+    policy.require_workspace(Capability::K8sWrite, WorkspaceRole::Admin)?;
     let payload = map_json_rejection(payload)?;
     let name = payload.name.trim();
     if name.is_empty() || name.len() > MAX_CLUSTER_NAME_LEN {
@@ -376,8 +398,13 @@ pub async fn update_cluster(
     Path(raw_id): Path<String>,
     payload: Result<Json<UpdateClusterRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
     let cluster_id: ClusterId = raw_id.parse()?;
+    ctx.policy.require_cluster(
+        Capability::K8sWrite,
+        Some(cluster_id),
+        None,
+        WorkspaceRole::Admin,
+    )?;
     let payload = map_json_rejection(payload)?;
     let cluster_target = cluster_id.to_string();
 
@@ -754,10 +781,16 @@ pub async fn test_cluster(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Path(raw_id): Path<String>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Operator)?;
     let cluster_id: ClusterId = raw_id.parse()?;
+    policy.require_cluster(
+        Capability::K8sWrite,
+        Some(cluster_id),
+        None,
+        WorkspaceRole::Operator,
+    )?;
 
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     let row = sqlx::query(
@@ -864,19 +897,29 @@ pub async fn test_cluster(
     ))
 }
 
-/// `DELETE /api/v1/clusters/{id}` (`admin` + `StepUpVerified`) — Deletes cluster (`ON DELETE SET NULL` on `nodes.cluster_id`).
-#[tracing::instrument(skip(state, headers), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id, cluster_id = %raw_id))]
+/// `DELETE /api/v1/clusters/{id}` (`k8s:write` / `admin` + `StepUpVerified`) — Deletes cluster (`ON DELETE SET NULL` on `nodes.cluster_id`).
+#[tracing::instrument(skip(state, ctx), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id, cluster_id = %raw_id))]
 pub async fn delete_cluster(
     State(state): State<AppState>,
-    req_id: RequestId,
-    ClientIp(ip_addr): ClientIp,
-    auth: AuthUser,
-    ws: WorkspaceContext,
-    headers: HeaderMap,
+    ctx: RequestAuditCtx,
     Path(raw_id): Path<String>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Admin)?;
+    let RequestAuditCtx {
+        req_id,
+        ip_addr,
+        auth,
+        ws,
+        policy,
+        headers,
+    } = ctx;
     let cluster_id: ClusterId = raw_id.parse()?;
+    policy.require_cluster(
+        Capability::K8sWrite,
+        Some(cluster_id),
+        None,
+        WorkspaceRole::Admin,
+    )?;
+    policy.require_workspace_admin()?;
     let cluster_target = cluster_id.to_string();
     StepUpVerified::peek_with_governance(
         &state,

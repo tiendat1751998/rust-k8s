@@ -7,7 +7,10 @@ use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use common::{DbAccessMode, DomainError, ErrorCode, NodeId, PageCursor, WorkspaceId, clamp_limit};
+use common::{
+    Capability, ClusterId, DbAccessMode, DbEngine, DomainError, ErrorCode, NodeId, PageCursor,
+    WorkspaceId, clamp_limit,
+};
 use secrecy::ExposeSecret;
 use serde_json::{Value, json};
 use sqlx::{Postgres, QueryBuilder, Row, Transaction};
@@ -16,13 +19,12 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::alerts::rules::map_json_rejection;
 use crate::approvals::{ACTION_DB_CONN_DELETE, ACTION_DB_CONN_MUTATE, GovernanceApprovalAudit};
-use crate::auth::{StepUpVerified, WorkspaceRole};
+use crate::auth::policy::lookup_node_cluster_id;
+use crate::auth::{PolicyResource, StepUpVerified, WorkspaceRole};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
 use crate::http::{ok_json, paginated_json};
-use crate::workloads::rbac_scope::{
-    RequestAuditCtx, check_docker_node_scope, load_allowed_node_ids, load_member_rbac_scope,
-};
+use crate::workloads::rbac_scope::RequestAuditCtx;
 
 use super::{
     CreateDbConnectionRequest, DbConnectionDto, ListDbConnectionsQuery, LoadedDbConnection,
@@ -83,19 +85,21 @@ pub(crate) async fn load_db_connection_locked_in_tx(
     Ok(LoadedDbConnection { dto, password_enc })
 }
 
-pub(crate) async fn load_db_connection_for_member(
+pub(crate) async fn load_db_connection_with_cluster(
     state: &AppState,
-    ctx: &RequestAuditCtx,
+    workspace_id: WorkspaceId,
     conn_id: Uuid,
-) -> Result<LoadedDbConnection, AppError> {
-    let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
+) -> Result<(LoadedDbConnection, Option<ClusterId>), AppError> {
+    let mut tx = begin_workspace_tx(&state.pool, workspace_id).await?;
     let sql = format!(
-        "SELECT {DB_CONN_COLS}, password_enc FROM db_connections \
+        "SELECT {DB_CONN_COLS}, password_enc, \
+                (SELECT n.cluster_id FROM nodes n WHERE n.id = db_connections.node_id AND n.workspace_id = db_connections.workspace_id) AS node_cluster_id \
+         FROM db_connections \
          WHERE id = $1 AND workspace_id = $2"
     );
     let row = sqlx::query(&sql)
         .bind(conn_id)
-        .bind(ctx.ws.workspace_id.as_uuid())
+        .bind(workspace_id.as_uuid())
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(not_found)?;
@@ -103,8 +107,82 @@ pub(crate) async fn load_db_connection_for_member(
 
     let dto = row_to_conn_dto(&row)?;
     let password_enc: Option<Vec<u8>> = row.try_get("password_enc")?;
-    check_docker_node_scope(state, ctx.ws.workspace_id, &ctx.auth, dto.node_id).await?;
-    Ok(LoadedDbConnection { dto, password_enc })
+    let cluster_id = row
+        .try_get::<Option<Uuid>, _>("node_cluster_id")?
+        .map(ClusterId::from_uuid);
+    Ok((LoadedDbConnection { dto, password_enc }, cluster_id))
+}
+
+/// Loads a saved DB connection and enforces engine-specific `PolicyEngine` access without
+/// leaking connection existence (`404` vs `403`) or `db_engine` to unauthorized callers.
+pub(crate) async fn load_authorized_db_connection(
+    state: &AppState,
+    ctx: &RequestAuditCtx,
+    conn_id: Uuid,
+    pg_cap: Capability,
+    redis_cap: Capability,
+    allow_manage_cap: bool,
+    legacy_min_role: WorkspaceRole,
+) -> Result<LoadedDbConnection, AppError> {
+    let (loaded, cluster_id) =
+        match load_db_connection_with_cluster(state, ctx.ws.workspace_id, conn_id).await {
+            Ok(pair) => pair,
+            Err(err) if err.code() == ErrorCode::NotFound => {
+                let ws_ok = ctx
+                    .policy
+                    .allows(pg_cap, PolicyResource::Workspace, legacy_min_role)
+                    || ctx
+                        .policy
+                        .allows(redis_cap, PolicyResource::Workspace, legacy_min_role)
+                    || (allow_manage_cap
+                        && ctx.policy.allows(
+                            Capability::DbConnectionsManage,
+                            PolicyResource::Workspace,
+                            WorkspaceRole::Admin,
+                        ));
+                if !ws_ok {
+                    return Err(AppError::new(
+                        ErrorCode::Forbidden,
+                        "insufficient permissions for database connection",
+                    ));
+                }
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        };
+    let engine_cap = match loaded.dto.db_engine {
+        DbEngine::Postgres => pg_cap,
+        DbEngine::Redis => redis_cap,
+    };
+    let target = PolicyResource::DbConnection {
+        connection_id: conn_id,
+        node_id: Some(loaded.dto.node_id),
+        cluster_id,
+    };
+    let allowed = ctx.policy.allows(engine_cap, target, legacy_min_role)
+        || (allow_manage_cap
+            && ctx.policy.allows(
+                Capability::DbConnectionsManage,
+                target,
+                WorkspaceRole::Admin,
+            ));
+    if !allowed {
+        return Err(AppError::new(
+            ErrorCode::Forbidden,
+            "insufficient permissions for database connection",
+        ));
+    }
+    Ok(loaded)
+}
+
+pub(crate) async fn load_db_connection_for_member(
+    state: &AppState,
+    ctx: &RequestAuditCtx,
+    conn_id: Uuid,
+    cap: Capability,
+    legacy_min_role: WorkspaceRole,
+) -> Result<LoadedDbConnection, AppError> {
+    load_authorized_db_connection(state, ctx, conn_id, cap, cap, false, legacy_min_role).await
 }
 
 async fn verify_node_exists_in_tx(
@@ -199,14 +277,18 @@ fn normalize_conn_update(
     })
 }
 
-/// `GET /api/v1/db-ops/connections` (`viewer+`, keyset paginated `limit <= 100`, `MemberRbacScope` filtered).
+/// `GET /api/v1/db-ops/connections` (`postgres:read` / `redis:read` / `db_connections:manage`, filtered per-connection).
 #[tracing::instrument(skip(state, ctx, query), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id))]
 pub async fn list_connections(
     State(state): State<AppState>,
     ctx: RequestAuditCtx,
     query: Result<Query<ListDbConnectionsQuery>, QueryRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Viewer)?;
+    ctx.policy.require_any_of_scopes(&[
+        (Capability::PostgresRead, WorkspaceRole::Viewer),
+        (Capability::RedisRead, WorkspaceRole::Viewer),
+        (Capability::DbConnectionsManage, WorkspaceRole::Admin),
+    ])?;
     let Query(q) = query.map_err(|e| bad_in(format!("invalid query parameters: {e}")))?;
     let limit = clamp_limit(q.limit)?;
     let cursor = match q.cursor.as_deref() {
@@ -219,11 +301,11 @@ pub async fn list_connections(
         }
         None => None,
     };
-    let scope = load_member_rbac_scope(&state, ctx.ws.workspace_id, &ctx.auth).await?;
-    let allowed_nodes = load_allowed_node_ids(&state, ctx.ws.workspace_id, &scope).await?;
 
     let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(format!(
-        "SELECT {DB_CONN_COLS} FROM db_connections WHERE workspace_id = "
+        "SELECT {DB_CONN_COLS}, \
+                (SELECT n.cluster_id FROM nodes n WHERE n.id = db_connections.node_id AND n.workspace_id = db_connections.workspace_id) AS node_cluster_id \
+         FROM db_connections WHERE workspace_id = "
     ));
     qb.push_bind(ctx.ws.workspace_id.as_uuid());
     if let Some(eng) = q.db_engine {
@@ -249,10 +331,25 @@ pub async fn list_connections(
     let mut last_cursor_row = None;
     for row in rows.into_iter().take(usize::from(limit)) {
         let dto = row_to_conn_dto(&row)?;
+        let cluster_id = row
+            .try_get::<Option<Uuid>, _>("node_cluster_id")?
+            .map(ClusterId::from_uuid);
         last_cursor_row = Some((dto.created_at, dto.id));
-        if allowed_nodes
-            .as_ref()
-            .is_none_or(|allowed| allowed.contains(&dto.node_id))
+        let read_cap = match dto.db_engine {
+            DbEngine::Postgres => Capability::PostgresRead,
+            DbEngine::Redis => Capability::RedisRead,
+        };
+        let target = PolicyResource::DbConnection {
+            connection_id: dto.id,
+            node_id: Some(dto.node_id),
+            cluster_id,
+        };
+        if ctx.policy.allows(read_cap, target, WorkspaceRole::Viewer)
+            || ctx.policy.allows(
+                Capability::DbConnectionsManage,
+                target,
+                WorkspaceRole::Admin,
+            )
         {
             items.push(dto);
         }
@@ -280,26 +377,40 @@ pub async fn list_connections(
     ))
 }
 
-/// `GET /api/v1/db-ops/connections/{id}` (`viewer+`, `MemberRbacScope` enforced).
+/// `GET /api/v1/db-ops/connections/{id}` (engine-specific read or `db_connections:manage`).
 #[tracing::instrument(skip(state, ctx), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id, conn_id = %id))]
 pub async fn get_connection(
     State(state): State<AppState>,
     ctx: RequestAuditCtx,
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Viewer)?;
-    let loaded = load_db_connection_for_member(&state, &ctx, id).await?;
+    ctx.policy.require_any_of_scopes(&[
+        (Capability::PostgresRead, WorkspaceRole::Viewer),
+        (Capability::RedisRead, WorkspaceRole::Viewer),
+        (Capability::DbConnectionsManage, WorkspaceRole::Admin),
+    ])?;
+    let loaded = load_authorized_db_connection(
+        &state,
+        &ctx,
+        id,
+        Capability::PostgresRead,
+        Capability::RedisRead,
+        true,
+        WorkspaceRole::Viewer,
+    )
+    .await?;
     Ok(ok_json(&ctx.req_id, loaded.dto))
 }
 
-/// `POST /api/v1/db-ops/connections` (`admin` + Step-Up + mandatory 4-Eyes `ACTION_DB_CONN_MUTATE`).
+/// `POST /api/v1/db-ops/connections` (`db_connections:manage` / `admin` + Step-Up + mandatory 4-Eyes).
 #[tracing::instrument(skip(state, ctx, payload), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id))]
 pub async fn create_connection(
     State(state): State<AppState>,
     ctx: RequestAuditCtx,
     payload: Result<Json<CreateDbConnectionRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_any_scope(Capability::DbConnectionsManage, WorkspaceRole::Admin)?;
     let req = map_json_rejection(payload)?;
     let norm = normalize_db_conn(&RawDbConnInput {
         node_id: req.node_id,
@@ -315,7 +426,14 @@ pub async fn create_connection(
         tls_mode: req.tls_mode.unwrap_or_default(),
         read_only_only: req.read_only_only,
     })?;
-    check_docker_node_scope(&state, ctx.ws.workspace_id, &ctx.auth, norm.node_id).await?;
+    ctx.policy
+        .require_node_lookup(
+            &state,
+            Capability::DbConnectionsManage,
+            norm.node_id,
+            WorkspaceRole::Admin,
+        )
+        .await?;
 
     StepUpVerified::peek_with_governance(
         &state,
@@ -410,7 +528,8 @@ pub async fn update_connection(
     Path(id): Path<Uuid>,
     payload: Result<Json<UpdateDbConnectionRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_any_scope(Capability::DbConnectionsManage, WorkspaceRole::Admin)?;
     let req = map_json_rejection(payload)?;
     if (req.password.is_some() && req.clear_password)
         || (req.username.is_some() && req.clear_username)
@@ -421,9 +540,26 @@ pub async fn update_connection(
         ));
     }
 
-    let existing = load_db_connection_for_member(&state, &ctx, id).await?.dto;
+    let existing = load_db_connection_for_member(
+        &state,
+        &ctx,
+        id,
+        Capability::DbConnectionsManage,
+        WorkspaceRole::Admin,
+    )
+    .await?
+    .dto;
     let pre_norm = normalize_conn_update(&existing, &req)?;
-    check_docker_node_scope(&state, ctx.ws.workspace_id, &ctx.auth, pre_norm.node_id).await?;
+    if pre_norm.node_id != existing.node_id {
+        let next_cluster =
+            lookup_node_cluster_id(&state, ctx.ws.workspace_id, pre_norm.node_id).await?;
+        ctx.policy.require_node(
+            Capability::DbConnectionsManage,
+            pre_norm.node_id,
+            next_cluster,
+            WorkspaceRole::Admin,
+        )?;
+    }
 
     let target_binding = id.to_string();
     StepUpVerified::peek_with_governance(
@@ -525,8 +661,16 @@ pub async fn delete_connection(
     ctx: RequestAuditCtx,
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
-    let _existing = load_db_connection_for_member(&state, &ctx, id).await?;
+    ctx.policy
+        .require_any_scope(Capability::DbConnectionsManage, WorkspaceRole::Admin)?;
+    let _existing = load_db_connection_for_member(
+        &state,
+        &ctx,
+        id,
+        Capability::DbConnectionsManage,
+        WorkspaceRole::Admin,
+    )
+    .await?;
     let target_binding = id.to_string();
     StepUpVerified::peek_with_governance(
         &state,

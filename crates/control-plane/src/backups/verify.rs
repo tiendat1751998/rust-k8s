@@ -5,7 +5,7 @@ use std::path::{Component, Path as FsPath, PathBuf};
 
 use axum::extract::{Path, State};
 use axum::response::IntoResponse;
-use common::{BackupDestKind, BackupRunId, ErrorCode, UserId, WorkspaceId};
+use common::{BackupDestKind, BackupRunId, Capability, ErrorCode, UserId, WorkspaceId};
 use serde::Serialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -13,6 +13,7 @@ use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::AppState;
+use crate::auth::policy::PolicyEngine;
 use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{AuthUser, WorkspaceContext, WorkspaceRole};
 use crate::backups::net_guard::validate_contained_artifact_uri;
@@ -47,10 +48,11 @@ pub async fn verify_run(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     ClientIp(ip_addr): ClientIp,
     Path(run_id): Path<BackupRunId>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Operator)?;
+    policy.require_workspace(Capability::BackupsWrite, WorkspaceRole::Operator)?;
     let auditor = build_s3_auditor_from_config(&state)?;
     let resp = execute_verify_run(
         &state.pool,

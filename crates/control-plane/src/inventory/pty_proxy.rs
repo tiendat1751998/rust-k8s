@@ -14,7 +14,9 @@ use axum::http::request::Parts;
 use axum::response::Response;
 #[cfg(any(test, feature = "test-support"))]
 use axum::{Router, routing::get};
-use common::{AgentCommand, ErrorCode, NodeId, TerminalStreamFrame, UserId, WorkspaceId};
+use common::{
+    AgentCommand, Capability, ErrorCode, NodeId, TerminalStreamFrame, UserId, WorkspaceId,
+};
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -23,6 +25,7 @@ use crate::approvals::{
     ACTION_HOST_PTY, canonical_payload_sha256, consume_four_eyes_if_enabled_with_governance,
     merge_ws_approval_header,
 };
+use crate::auth::policy::PolicyEngine;
 use crate::auth::profile::ClientIp;
 use crate::auth::{WorkspaceRole, WsScope};
 use crate::automation::load_effective_workspace_policy_for_state;
@@ -163,17 +166,20 @@ async fn host_pty_ws_with_timeout(
         step_up_verified,
         solo_admin_authorized,
         target_id: ticket_target,
+        api_key_max_role,
     } = authenticate_ws_ticket_detailed_pg(&state, Some(ticket), WsScope::Pty, workspace_id)
         .await?;
     let expected_target = node_id.to_string();
     verify_ws_ticket_target(ticket_target.as_deref(), &[&expected_target])?;
-    crate::workloads::rbac_scope::check_docker_node_scope(
-        &state,
-        workspace_id,
-        &auth_user,
-        node_id,
-    )
-    .await?;
+    let policy = PolicyEngine::load(&state, workspace_id, &auth_user, api_key_max_role).await?;
+    policy
+        .require_node_lookup(
+            &state,
+            Capability::HostShellPty,
+            node_id,
+            WorkspaceRole::Admin,
+        )
+        .await?;
 
     // Gate 1: Target host must exist in workspace AND opt in via AGENT_ENABLE_HOST_SHELL=true
     // (plus host_shell_approved in team_four_eyes, or solo_devops 1-click admin mode).
@@ -182,14 +188,6 @@ async fn host_pty_ws_with_timeout(
         return Err(AppError::new(
             ErrorCode::HostShellDisabled,
             "host shell is disabled on target node (AGENT_ENABLE_HOST_SHELL=false)",
-        ));
-    }
-
-    // Gate 2: WorkspaceRole::Admin strictly required (operator/viewer receive 403 FORBIDDEN).
-    if role != WorkspaceRole::Admin {
-        return Err(AppError::new(
-            ErrorCode::Forbidden,
-            "admin workspace role is required for interactive host PTY",
         ));
     }
 
@@ -258,11 +256,12 @@ async fn host_pty_ws_with_timeout(
     let session_id = auth_user.ws_session_id();
     let target_id = node_id.to_string();
     let cancel = state.shutdown.child_token();
-    let (session_uuid, ws_guard) = state.active_ws.register_host_pty_with_session(
+    let (session_uuid, ws_guard) = state.active_ws.register_host_pty_scoped(
         workspace_id,
         user_id,
         session_id,
         node_id,
+        api_key_max_role,
         cancel.clone(),
     );
     if !lookup_node_host_shell(&state, workspace_id, node_id).await? {
@@ -308,6 +307,10 @@ async fn host_pty_ws_with_timeout(
                 user_id,
                 session_id,
                 host_pty_node_id: Some(node_id),
+                policy_check: Some((
+                    crate::ws_registry::WsPolicyScope::HostPty { node_id },
+                    api_key_max_role,
+                )),
             },
         )
         .await;

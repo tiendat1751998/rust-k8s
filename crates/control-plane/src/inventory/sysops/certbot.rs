@@ -8,7 +8,7 @@ use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use common::{
-    AgentCommand, AgentResponse, ApplyHostNginxVhostRequest, InStreamRedactor,
+    AgentCommand, AgentResponse, ApplyHostNginxVhostRequest, Capability, InStreamRedactor,
     IssueNginxTlsCertRequest, IssueNginxTlsCertResult, NginxReverseProxySpec, NodeId, sha256_hex,
 };
 use serde::Serialize;
@@ -28,7 +28,8 @@ use super::nginx_revisions::{NginxApplyPlan, execute_leased_nginx_apply};
 use super::nginx_store::NginxStoredRevisionKind;
 use super::{
     AuditContextOwned, LeasedSysOpsSpec, SysOpsLeaseKind, begin_leased_sysops_mutation,
-    load_node_hostname, map_sysops_agent_err, record_sysops_audit,
+    load_authorized_sysops_node, load_sysops_node_or_forbidden, map_sysops_agent_err,
+    record_sysops_audit,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -47,10 +48,25 @@ pub async fn preview_nginx_wizard(
     Path(raw_id): Path<String>,
     payload: Result<Json<NginxReverseProxySpec>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Viewer)?;
+    ctx.policy
+        .require_any_scope(Capability::NginxRead, WorkspaceRole::Viewer)?;
     let node_id: NodeId = raw_id.parse()?;
-    let _ = load_node_hostname(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
+    let (_, cluster_id) = load_sysops_node_or_forbidden(
+        &state,
+        &ctx.policy,
+        node_id,
+        Capability::NginxRead,
+        WorkspaceRole::Viewer,
+    )
+    .await?;
     let spec = map_json_rejection(payload)?;
+    ctx.policy.require_nginx_vhost(
+        Capability::NginxRead,
+        node_id,
+        cluster_id,
+        &spec.vhost_filename,
+        WorkspaceRole::Viewer,
+    )?;
     let content = spec.render_nginx_vhost()?;
     let sha256 = sha256_hex(content.as_bytes());
     Ok(ok_json(
@@ -72,9 +88,25 @@ pub async fn apply_nginx_wizard(
     Path(raw_id): Path<String>,
     payload: Result<Json<NginxReverseProxySpec>, JsonRejection>,
 ) -> Result<Response, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_any_scope(Capability::NginxWrite, WorkspaceRole::Admin)?;
     let node_id: NodeId = raw_id.parse()?;
+    let (_, cluster_id) = load_sysops_node_or_forbidden(
+        &state,
+        &ctx.policy,
+        node_id,
+        Capability::NginxWrite,
+        WorkspaceRole::Admin,
+    )
+    .await?;
     let spec = map_json_rejection(payload)?;
+    ctx.policy.require_nginx_vhost(
+        Capability::NginxWrite,
+        node_id,
+        cluster_id,
+        &spec.vhost_filename,
+        WorkspaceRole::Admin,
+    )?;
     let content = spec.render_nginx_vhost()?;
     let content_sha256 = sha256_hex(content.as_bytes());
     let req = ApplyHostNginxVhostRequest {
@@ -120,8 +152,17 @@ pub async fn issue_nginx_tls_cert(
     Path(raw_id): Path<String>,
     payload: Result<Json<IssueNginxTlsCertRequest>, JsonRejection>,
 ) -> Result<Response, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_any_scope(Capability::NginxWrite, WorkspaceRole::Admin)?;
     let node_id: NodeId = raw_id.parse()?;
+    let _ = load_authorized_sysops_node(
+        &state,
+        &ctx.policy,
+        node_id,
+        Capability::NginxWrite,
+        WorkspaceRole::Admin,
+    )
+    .await?;
     let req = map_json_rejection(payload)?;
     req.validate()?;
 

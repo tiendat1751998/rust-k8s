@@ -12,7 +12,7 @@ use axum::extract::{Path, State};
 use axum::response::sse::Event;
 use axum::response::{IntoResponse, Response};
 use common::{
-    AgentCommand, AgentResponse, ErrorCode, HostPackagesOpResult, InStreamRedactor,
+    AgentCommand, AgentResponse, Capability, ErrorCode, HostPackagesOpResult, InStreamRedactor,
     ListHostPackagesRequest, NodeId, RefreshAptIndexRequest, StreamOutputChunk,
     UpgradeHostPackagesRequest,
 };
@@ -35,8 +35,8 @@ use crate::ws_registry::ActiveWsGuard;
 
 use super::{
     AcquiredSysOpsLease, AuditContextOwned, LeasedSysOpsSpec, SysOpsLeaseKind,
-    begin_leased_sysops_mutation, load_node_hostname, map_sysops_agent_err, record_sysops_audit,
-    release_sysops_lease_with_warn,
+    begin_leased_sysops_mutation, load_authorized_sysops_node, map_sysops_agent_err,
+    record_sysops_audit, release_sysops_lease_with_warn,
 };
 
 struct AptOpSpec {
@@ -55,9 +55,17 @@ pub async fn list_host_packages(
     ctx: RequestAuditCtx,
     Path(raw_id): Path<String>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Viewer)?;
+    ctx.policy
+        .require_any_scope(Capability::SysopsRead, WorkspaceRole::Viewer)?;
     let node_id: NodeId = raw_id.parse()?;
-    let _ = load_node_hostname(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
+    let _ = load_authorized_sysops_node(
+        &state,
+        &ctx.policy,
+        node_id,
+        Capability::SysopsRead,
+        WorkspaceRole::Viewer,
+    )
+    .await?;
 
     let cmd = AgentCommand::ListHostPackages(ListHostPackagesRequest {});
     let resp = state
@@ -84,8 +92,17 @@ pub async fn refresh_apt_index(
     ctx: RequestAuditCtx,
     Path(raw_id): Path<String>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_any_scope(Capability::SysopsWrite, WorkspaceRole::Admin)?;
     let node_id: NodeId = raw_id.parse()?;
+    let _ = load_authorized_sysops_node(
+        &state,
+        &ctx.policy,
+        node_id,
+        Capability::SysopsWrite,
+        WorkspaceRole::Admin,
+    )
+    .await?;
 
     execute_leased_apt_op(
         &state,
@@ -111,8 +128,17 @@ pub async fn upgrade_host_packages(
     Path(raw_id): Path<String>,
     payload: Result<Json<UpgradeHostPackagesRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_any_scope(Capability::SysopsWrite, WorkspaceRole::Admin)?;
     let node_id: NodeId = raw_id.parse()?;
+    let _ = load_authorized_sysops_node(
+        &state,
+        &ctx.policy,
+        node_id,
+        Capability::SysopsWrite,
+        WorkspaceRole::Admin,
+    )
+    .await?;
     let req = map_json_rejection(payload)?;
     req.validate()?;
 
@@ -317,8 +343,17 @@ pub async fn upgrade_host_packages_stream(
     Path(raw_id): Path<String>,
     payload: Result<Json<UpgradeHostPackagesRequest>, JsonRejection>,
 ) -> Result<Response, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_any_scope(Capability::SysopsWrite, WorkspaceRole::Admin)?;
     let node_id: NodeId = raw_id.parse()?;
+    let _ = load_authorized_sysops_node(
+        &state,
+        &ctx.policy,
+        node_id,
+        Capability::SysopsWrite,
+        WorkspaceRole::Admin,
+    )
+    .await?;
     let req = map_json_rejection(payload)?;
     req.validate()?;
 

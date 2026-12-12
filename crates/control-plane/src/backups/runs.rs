@@ -6,8 +6,8 @@ use std::time::Duration;
 use axum::extract::{Path, Query, State};
 use axum::response::IntoResponse;
 use common::{
-    AgentCommand, AgentResponse, BackupRunId, DomainError, ErrorCode, InStreamRedactor, NodeId,
-    PageCursor, PolicyId, SecretRefName, UserId, WorkspaceId, clamp_limit,
+    AgentCommand, AgentResponse, BackupRunId, Capability, DomainError, ErrorCode, InStreamRedactor,
+    NodeId, PageCursor, PolicyId, SecretRefName, UserId, WorkspaceId, clamp_limit,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -15,6 +15,7 @@ use sqlx::{Postgres, QueryBuilder};
 
 use crate::AppState;
 use crate::alerts::notifiers::NotifierClient;
+use crate::auth::policy::PolicyEngine;
 use crate::auth::rbac::{AuthUser, WorkspaceContext, WorkspaceRole};
 use crate::backups::backup_alerts::{
     dispatch_prepared_failure_incident, publish_resolved_incidents,
@@ -57,9 +58,10 @@ pub async fn list_runs(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Query(query): Query<ListRunsQuery>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
+    policy.require_workspace(Capability::BackupsRead, WorkspaceRole::Viewer)?;
     let limit = clamp_limit(query.limit)?;
     let cursor = match query.cursor.as_deref() {
         Some(raw) => {
@@ -144,9 +146,10 @@ pub async fn get_run(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Path(run_id): Path<BackupRunId>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
+    policy.require_workspace(Capability::BackupsRead, WorkspaceRole::Viewer)?;
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     let sql = format!("SELECT {RUN_COLUMNS} FROM backup_runs WHERE id = $1 AND workspace_id = $2");
     let row = sqlx::query(&sql)

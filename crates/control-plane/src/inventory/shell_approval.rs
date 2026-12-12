@@ -6,7 +6,7 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use axum::response::IntoResponse;
-use common::{ErrorCode, GovernanceMode, NodeId, UserId, WorkspaceId};
+use common::{Capability, ErrorCode, GovernanceMode, NodeId, UserId, WorkspaceId};
 use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
@@ -19,6 +19,7 @@ use crate::approvals::{
     ACTION_HOST_SHELL_APPROVAL, canonical_payload_sha256,
     consume_four_eyes_defer_audit_in_tx_with_governance, load_workspace_governance_mode_in_tx,
 };
+use crate::auth::policy::PolicyEngine;
 use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
@@ -48,13 +49,20 @@ pub async fn update_host_shell_approval(
     State(state): State<AppState>,
     req_id: RequestId,
     ClientIp(ip_addr): ClientIp,
-    (auth, ws): (AuthUser, WorkspaceContext),
+    (auth, ws, policy): (AuthUser, WorkspaceContext, PolicyEngine),
     headers: HeaderMap,
     Path(raw_id): Path<String>,
     Json(payload): Json<UpdateHostShellApprovalRequest>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Admin)?;
     let node_id: NodeId = raw_id.parse()?;
+    policy
+        .require_node_lookup(
+            &state,
+            Capability::HostShellPty,
+            node_id,
+            WorkspaceRole::Admin,
+        )
+        .await?;
     let node_target = node_id.to_string();
 
     if let Some(ref reason) = payload.reason {
@@ -354,6 +362,27 @@ pub async fn reconcile_active_ws_after_lag(state: &AppState) -> Result<(), AppEr
         for (ws_id, uid) in ws_user_pairs {
             if !superadmins.contains(&uid.as_uuid()) && !member_pairs.contains(&(ws_id, uid)) {
                 state.active_ws.cancel_user_workspace(ws_id, uid);
+            }
+        }
+
+        for entry in &entries {
+            if let Some((ref scope, api_key_max_role)) = entry.policy_scope {
+                let is_sa = superadmins.contains(&entry.user_id.as_uuid());
+                let still_allowed = crate::ws_registry::check_ws_policy_scope(
+                    &state.pool,
+                    entry.workspace_id,
+                    entry.user_id,
+                    is_sa,
+                    scope,
+                    api_key_max_role,
+                )
+                .await
+                .unwrap_or(false);
+                if !still_allowed {
+                    state
+                        .active_ws
+                        .cancel_stream_force(entry.workspace_id, entry.stream_id);
+                }
             }
         }
     }

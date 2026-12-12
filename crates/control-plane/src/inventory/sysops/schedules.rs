@@ -5,8 +5,8 @@ use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::response::IntoResponse;
 use common::{
-    AgentCommand, AgentResponse, DeleteManagedCronJobRequest, ErrorCode, InStreamRedactor,
-    ListHostSchedulesRequest, NodeId, UpsertManagedCronJobRequest, sha256_hex,
+    AgentCommand, AgentResponse, Capability, DeleteManagedCronJobRequest, ErrorCode,
+    InStreamRedactor, ListHostSchedulesRequest, NodeId, UpsertManagedCronJobRequest, sha256_hex,
     validate_managed_cron_slug,
 };
 use serde::Deserialize;
@@ -22,8 +22,8 @@ use crate::workloads::docker_exec::unexpected_resp_err;
 use crate::workloads::rbac_scope::RequestAuditCtx;
 
 use super::{
-    AuditContextOwned, authorize_sysops_mutation, load_node_hostname, map_sysops_agent_err,
-    record_sysops_audit,
+    AuditContextOwned, authorize_sysops_mutation, load_authorized_sysops_node,
+    map_sysops_agent_err, record_sysops_audit,
 };
 
 const fn default_true() -> bool {
@@ -49,9 +49,17 @@ pub async fn list_host_schedules(
     ctx: RequestAuditCtx,
     Path(raw_id): Path<String>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Viewer)?;
+    ctx.policy
+        .require_any_scope(Capability::SysopsRead, WorkspaceRole::Viewer)?;
     let node_id: NodeId = raw_id.parse()?;
-    let _ = load_node_hostname(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
+    let _ = load_authorized_sysops_node(
+        &state,
+        &ctx.policy,
+        node_id,
+        Capability::SysopsRead,
+        WorkspaceRole::Viewer,
+    )
+    .await?;
 
     let cmd = AgentCommand::ListHostSchedules(ListHostSchedulesRequest {});
     let resp = state
@@ -79,8 +87,17 @@ pub async fn upsert_managed_cron(
     Path((raw_id, slug)): Path<(String, String)>,
     payload: Result<Json<UpsertCronHttpRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_any_scope(Capability::SysopsWrite, WorkspaceRole::Admin)?;
     let node_id: NodeId = raw_id.parse()?;
+    let _ = load_authorized_sysops_node(
+        &state,
+        &ctx.policy,
+        node_id,
+        Capability::SysopsWrite,
+        WorkspaceRole::Admin,
+    )
+    .await?;
     validate_managed_cron_slug(&slug)?;
     let body = map_json_rejection(payload)?;
 
@@ -208,8 +225,17 @@ pub async fn delete_managed_cron(
     ctx: RequestAuditCtx,
     Path((raw_id, slug)): Path<(String, String)>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_any_scope(Capability::SysopsWrite, WorkspaceRole::Admin)?;
     let node_id: NodeId = raw_id.parse()?;
+    let _ = load_authorized_sysops_node(
+        &state,
+        &ctx.policy,
+        node_id,
+        Capability::SysopsWrite,
+        WorkspaceRole::Admin,
+    )
+    .await?;
     validate_managed_cron_slug(&slug)?;
 
     let rpc_req = DeleteManagedCronJobRequest { slug: slug.clone() };

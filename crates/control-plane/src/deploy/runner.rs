@@ -7,7 +7,8 @@ use std::net::IpAddr;
 use std::time::Instant;
 
 use common::{
-    DeployBuildKind, DeployTriggerKind, ErrorCode, StreamOutputChunk, UserId, WorkspaceId,
+    Capability, DeployBuildKind, DeployTriggerKind, ErrorCode, StreamOutputChunk, UserId,
+    WorkspaceId,
 };
 use serde_json::json;
 use sqlx::{PgPool, Row};
@@ -17,12 +18,12 @@ use zeroize::Zeroizing;
 
 use crate::AppState;
 use crate::approvals::{ACTION_DEPLOY_APP_ROLLBACK, ACTION_DEPLOY_APP_TRIGGER};
-use crate::auth::WorkspaceRole;
+use crate::auth::{PolicyEngine, WorkspaceRole};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::ephemeral::{release_lease_async, try_acquire_lease_async};
 use crate::error::AppError;
 use crate::inventory::stream_bridge::{JobStreamHandle, JobStreamKind};
-use crate::workloads::rbac_scope::{MemberRbacScope, RequestAuditCtx};
+use crate::workloads::rbac_scope::RequestAuditCtx;
 
 use super::executor::{
     MAX_RELEASE_ERROR_BYTES, TerminalDeployOutcome, execute_agent_deploy_release,
@@ -62,7 +63,7 @@ pub(crate) enum DeployGovContext<'a> {
 
 pub(crate) struct EnqueueDeployParams<'a> {
     pub app: DeployAppDto,
-    pub scope: MemberRbacScope,
+    pub policy: PolicyEngine,
     pub actor_user_id: UserId,
     pub request_id: Option<Uuid>,
     pub ip_addr: Option<IpAddr>,
@@ -79,7 +80,7 @@ pub(crate) struct EnqueueDeployParams<'a> {
 pub(crate) struct DeployReleaseJob {
     pub state: AppState,
     pub app: DeployAppDto,
-    pub scope: MemberRbacScope,
+    pub policy: PolicyEngine,
     pub actor_user_id: UserId,
     pub request_id: Option<Uuid>,
     pub ip_addr: Option<IpAddr>,
@@ -257,12 +258,21 @@ pub(crate) async fn enqueue_and_spawn_deploy(
     };
 
     let mut tx = begin_workspace_tx(&state.pool, ws_id).await?;
-    let locked_app = load_deploy_app_for_update_in_tx(&mut tx, ws_id, app_id).await?;
+    let (locked_app, locked_eff_cluster) =
+        load_deploy_app_for_update_in_tx(&mut tx, ws_id, app_id).await?;
 
     let (used_totp, approval_audit, effective_mode) = match params.gov {
         DeployGovContext::Trigger { ctx } => {
             if locked_app.is_privileged_config() {
-                ctx.ws.require(WorkspaceRole::Admin)?;
+                ctx.policy.require_deploy_app(
+                    Capability::DeployTrigger,
+                    app_id,
+                    locked_app.node_id,
+                    locked_eff_cluster,
+                    locked_app.k8s_namespace.as_deref(),
+                    WorkspaceRole::Admin,
+                )?;
+                ctx.policy.require_workspace_admin()?;
             }
             if locked_app.is_privileged_config() || locked_app.require_approval {
                 let pinned = match &params.mode {
@@ -295,7 +305,15 @@ pub(crate) async fn enqueue_and_spawn_deploy(
             target_release_id,
         } => {
             if locked_app.is_privileged_config() {
-                ctx.ws.require(WorkspaceRole::Admin)?;
+                ctx.policy.require_deploy_app(
+                    Capability::DeployTrigger,
+                    app_id,
+                    locked_app.node_id,
+                    locked_eff_cluster,
+                    locked_app.k8s_namespace.as_deref(),
+                    WorkspaceRole::Admin,
+                )?;
+                ctx.policy.require_workspace_admin()?;
             }
             let target_row = sqlx::query(
                 "SELECT status, commit_sha, image_tag FROM deploy_releases \
@@ -378,8 +396,8 @@ pub(crate) async fn enqueue_and_spawn_deploy(
                     "privileged or approval-gated deploy app cannot execute unauthenticated webhook directly",
                 ));
             }
-            let (live_auth, _live_role) =
-                verify_active_deploy_creator_in_tx(&mut tx, ws_id, locked_app.created_by, false)
+            let (live_auth, _live_policy) =
+                verify_active_deploy_creator_in_tx(&mut tx, ws_id, &locked_app, locked_eff_cluster)
                     .await?;
             if live_auth.user_id != params.actor_user_id {
                 return Err(AppError::new(
@@ -484,7 +502,7 @@ pub(crate) async fn enqueue_and_spawn_deploy(
         DeployReleaseJob {
             state: state.clone(),
             app: locked_app,
-            scope: params.scope,
+            policy: params.policy,
             actor_user_id: params.actor_user_id,
             request_id: params.request_id,
             ip_addr: params.ip_addr,

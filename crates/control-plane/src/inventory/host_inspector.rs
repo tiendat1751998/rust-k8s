@@ -4,9 +4,9 @@ use axum::extract::rejection::QueryRejection;
 use axum::extract::{Path, Query, State};
 use axum::response::IntoResponse;
 use common::{
-    AgentCommand, AgentResponse, DEFAULT_HOST_TELEMETRY_PROCESS_LIMIT, DEFAULT_SYSTEMD_UNITS_LIMIT,
-    ErrorCode, InStreamRedactor, InspectHostDeepTelemetryRequest, ListSystemdUnitsRequest, NodeId,
-    WorkspaceId,
+    AgentCommand, AgentResponse, Capability, DEFAULT_HOST_TELEMETRY_PROCESS_LIMIT,
+    DEFAULT_SYSTEMD_UNITS_LIMIT, ErrorCode, InStreamRedactor, InspectHostDeepTelemetryRequest,
+    ListSystemdUnitsRequest, NodeId, WorkspaceId,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -89,8 +89,15 @@ pub async fn get_host_deep_telemetry(
     Path(raw_id): Path<String>,
     query_res: Result<Query<DeepTelemetryQuery>, QueryRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Viewer)?;
     let node_id: NodeId = raw_id.parse()?;
+    ctx.policy
+        .require_node_lookup(
+            &state,
+            Capability::HostsRead,
+            node_id,
+            WorkspaceRole::Viewer,
+        )
+        .await?;
     let Query(query) = query_res.map_err(|rej| {
         AppError::new(
             ErrorCode::InvalidInput,
@@ -155,8 +162,15 @@ pub async fn list_host_systemd_units(
     Path(raw_id): Path<String>,
     query_res: Result<Query<ListSystemdUnitsQuery>, QueryRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Viewer)?;
     let node_id: NodeId = raw_id.parse()?;
+    ctx.policy
+        .require_node_lookup(
+            &state,
+            Capability::HostsRead,
+            node_id,
+            WorkspaceRole::Viewer,
+        )
+        .await?;
     let Query(query) = query_res.map_err(|rej| {
         AppError::new(
             ErrorCode::InvalidInput,

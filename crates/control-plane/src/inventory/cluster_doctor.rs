@@ -13,7 +13,9 @@ use common::k8s_rescue::{
     InspectK8sNodeHealthRequest, K8sCertHealthStatus, K8sFindingCode, K8sFindingSeverity,
     K8sNodeHealthSnapshot, K8sRemediationAction,
 };
-use common::{AgentCommand, AgentResponse, ClusterId, ErrorCode, InStreamRedactor, NodeId};
+use common::{
+    AgentCommand, AgentResponse, Capability, ClusterId, ErrorCode, InStreamRedactor, NodeId,
+};
 use http::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -23,6 +25,7 @@ use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use crate::AppState;
+use crate::auth::policy::{PolicyEngine, PolicyResource};
 use crate::auth::rbac::WorkspaceRole;
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
@@ -31,7 +34,7 @@ use crate::workloads::docker::DEFAULT_RPC_TIMEOUT;
 use crate::workloads::docker_exec::{map_agent_err, unexpected_resp_err};
 use crate::workloads::k8s::resolve_workspace_k8s_client_pg;
 use crate::workloads::k8s_client::K8S_RPC_TIMEOUT;
-use crate::workloads::rbac_scope::{MemberRbacScope, RequestAuditCtx, load_member_rbac_scope};
+use crate::workloads::rbac_scope::RequestAuditCtx;
 
 pub const MAX_CLUSTER_DOCTOR_NODES: usize = 32;
 const CLUSTER_DOCTOR_CONCURRENCY: usize = 8;
@@ -156,7 +159,10 @@ pub async fn run_cluster_doctor(
     ctx: RequestAuditCtx,
     raw_body: Bytes,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Viewer)?;
+    ctx.policy.require_any_of_scopes(&[
+        (Capability::K8sRead, WorkspaceRole::Viewer),
+        (Capability::SysopsRead, WorkspaceRole::Viewer),
+    ])?;
     let req: ClusterDoctorRequest =
         if raw_body.is_empty() || raw_body.iter().all(|b| b.is_ascii_whitespace()) {
             ClusterDoctorRequest::default()
@@ -169,11 +175,40 @@ pub async fn run_cluster_doctor(
             })?
         };
 
-    let scope = load_member_rbac_scope(&state, ctx.ws.workspace_id, &ctx.auth).await?;
-    scope.check_explicit_cluster(req.cluster_id)?;
+    if let Some(cid) = req.cluster_id {
+        let cluster_target = PolicyResource::Cluster {
+            cluster_id: Some(cid),
+            namespace: None,
+        };
+        if !ctx
+            .policy
+            .allows(Capability::K8sRead, cluster_target, WorkspaceRole::Viewer)
+            && !ctx.policy.allows(
+                Capability::SysopsRead,
+                cluster_target,
+                WorkspaceRole::Viewer,
+            )
+        {
+            return Err(AppError::new(
+                ErrorCode::Forbidden,
+                "cluster is outside caller IAM policy scope",
+            ));
+        }
+    }
 
-    let (targets, resolved_cluster_id) =
-        load_doctor_targets_and_cluster(&state, ctx.ws.workspace_id, &req, &scope).await?;
+    let (mut targets, resolved_cluster_id) =
+        load_doctor_targets_and_cluster(&state, ctx.ws.workspace_id, &req, &ctx.policy).await?;
+    targets.retain(|t| {
+        let target = PolicyResource::Node {
+            node_id: t.node_id,
+            cluster_id: t.cluster_id,
+        };
+        ctx.policy
+            .allows(Capability::K8sRead, target, WorkspaceRole::Viewer)
+            || ctx
+                .policy
+                .allows(Capability::SysopsRead, target, WorkspaceRole::Viewer)
+    });
 
     let sem = Arc::new(Semaphore::new(CLUSTER_DOCTOR_CONCURRENCY));
     let mut join_set: JoinSet<(usize, ClusterDoctorNodeReport)> = JoinSet::new();
@@ -253,12 +288,20 @@ pub async fn run_cluster_doctor(
         });
     }
 
-    let enriched_cluster_id = resolved_cluster_id.filter(|cid| scope.check_cluster(*cid).is_ok());
-    let allowed_namespaces = scope.allowed_namespaces.as_deref();
+    let enriched_cluster_id = resolved_cluster_id.filter(|cid| {
+        ctx.policy.allows(
+            Capability::K8sRead,
+            PolicyResource::Cluster {
+                cluster_id: Some(*cid),
+                namespace: None,
+            },
+            WorkspaceRole::Viewer,
+        )
+    });
     let api_plane_fut = async {
         match enriched_cluster_id {
             Some(cid) => {
-                Some(enrich_api_plane(&state, ctx.ws.workspace_id, cid, allowed_namespaces).await)
+                Some(enrich_api_plane(&state, ctx.ws.workspace_id, cid, &ctx.policy).await)
             }
             None => None,
         }
@@ -330,7 +373,7 @@ async fn load_doctor_targets_and_cluster(
     state: &AppState,
     workspace_id: common::WorkspaceId,
     req: &ClusterDoctorRequest,
-    scope: &MemberRbacScope,
+    policy: &PolicyEngine,
 ) -> Result<(Vec<TargetNodeRow>, Option<ClusterId>), AppError> {
     let mut tx = begin_workspace_tx(&state.pool, workspace_id).await?;
 
@@ -387,18 +430,19 @@ async fn load_doctor_targets_and_cluster(
             .into_iter()
             .map(map_target_row)
             .collect::<Result<Vec<_>, _>>()?;
-        if let Some(ref allowed_cids) = scope.allowed_cluster_ids {
-            for t in &mapped {
-                let authorized = t
-                    .cluster_id
-                    .is_some_and(|cid| allowed_cids.contains(&cid.as_uuid()));
-                if !authorized {
-                    tx.rollback().await?;
-                    return Err(AppError::new(
-                        ErrorCode::Forbidden,
-                        "node is outside member allowed_cluster_ids scope",
-                    ));
-                }
+        for t in &mapped {
+            let target = PolicyResource::Node {
+                node_id: t.node_id,
+                cluster_id: t.cluster_id,
+            };
+            if !policy.allows(Capability::K8sRead, target, WorkspaceRole::Viewer)
+                && !policy.allows(Capability::SysopsRead, target, WorkspaceRole::Viewer)
+            {
+                tx.rollback().await?;
+                return Err(AppError::new(
+                    ErrorCode::Forbidden,
+                    "node is outside caller IAM policy scope",
+                ));
             }
         }
         mapped
@@ -414,7 +458,10 @@ async fn load_doctor_targets_and_cluster(
         .fetch_all(&mut *tx)
         .await?;
 
-        let rows = if bound_rows.is_empty() && scope.allowed_cluster_ids.is_none() {
+        let rows = if bound_rows.is_empty()
+            && !policy.is_custom_policy_only()
+            && policy.allowed_cluster_ids().is_none()
+        {
             sqlx::query(
                 "SELECT id, hostname, cluster_id FROM nodes \
                  WHERE workspace_id = $1 AND runtime_kind = 'kubernetes' \
@@ -427,20 +474,6 @@ async fn load_doctor_targets_and_cluster(
         } else {
             bound_rows
         };
-        rows.into_iter()
-            .map(map_target_row)
-            .collect::<Result<Vec<_>, _>>()?
-    } else if let Some(ref allowed_cids) = scope.allowed_cluster_ids {
-        let rows = sqlx::query(
-            "SELECT id, hostname, cluster_id FROM nodes \
-             WHERE workspace_id = $1 AND runtime_kind = 'kubernetes' AND cluster_id = ANY($2) \
-             ORDER BY hostname ASC, id ASC LIMIT $3",
-        )
-        .bind(workspace_id.as_uuid())
-        .bind(allowed_cids.as_slice())
-        .bind(MAX_CLUSTER_DOCTOR_NODES as i64)
-        .fetch_all(&mut *tx)
-        .await?;
         rows.into_iter()
             .map(map_target_row)
             .collect::<Result<Vec<_>, _>>()?
@@ -464,25 +497,28 @@ async fn load_doctor_targets_and_cluster(
         .or_else(|| targets.iter().find_map(|t| t.cluster_id))
     {
         Some(cid) => Some(cid),
-        None => match scope.allowed_cluster_ids {
-            Some(ref allowed_cids) => sqlx::query_scalar::<_, Uuid>(
-                "SELECT id FROM clusters WHERE workspace_id = $1 AND kind = 'kubernetes' AND id = ANY($2) \
-                 ORDER BY (status = 'healthy') DESC, created_at ASC LIMIT 1",
-            )
-            .bind(workspace_id.as_uuid())
-            .bind(allowed_cids.as_slice())
-            .fetch_optional(&mut *tx)
-            .await?
-            .map(ClusterId::from_uuid),
-            None => sqlx::query_scalar::<_, Uuid>(
+        None => {
+            let candidate_ids: Vec<Uuid> = sqlx::query_scalar(
                 "SELECT id FROM clusters WHERE workspace_id = $1 AND kind = 'kubernetes' \
-                 ORDER BY (status = 'healthy') DESC, created_at ASC LIMIT 1",
+                 ORDER BY (status = 'healthy') DESC, created_at ASC LIMIT 32",
             )
             .bind(workspace_id.as_uuid())
-            .fetch_optional(&mut *tx)
-            .await?
-            .map(ClusterId::from_uuid),
-        },
+            .fetch_all(&mut *tx)
+            .await?;
+            candidate_ids
+                .into_iter()
+                .map(ClusterId::from_uuid)
+                .find(|cid| {
+                    policy.allows(
+                        Capability::K8sRead,
+                        PolicyResource::Cluster {
+                            cluster_id: Some(*cid),
+                            namespace: None,
+                        },
+                        WorkspaceRole::Viewer,
+                    )
+                })
+        }
     };
 
     tx.commit().await?;
@@ -504,7 +540,7 @@ async fn enrich_api_plane(
     state: &AppState,
     workspace_id: common::WorkspaceId,
     cluster_id: ClusterId,
-    allowed_namespaces: Option<&[String]>,
+    policy: &PolicyEngine,
 ) -> ClusterApiPlaneSummary {
     let client = match resolve_workspace_k8s_client_pg(state, workspace_id, Some(cluster_id)).await
     {
@@ -576,17 +612,23 @@ async fn enrich_api_plane(
         }
     };
 
-    let not_ready_nodes = if allowed_namespaces.is_some() {
-        Vec::new()
-    } else {
+    let not_ready_nodes = if policy.allows(
+        Capability::K8sRead,
+        PolicyResource::K8sClusterScoped {
+            cluster_id: Some(cluster_id),
+        },
+        WorkspaceRole::Viewer,
+    ) {
         extract_not_ready_nodes(&nodes_val)
+    } else {
+        Vec::new()
     };
     let unhealthy_pods = match pods_res {
-        Ok((st, val)) if st.is_success() => extract_unhealthy_pods(&val, allowed_namespaces),
+        Ok((st, val)) if st.is_success() => extract_unhealthy_pods(&val, cluster_id, policy),
         _ => Vec::new(),
     };
     let warning_events = match events_res {
-        Ok((st, val)) if st.is_success() => extract_warning_events(&val, allowed_namespaces),
+        Ok((st, val)) if st.is_success() => extract_warning_events(&val, cluster_id, policy),
         _ => Vec::new(),
     };
 
@@ -629,21 +671,31 @@ fn extract_not_ready_nodes(nodes_val: &Value) -> Vec<String> {
     out
 }
 
-fn namespace_allowed(raw_ns: Option<&str>, allowed_namespaces: Option<&[String]>) -> bool {
-    match allowed_namespaces {
-        None => true,
-        Some(allowed) => raw_ns.is_some_and(|ns| allowed.iter().any(|a| a == ns)),
-    }
+fn namespace_allowed(raw_ns: Option<&str>, cluster_id: ClusterId, policy: &PolicyEngine) -> bool {
+    raw_ns.is_some_and(|ns| {
+        policy.allows(
+            Capability::K8sRead,
+            PolicyResource::Cluster {
+                cluster_id: Some(cluster_id),
+                namespace: Some(ns),
+            },
+            WorkspaceRole::Viewer,
+        )
+    })
 }
 
-fn extract_unhealthy_pods(pods_val: &Value, allowed_namespaces: Option<&[String]>) -> Vec<String> {
+fn extract_unhealthy_pods(
+    pods_val: &Value,
+    cluster_id: ClusterId,
+    policy: &PolicyEngine,
+) -> Vec<String> {
     let mut out = Vec::new();
     let Some(items) = pods_val.get("items").and_then(Value::as_array) else {
         return out;
     };
     for pod in items {
         let raw_ns = pod.pointer("/metadata/namespace").and_then(Value::as_str);
-        if !namespace_allowed(raw_ns, allowed_namespaces) {
+        if !namespace_allowed(raw_ns, cluster_id, policy) {
             continue;
         }
         let phase = pod
@@ -677,7 +729,8 @@ fn extract_unhealthy_pods(pods_val: &Value, allowed_namespaces: Option<&[String]
 
 fn extract_warning_events(
     events_val: &Value,
-    allowed_namespaces: Option<&[String]>,
+    cluster_id: ClusterId,
+    policy: &PolicyEngine,
 ) -> Vec<String> {
     let mut out = Vec::new();
     let Some(items) = events_val.get("items").and_then(Value::as_array) else {
@@ -685,7 +738,7 @@ fn extract_warning_events(
     };
     for ev in items {
         let raw_ns = ev.pointer("/metadata/namespace").and_then(Value::as_str);
-        if !namespace_allowed(raw_ns, allowed_namespaces) {
+        if !namespace_allowed(raw_ns, cluster_id, policy) {
             continue;
         }
         let is_warning = ev

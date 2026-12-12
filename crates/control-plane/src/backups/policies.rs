@@ -2,13 +2,13 @@
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD as B64_URL};
 use chrono::{DateTime, Datelike, Duration, Timelike, Utc};
 use common::{
-    BackupDestKind, BackupDriver, BackupDriverOptions, BackupJobPhase, BackupRunId,
+    BackupDestKind, BackupDriver, BackupDriverOptions, BackupJobPhase, BackupRunId, Capability,
     DEFAULT_BACKUP_TIMEOUT_SECS, DomainError, ErrorCode, MAX_BACKUP_BWLIMIT_KBPS,
     MAX_BACKUP_TIMEOUT_SECS, MIN_BACKUP_BWLIMIT_KBPS, MIN_BACKUP_TIMEOUT_SECS, NodeId, PageCursor,
     PolicyId, RetentionPolicySpec, SecretRefName, WorkspaceId, clamp_limit,
@@ -25,6 +25,7 @@ use crate::approvals::{
     ACTION_BACKUP_POLICY_DELETE, canonical_payload_sha256,
     consume_four_eyes_defer_audit_in_tx_with_governance,
 };
+use crate::auth::policy::PolicyEngine;
 use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
 use crate::backups::runs::dispatch_backup_policy;
@@ -36,6 +37,7 @@ use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
 use crate::http::middleware::RequestId;
 use crate::http::{ok_json, paginated_json};
+use crate::workloads::rbac_scope::RequestAuditCtx;
 
 async fn ensure_node_in_workspace(
     tx: &mut sqlx::Transaction<'_, Postgres>,
@@ -65,9 +67,10 @@ pub async fn list_policies(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Query(query): Query<ListPoliciesQuery>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
+    policy.require_workspace(Capability::BackupsRead, WorkspaceRole::Viewer)?;
     let limit = clamp_limit(query.limit)?;
     let cursor = match query.cursor.as_deref() {
         Some(raw) => {
@@ -139,9 +142,10 @@ pub async fn get_policy(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Path(policy_id): Path<PolicyId>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
+    policy.require_workspace(Capability::BackupsRead, WorkspaceRole::Viewer)?;
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     let query =
         format!("SELECT {POLICY_COLUMNS} FROM backup_policies WHERE id = $1 AND workspace_id = $2");
@@ -162,10 +166,11 @@ pub async fn create_policy(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     ClientIp(ip_addr): ClientIp,
     Json(req): Json<CreateBackupPolicyRequest>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Admin)?;
+    policy.require_workspace(Capability::BackupsWrite, WorkspaceRole::Admin)?;
     let valid = validate_create_policy_request(&req)?;
 
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
@@ -243,18 +248,23 @@ pub async fn create_policy(
     Ok((StatusCode::CREATED, ok_json(&req_id, dto)))
 }
 
-/// `PUT /api/v1/backups/policies/{id}` (`admin`).
-#[tracing::instrument(skip(state, req), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id, policy_id = %policy_id))]
+/// `PUT /api/v1/backups/policies/{id}` (`backups:write` / `admin`).
+#[tracing::instrument(skip(state, ctx, req), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id, policy_id = %policy_id))]
 pub async fn update_policy(
     State(state): State<AppState>,
-    req_id: RequestId,
-    auth: AuthUser,
-    ws: WorkspaceContext,
-    ClientIp(ip_addr): ClientIp,
+    ctx: RequestAuditCtx,
     Path(policy_id): Path<PolicyId>,
     Json(req): Json<UpdateBackupPolicyRequest>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Admin)?;
+    let RequestAuditCtx {
+        req_id,
+        ip_addr,
+        auth,
+        ws,
+        policy,
+        ..
+    } = ctx;
+    policy.require_workspace(Capability::BackupsWrite, WorkspaceRole::Admin)?;
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     let fetch_sql = format!(
         "SELECT {POLICY_COLUMNS} FROM backup_policies WHERE id = $1 AND workspace_id = $2 FOR UPDATE"
@@ -375,18 +385,22 @@ pub async fn update_policy(
     Ok(ok_json(&req_id, updated))
 }
 
-/// `DELETE /api/v1/backups/policies/{id}` (`admin` + `StepUpVerified` + optional 4-Eyes).
-#[tracing::instrument(skip(state, headers), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id, policy_id = %policy_id))]
+/// `DELETE /api/v1/backups/policies/{id}` (`backups:write` / `admin` + `StepUpVerified` + optional 4-Eyes).
+#[tracing::instrument(skip(state, ctx), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id, policy_id = %policy_id))]
 pub async fn delete_policy(
     State(state): State<AppState>,
-    req_id: RequestId,
-    auth: AuthUser,
-    ws: WorkspaceContext,
-    ClientIp(ip_addr): ClientIp,
-    headers: HeaderMap,
+    ctx: RequestAuditCtx,
     Path(policy_id): Path<PolicyId>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Admin)?;
+    let RequestAuditCtx {
+        req_id,
+        ip_addr,
+        auth,
+        ws,
+        policy,
+        headers,
+    } = ctx;
+    policy.require_workspace(Capability::BackupsWrite, WorkspaceRole::Admin)?;
     let policy_target = policy_id.to_string();
     let peeked = StepUpVerified::peek_with_governance(
         &state,
@@ -518,10 +532,11 @@ pub async fn trigger_policy(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     ClientIp(ip_addr): ClientIp,
     Path(policy_id): Path<PolicyId>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Operator)?;
+    policy.require_workspace(Capability::BackupsWrite, WorkspaceRole::Operator)?;
     let run = dispatch_backup_policy(
         &state,
         ws.workspace_id,

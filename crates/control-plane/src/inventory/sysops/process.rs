@@ -5,8 +5,8 @@ use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::response::IntoResponse;
 use common::{
-    AgentCommand, AgentResponse, ErrorCode, HostProcessSignal, InStreamRedactor, NodeId,
-    SignalHostProcessRequest,
+    AgentCommand, AgentResponse, Capability, ErrorCode, HostProcessSignal, InStreamRedactor,
+    NodeId, SignalHostProcessRequest,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -21,7 +21,8 @@ use crate::workloads::docker_exec::unexpected_resp_err;
 use crate::workloads::rbac_scope::RequestAuditCtx;
 
 use super::{
-    AuditContextOwned, authorize_sysops_mutation, map_sysops_agent_err, record_sysops_audit,
+    AuditContextOwned, authorize_sysops_mutation, load_authorized_sysops_node,
+    map_sysops_agent_err, record_sysops_audit,
 };
 
 #[derive(Debug, Deserialize)]
@@ -48,8 +49,17 @@ pub async fn signal_host_process(
     Path((raw_id, raw_pid)): Path<(String, String)>,
     payload: Result<Json<SignalProcessHttpRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_any_scope(Capability::SysopsWrite, WorkspaceRole::Admin)?;
     let node_id: NodeId = raw_id.parse()?;
+    let _ = load_authorized_sysops_node(
+        &state,
+        &ctx.policy,
+        node_id,
+        Capability::SysopsWrite,
+        WorkspaceRole::Admin,
+    )
+    .await?;
     let pid = parse_pid_param(&raw_pid)?;
     let body = map_json_rejection(payload)?;
 

@@ -8,7 +8,7 @@ use axum::extract::rejection::JsonRejection;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
 use chrono::{DateTime, Utc};
-use common::{ClusterId, ErrorCode, NodeId, WorkspaceId};
+use common::{Capability, ClusterId, ErrorCode, NodeId, WorkspaceId};
 use rand::RngCore;
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
@@ -212,7 +212,8 @@ pub async fn issue_agent_token(
     ctx: RequestAuditCtx,
     payload_res: Result<Json<IssueAgentTokenRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_workspace(Capability::HostsWrite, WorkspaceRole::Admin)?;
     if ctx.auth.session_id.is_none() {
         return Err(AppError::new(
             ErrorCode::Forbidden,

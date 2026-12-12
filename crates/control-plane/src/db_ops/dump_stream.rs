@@ -19,8 +19,8 @@ use axum::response::Response;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use common::{
-    AgentCommand, DbConnectionCredentials, DbDumpDestination, DbDumpPrepareRequest, DbEngine,
-    DbTargetSpec, ErrorCode, MAX_STREAM_DB_DUMP_BYTES, NodeId, StreamOutputChunk,
+    AgentCommand, Capability, DbConnectionCredentials, DbDumpDestination, DbDumpPrepareRequest,
+    DbEngine, DbTargetSpec, ErrorCode, MAX_STREAM_DB_DUMP_BYTES, NodeId, StreamOutputChunk,
 };
 use futures_util::stream;
 use serde::Deserialize;
@@ -158,7 +158,8 @@ pub async fn stream_pg_dump(
     Path(raw_id): Path<String>,
     payload: Result<Json<HostDbStreamDumpRequest>, JsonRejection>,
 ) -> Result<Response, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_any_scope(Capability::PostgresWrite, WorkspaceRole::Admin)?;
     let node_id: NodeId = raw_id.parse()?;
     let req = map_json_rejection(payload)?;
     let (target, credentials) = resolve_host_db_target_and_creds(
@@ -166,6 +167,8 @@ pub async fn stream_pg_dump(
         &ctx,
         node_id,
         DbEngine::Postgres,
+        Capability::PostgresWrite,
+        WorkspaceRole::Admin,
         req.connection_id,
         req.target,
         req.credentials,

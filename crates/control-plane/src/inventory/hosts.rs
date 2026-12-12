@@ -1,11 +1,11 @@
 //! Connected agent telemetry & workspace-scoped host inventory CRUD handlers (`/api/v1/agents`, `/api/v1/hosts*`).
 
 use axum::extract::{Path, Query, State};
-use axum::http::HeaderMap;
 use axum::response::IntoResponse;
 use chrono::{DateTime, Utc};
 use common::{
-    ClusterId, DomainError, ErrorCode, GovernanceMode, NodeId, PageCursor, WorkspaceId, clamp_limit,
+    Capability, ClusterId, DomainError, ErrorCode, GovernanceMode, NodeId, PageCursor, WorkspaceId,
+    clamp_limit,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{Postgres, QueryBuilder, Row};
@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::approvals::load_workspace_governance_mode_in_tx;
-use crate::auth::profile::ClientIp;
+use crate::auth::policy::{PolicyEngine, PolicyResource};
 use crate::auth::rbac::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
@@ -21,6 +21,7 @@ use crate::http::middleware::RequestId;
 use crate::http::{ok_json, paginated_json};
 use crate::inventory::node_state::LiveNodeTelemetry;
 use crate::inventory::{NodeStatus, RuntimeKind};
+use crate::workloads::rbac_scope::RequestAuditCtx;
 
 #[derive(Debug, Deserialize)]
 pub struct ListHostsQuery {
@@ -90,12 +91,25 @@ pub async fn list_connected_agents(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
-    let agents = state
+    policy.require_any_scope(Capability::HostsRead, WorkspaceRole::Viewer)?;
+    let mut agents = state
         .tunnel_hub
         .connected_agents_in_workspace(ws.workspace_id)
         .await?;
+    let node_ids: Vec<NodeId> = agents.iter().map(|a| a.node_id).collect();
+    let cluster_map = policy.lookup_node_clusters(&state, &node_ids).await?;
+    agents.retain(|a| {
+        policy.allows(
+            Capability::HostsRead,
+            PolicyResource::Node {
+                node_id: a.node_id,
+                cluster_id: cluster_map.get(&a.node_id).copied().flatten(),
+            },
+            WorkspaceRole::Viewer,
+        )
+    });
     Ok(ok_json(&req_id, agents))
 }
 
@@ -106,9 +120,10 @@ pub async fn list_hosts(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Query(query): Query<ListHostsQuery>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
+    policy.require_any_scope(Capability::HostsRead, WorkspaceRole::Viewer)?;
     let limit = clamp_limit(query.limit)?;
 
     let cursor = match query.cursor.as_deref() {
@@ -181,20 +196,31 @@ pub async fn list_hosts(
 
     let has_more = rows.len() > usize::from(limit);
     let mut items = Vec::with_capacity(rows.len().min(usize::from(limit)));
+    let mut last_cursor_row: Option<(String, Uuid)> = None;
     for row in rows.into_iter().take(usize::from(limit)) {
         let node_id = NodeId::from_uuid(row.try_get("id")?);
         let live = live_map.get(&node_id).copied();
-        items.push(map_host_row(&row, live, governance_mode)?);
+        let host = map_host_row(&row, live, governance_mode)?;
+        last_cursor_row = Some((host.hostname.clone(), host.id.as_uuid()));
+        if policy.allows(
+            Capability::HostsRead,
+            PolicyResource::Node {
+                node_id: host.id,
+                cluster_id: host.cluster_id,
+            },
+            WorkspaceRole::Viewer,
+        ) {
+            items.push(host);
+        }
     }
 
     let next_cursor = if has_more {
-        items
-            .last()
-            .map(|last| {
+        last_cursor_row
+            .map(|(hostname, id)| {
                 PageCursor {
                     ts: None,
-                    sort_key: Some(last.hostname.clone()),
-                    id: last.id.as_uuid(),
+                    sort_key: Some(hostname),
+                    id,
                 }
                 .encode()
             })
@@ -213,9 +239,10 @@ pub async fn get_host(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Path(raw_id): Path<String>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
+    policy.require_any_scope(Capability::HostsRead, WorkspaceRole::Viewer)?;
     let node_id: NodeId = raw_id.parse()?;
 
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
@@ -234,6 +261,7 @@ pub async fn get_host(
     tx.commit().await?;
 
     let Some(row) = row else {
+        policy.require_node(Capability::HostsRead, node_id, None, WorkspaceRole::Viewer)?;
         return Err(AppError::new(ErrorCode::NotFound, "host not found"));
     };
     let live = state
@@ -241,22 +269,39 @@ pub async fn get_host(
         .session_telemetry_in_workspace(ws.workspace_id, node_id)
         .await?;
     let host = map_host_row(&row, live, governance_mode)?;
+    policy.require_node(
+        Capability::HostsRead,
+        host.id,
+        host.cluster_id,
+        WorkspaceRole::Viewer,
+    )?;
     Ok(ok_json(&req_id, host))
 }
 
-/// `DELETE /api/v1/hosts/{id}` (`admin` + `30s` `StepUpVerified`) — Closes tunnel, deletes node, writes audit row.
-#[tracing::instrument(skip(state, headers), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id, host_id = %raw_id))]
+/// `DELETE /api/v1/hosts/{id}` (`hosts:write` / `admin` + `30s` `StepUpVerified`) — Closes tunnel, deletes node, writes audit row.
+#[tracing::instrument(skip(state, ctx), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id, host_id = %raw_id))]
 pub async fn delete_host(
     State(state): State<AppState>,
-    req_id: RequestId,
-    ClientIp(ip_addr): ClientIp,
-    auth: AuthUser,
-    ws: WorkspaceContext,
-    headers: HeaderMap,
+    ctx: RequestAuditCtx,
     Path(raw_id): Path<String>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Admin)?;
+    let RequestAuditCtx {
+        req_id,
+        ip_addr,
+        auth,
+        ws,
+        policy,
+        headers,
+    } = ctx;
     let node_id: NodeId = raw_id.parse()?;
+    policy
+        .require_node_lookup(
+            &state,
+            Capability::HostsWrite,
+            node_id,
+            WorkspaceRole::Admin,
+        )
+        .await?;
     let node_target = node_id.to_string();
     StepUpVerified::peek_with_governance(
         &state,

@@ -7,7 +7,7 @@ use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::response::IntoResponse;
 use common::{
-    AgentCommand, AgentResponse, DbConnectionCredentials, DbConnectionStatus, DbEngine,
+    AgentCommand, AgentResponse, Capability, DbConnectionCredentials, DbConnectionStatus, DbEngine,
     DbInspectRequest, DbQueryRequest, ErrorCode, WorkspaceId, validate_pg_readonly_sql,
     validate_redis_readonly_command,
 };
@@ -23,7 +23,6 @@ use crate::error::AppError;
 use crate::http::ok_json;
 use crate::workloads::rbac_scope::RequestAuditCtx;
 
-use super::connections::load_db_connection_for_member;
 use super::{
     DbQueryHttpRequest, LoadedDbConnection, db_conn_password_aad, db_status_as_str, scrub_db_text,
 };
@@ -93,8 +92,20 @@ pub async fn inspect_connection(
     ctx: RequestAuditCtx,
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Viewer)?;
-    let loaded = load_db_connection_for_member(&state, &ctx, id).await?;
+    ctx.policy.require_any_of_scopes(&[
+        (Capability::PostgresRead, WorkspaceRole::Viewer),
+        (Capability::RedisRead, WorkspaceRole::Viewer),
+    ])?;
+    let loaded = super::connections::load_authorized_db_connection(
+        &state,
+        &ctx,
+        id,
+        Capability::PostgresRead,
+        Capability::RedisRead,
+        false,
+        WorkspaceRole::Viewer,
+    )
+    .await?;
     let target = loaded.to_target_spec()?;
     let credentials = decrypt_connection_credentials(&state, &loaded).await?;
     let pw_ref = credentials.password.clone();
@@ -159,9 +170,21 @@ pub async fn query_connection(
     Path(id): Path<Uuid>,
     payload: Result<Json<DbQueryHttpRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Operator)?;
+    ctx.policy.require_any_of_scopes(&[
+        (Capability::PostgresRead, WorkspaceRole::Operator),
+        (Capability::RedisRead, WorkspaceRole::Operator),
+    ])?;
     let req = map_json_rejection(payload)?;
-    let loaded = load_db_connection_for_member(&state, &ctx, id).await?;
+    let loaded = super::connections::load_authorized_db_connection(
+        &state,
+        &ctx,
+        id,
+        Capability::PostgresRead,
+        Capability::RedisRead,
+        false,
+        WorkspaceRole::Operator,
+    )
+    .await?;
     let target = loaded.to_target_spec()?;
 
     let (cleaned_sql, redis_cmd, audit_summary) = match loaded.dto.db_engine {

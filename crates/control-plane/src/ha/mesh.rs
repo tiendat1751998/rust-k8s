@@ -1031,25 +1031,31 @@ async fn handle_terminate_ws_stream(
         ));
     }
 
-    let member_role: Option<String> = match sqlx::query_scalar(
-        "SELECT role FROM workspace_members WHERE workspace_id = $1 AND user_id = $2",
+    let superadmin_verified = req.is_superadmin && db_superadmin;
+    let actor_auth = crate::auth::AuthUser {
+        user_id: req.actor_user_id,
+        is_superadmin: superadmin_verified,
+        session_id: None,
+        token_session_id: None,
+    };
+    let policy = match crate::auth::policy::PolicyEngine::load_from_pool(
+        &state.pool,
+        verified.workspace_id,
+        &actor_auth,
+        None,
     )
-    .bind(verified.workspace_id.as_uuid())
-    .bind(req.actor_user_id.as_uuid())
-    .fetch_optional(&state.pool)
     .await
     {
-        Ok(r) => r,
-        Err(err) => return internal_error_response(err.into()),
+        Ok(p) => p,
+        Err(err) => return internal_error_response(err),
     };
-    let superadmin_verified = req.is_superadmin && db_superadmin;
-    if !superadmin_verified && member_role.is_none() {
-        return internal_error_response(AppError::new(
-            ErrorCode::Forbidden,
-            "actor is not a member of target workspace",
-        ));
-    }
-    let is_admin_or_superadmin = superadmin_verified || member_role.as_deref() == Some("admin");
+    let is_admin_or_superadmin = superadmin_verified
+        || policy.is_workspace_admin()
+        || policy.allows(
+            common::Capability::SettingsManage,
+            crate::auth::PolicyResource::Workspace,
+            crate::auth::WorkspaceRole::Admin,
+        );
 
     match state.active_ws.cancel_stream(
         verified.workspace_id,

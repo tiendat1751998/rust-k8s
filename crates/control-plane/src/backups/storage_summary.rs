@@ -3,11 +3,12 @@
 use axum::extract::State;
 use axum::response::IntoResponse;
 use chrono::{DateTime, Utc};
-use common::BackupDestKind;
+use common::{BackupDestKind, Capability};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 
 use crate::AppState;
+use crate::auth::policy::PolicyEngine;
 use crate::auth::rbac::{AuthUser, WorkspaceContext, WorkspaceRole};
 use crate::backups::parse_dest_kind;
 use crate::db::begin_workspace_tx;
@@ -44,8 +45,9 @@ pub async fn get_storage_summary(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
+    policy.require_workspace(Capability::BackupsRead, WorkspaceRole::Viewer)?;
 
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     let rows = sqlx::query(

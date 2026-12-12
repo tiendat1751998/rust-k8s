@@ -11,7 +11,7 @@ use axum::extract::{Path, State};
 use axum::response::IntoResponse;
 use chrono::{DateTime, Utc};
 use common::{
-    DeployBuildKind, DeployRuntimeEnvSecret, ErrorCode, GitDeployBuildRequest,
+    Capability, DeployBuildKind, DeployRuntimeEnvSecret, ErrorCode, GitDeployBuildRequest,
     MAX_DEPLOY_BUILD_ARGS, MAX_DEPLOY_ENV_VARS,
 };
 use secrecy::{ExposeSecret, SecretString};
@@ -224,8 +224,16 @@ pub async fn list_env_vars(
     ctx: RequestAuditCtx,
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Viewer)?;
-    let (_app, _scope) = load_deploy_app_for_member(&state, &ctx, id).await?;
+    ctx.policy
+        .require_any_scope(Capability::DeployRead, WorkspaceRole::Viewer)?;
+    let (_app, _) = load_deploy_app_for_member(
+        &state,
+        &ctx,
+        id,
+        Capability::DeployRead,
+        WorkspaceRole::Viewer,
+    )
+    .await?;
 
     let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
     let rows = sqlx::query(
@@ -269,16 +277,32 @@ pub async fn upsert_env_vars(
     Path(id): Path<Uuid>,
     payload: Result<Json<UpsertDeployEnvVarsRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Operator)?;
+    ctx.policy
+        .require_any_scope(Capability::DeployWrite, WorkspaceRole::Operator)?;
     let req = map_json_rejection(payload)?;
     if req.entries.is_empty() || req.entries.len() > MAX_DEPLOY_ENV_VARS {
         return Err(bad_in(format!(
             "entries must contain 1..={MAX_DEPLOY_ENV_VARS} variables"
         )));
     }
-    let (app, _) = load_deploy_app_for_member(&state, &ctx, id).await?;
+    let (app, eff_cluster) = load_deploy_app_for_member(
+        &state,
+        &ctx,
+        id,
+        Capability::DeployWrite,
+        WorkspaceRole::Operator,
+    )
+    .await?;
     if app.is_privileged_config() || app.require_approval {
-        ctx.ws.require(WorkspaceRole::Admin)?;
+        ctx.policy.require_deploy_app(
+            Capability::DeployWrite,
+            id,
+            app.node_id,
+            eff_cluster,
+            app.k8s_namespace.as_deref(),
+            WorkspaceRole::Admin,
+        )?;
+        ctx.policy.require_workspace_admin()?;
     }
 
     let target_binding = id.to_string();
@@ -385,9 +409,18 @@ pub async fn upsert_env_vars(
 
     // Write TX: lock parent deploy_apps FOR UPDATE, re-verify governance, apply batched UNNEST upserts.
     let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
-    let locked_app = load_deploy_app_for_update_in_tx(&mut tx, ctx.ws.workspace_id, id).await?;
+    let (locked_app, locked_eff_cluster) =
+        load_deploy_app_for_update_in_tx(&mut tx, ctx.ws.workspace_id, id).await?;
     if locked_app.is_privileged_config() || locked_app.require_approval {
-        ctx.ws.require(WorkspaceRole::Admin)?;
+        ctx.policy.require_deploy_app(
+            Capability::DeployWrite,
+            id,
+            locked_app.node_id,
+            locked_eff_cluster,
+            locked_app.k8s_namespace.as_deref(),
+            WorkspaceRole::Admin,
+        )?;
+        ctx.policy.require_workspace_admin()?;
     }
     let (used_totp, approval_audit) =
         if locked_app.is_privileged_config() || locked_app.require_approval {
@@ -557,10 +590,26 @@ pub async fn delete_env_var(
     ctx: RequestAuditCtx,
     Path((id, key)): Path<(Uuid, String)>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Operator)?;
-    let (app, _) = load_deploy_app_for_member(&state, &ctx, id).await?;
+    ctx.policy
+        .require_any_scope(Capability::DeployWrite, WorkspaceRole::Operator)?;
+    let (app, eff_cluster) = load_deploy_app_for_member(
+        &state,
+        &ctx,
+        id,
+        Capability::DeployWrite,
+        WorkspaceRole::Operator,
+    )
+    .await?;
     if app.is_privileged_config() || app.require_approval {
-        ctx.ws.require(WorkspaceRole::Admin)?;
+        ctx.policy.require_deploy_app(
+            Capability::DeployWrite,
+            id,
+            app.node_id,
+            eff_cluster,
+            app.k8s_namespace.as_deref(),
+            WorkspaceRole::Admin,
+        )?;
+        ctx.policy.require_workspace_admin()?;
     }
 
     let clean_key = key.trim().to_owned();
@@ -577,9 +626,18 @@ pub async fn delete_env_var(
     }
 
     let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
-    let locked_app = load_deploy_app_for_update_in_tx(&mut tx, ctx.ws.workspace_id, id).await?;
+    let (locked_app, locked_eff_cluster) =
+        load_deploy_app_for_update_in_tx(&mut tx, ctx.ws.workspace_id, id).await?;
     if locked_app.is_privileged_config() || locked_app.require_approval {
-        ctx.ws.require(WorkspaceRole::Admin)?;
+        ctx.policy.require_deploy_app(
+            Capability::DeployWrite,
+            id,
+            locked_app.node_id,
+            locked_eff_cluster,
+            locked_app.k8s_namespace.as_deref(),
+            WorkspaceRole::Admin,
+        )?;
+        ctx.policy.require_workspace_admin()?;
     }
     let (used_totp, approval_audit) =
         if locked_app.is_privileged_config() || locked_app.require_approval {

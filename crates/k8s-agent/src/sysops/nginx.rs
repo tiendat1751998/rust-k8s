@@ -28,7 +28,7 @@ use super::{
 use crate::config::SysOpsAgentConfig;
 use crate::config::sysops::{NGINX_RELOAD_STEP_TIMEOUT, NGINX_TEST_STEP_TIMEOUT};
 
-fn nginx_program(cfg: &SysOpsAgentConfig) -> &str {
+pub(super) fn nginx_program(cfg: &SysOpsAgentConfig) -> &str {
     #[cfg(any(test, feature = "test-support"))]
     if let Some(ref b) = cfg.bin_overrides.nginx_bin {
         return b.as_str();
@@ -37,7 +37,7 @@ fn nginx_program(cfg: &SysOpsAgentConfig) -> &str {
     "nginx"
 }
 
-fn systemctl_program(cfg: &SysOpsAgentConfig) -> &str {
+pub(super) fn systemctl_program(cfg: &SysOpsAgentConfig) -> &str {
     #[cfg(any(test, feature = "test-support"))]
     if let Some(ref b) = cfg.bin_overrides.systemctl_bin {
         return b.as_str();

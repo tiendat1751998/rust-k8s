@@ -13,7 +13,9 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::alerts::notifiers::{NotifierClient, build_incident_notifications};
+use crate::alerts::notifiers::{
+    NotifierClient, build_incident_escalation_notifications, build_incident_notifications,
+};
 use crate::alerts::{AlertOperator, MetricKind};
 use crate::db::begin_workspace_tx;
 use crate::error::AppError;
@@ -21,11 +23,13 @@ use crate::telemetry::{NodeWindowSample, query_node_window_at};
 use crate::{AlertSeverity, AppState, IncidentEventPayload, SystemEvent};
 
 const CYCLE_TIMEOUT: Duration = Duration::from_secs(12);
+const ESCALATION_CLAIM_LIMIT: i64 = 50;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct EvaluationSummary {
     pub workspaces_evaluated: usize,
     pub incidents_opened: usize,
+    pub incidents_escalated: usize,
     pub notifications_sent: usize,
     pub notifications_failed: usize,
 }
@@ -364,13 +368,6 @@ pub async fn evaluate_workspace_alerts_at(
     )
     .await?;
 
-    if candidates.is_empty() {
-        return Ok(EvaluationSummary {
-            workspaces_evaluated: 1,
-            ..Default::default()
-        });
-    }
-
     let mut events = Vec::new();
     let mut pending_notifications = Vec::new();
     let mut tx2 = begin_workspace_tx(&state.pool, workspace_id).await?;
@@ -425,7 +422,102 @@ pub async fn evaluate_workspace_alerts_at(
             ));
         }
     }
+
+    // Stage-2 Escalation: atomically claim due open unescalated incidents under
+    // `FOR UPDATE OF i SKIP LOCKED` inside the same short TX (always runs even when
+    // Stage-1 `candidates.is_empty()`), then commit BEFORE decrypting/dispatching I/O.
+    let escalated_rows = sqlx::query(
+        "WITH due AS ( \
+             SELECT i.id, r.escalation_after_mins, r.escalation_channels \
+             FROM incidents i \
+             INNER JOIN alert_rules r \
+                 ON r.id = i.rule_id \
+                AND r.workspace_id = i.workspace_id \
+             WHERE i.workspace_id = $1 \
+               AND i.status = 'open' \
+               AND i.escalated_at IS NULL \
+               AND r.enabled = true \
+               AND (r.silenced_until IS NULL OR r.silenced_until <= $2) \
+               AND r.escalation_after_mins IS NOT NULL \
+               AND jsonb_array_length(r.escalation_channels) > 0 \
+               AND i.opened_at <= $2 - make_interval(mins => r.escalation_after_mins) \
+             ORDER BY i.opened_at ASC, i.id ASC \
+             LIMIT $3 \
+             FOR UPDATE OF i SKIP LOCKED \
+         ) \
+         UPDATE incidents i \
+         SET escalated_at = $2 \
+         FROM due \
+         WHERE i.id = due.id \
+           AND i.workspace_id = $1 \
+           AND i.status = 'open' \
+           AND i.escalated_at IS NULL \
+         RETURNING \
+             i.id, i.rule_id, i.node_id, i.fingerprint, i.severity, i.title, i.summary, \
+             i.opened_at, i.escalated_at, due.escalation_after_mins, due.escalation_channels",
+    )
+    .bind(workspace_id.as_uuid())
+    .bind(now)
+    .bind(ESCALATION_CLAIM_LIMIT)
+    .fetch_all(&mut *tx2)
+    .await?;
     tx2.commit().await?;
+
+    let incidents_escalated = escalated_rows.len();
+    for row in escalated_rows {
+        let incident_id = IncidentId::from_uuid(row.try_get::<Uuid, _>("id")?);
+        let rule_id = row
+            .try_get::<Option<Uuid>, _>("rule_id")?
+            .map(RuleId::from_uuid);
+        let node_id = row
+            .try_get::<Option<Uuid>, _>("node_id")?
+            .map(NodeId::from_uuid);
+        let fingerprint: String = row.try_get("fingerprint")?;
+        let severity: AlertSeverity = row.try_get::<String, _>("severity")?.parse()?;
+        let title: String = row.try_get("title")?;
+        let summary: String = row.try_get("summary")?;
+        let opened_at: DateTime<Utc> = row.try_get("opened_at")?;
+        let escalated_at: DateTime<Utc> = row
+            .try_get::<Option<DateTime<Utc>>, _>("escalated_at")?
+            .unwrap_or(now);
+        let escalation_after_mins: i32 = row.try_get("escalation_after_mins")?;
+        let raw_esc_channels: sqlx::types::Json<serde_json::Value> =
+            row.try_get("escalation_channels")?;
+        let decrypted_esc_channels = match crate::crypto::decrypt_notify_channels_secrets(
+            &state.crypto,
+            workspace_id,
+            &raw_esc_channels.0,
+        )
+        .await
+        {
+            Ok(channels) => channels,
+            Err(err) => {
+                tracing::error!(
+                    workspace_id = %workspace_id,
+                    incident_id = %incident_id,
+                    rule_id = ?rule_id,
+                    error = ?err,
+                    "failed decrypting alert escalation_channels after claim commit; skipping escalation notification for this incident"
+                );
+                continue;
+            }
+        };
+        pending_notifications.extend(build_incident_escalation_notifications(
+            workspace_id,
+            incident_id,
+            rule_id,
+            node_id,
+            &fingerprint,
+            severity,
+            &title,
+            &summary,
+            &decrypted_esc_channels,
+            &ws_settings,
+            opened_at,
+            escalated_at,
+            escalation_after_mins,
+        ));
+    }
 
     let incidents_opened = events.len();
     for ev in events {
@@ -440,10 +532,15 @@ pub async fn evaluate_workspace_alerts_at(
         .await;
     }
 
-    let report = notifier.dispatch_pending(pending_notifications).await;
+    let report = if pending_notifications.is_empty() {
+        Default::default()
+    } else {
+        notifier.dispatch_pending(pending_notifications).await
+    };
     Ok(EvaluationSummary {
         workspaces_evaluated: 1,
         incidents_opened,
+        incidents_escalated,
         notifications_sent: report.sent,
         notifications_failed: report.failed,
     })
@@ -980,6 +1077,7 @@ pub async fn evaluate_all_workspaces_at(
             Ok(part) => {
                 total.workspaces_evaluated += part.workspaces_evaluated;
                 total.incidents_opened += part.incidents_opened;
+                total.incidents_escalated += part.incidents_escalated;
                 total.notifications_sent += part.notifications_sent;
                 total.notifications_failed += part.notifications_failed;
             }

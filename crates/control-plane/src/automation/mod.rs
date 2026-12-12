@@ -9,6 +9,7 @@ pub mod invitations;
 pub mod members;
 pub mod playbooks;
 pub mod runner;
+pub mod schedule_matrix;
 pub mod script_runner;
 pub mod script_stream;
 pub mod scripts;
@@ -42,6 +43,10 @@ pub use runner::{
     ClaimedCronPlaybook, claim_due_playbooks_for_workspace, cron_cycle_once, handle_system_event,
     spawn_runner_worker,
 };
+pub use schedule_matrix::{
+    FleetScheduleCountsDto, FleetScheduleItemDto, FleetScheduleMatrixResponse,
+    MAX_SCHEDULE_ITEMS_PER_SOURCE, ScheduleSourceKind,
+};
 pub use settings::{
     EffectiveWorkspacePolicy, RetentionPolicySummary, UpdateWorkspaceSettingsRequest,
     WorkspaceSettingsDto, load_effective_workspace_policy,
@@ -63,6 +68,10 @@ pub fn router() -> Router<AppState> {
             get(playbooks::get_playbook)
                 .put(playbooks::update_playbook)
                 .delete(playbooks::delete_playbook),
+        )
+        .route(
+            "/api/v1/automation/schedules/matrix",
+            get(schedule_matrix::get_schedule_matrix),
         )
         .route(
             "/api/v1/settings",

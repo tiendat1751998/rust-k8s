@@ -604,7 +604,95 @@ pub(crate) fn build_incident_notifications(
         "summary": summary,
         "opened_at": opened_at,
     });
+    let formatted_msg = format!("[{severity}] {title}: {summary}");
+    let sanitized_title: String = title
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let email_subject = format!("[{severity}] {}", sanitized_title.trim());
+    let email_body = format!(
+        "Alert: {title}\nSeverity: {severity}\nSummary: {summary}\nOpened At: {opened_at}\nIncident ID: {incident_id}\n"
+    );
+    expand_channels_to_notifications(
+        channels,
+        ws_settings,
+        incident_id,
+        payload,
+        &formatted_msg,
+        &email_subject,
+        &email_body,
+    )
+}
 
+/// Expands Stage-2 escalation channels into outbound notifications (`event = "incident.escalated"`,
+/// `escalation_stage = 2`, `[ESCALATED +{mins}m] [{severity}]`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_incident_escalation_notifications(
+    ws_id: WorkspaceId,
+    incident_id: IncidentId,
+    rule_id: Option<RuleId>,
+    node_id: Option<NodeId>,
+    fingerprint: &str,
+    severity: AlertSeverity,
+    title: &str,
+    summary: &str,
+    escalation_channels: &serde_json::Value,
+    ws_settings: &serde_json::Value,
+    opened_at: DateTime<Utc>,
+    escalated_at: DateTime<Utc>,
+    escalation_after_mins: i32,
+) -> Vec<PendingNotification> {
+    let Some(channels) = escalation_channels.as_array() else {
+        return Vec::new();
+    };
+    let payload = serde_json::json!({
+        "event": "incident.escalated",
+        "escalation_stage": 2,
+        "escalation_after_mins": escalation_after_mins,
+        "workspace_id": ws_id,
+        "incident_id": incident_id,
+        "rule_id": rule_id,
+        "node_id": node_id,
+        "fingerprint": fingerprint,
+        "severity": severity,
+        "title": title,
+        "summary": summary,
+        "opened_at": opened_at,
+        "escalated_at": escalated_at,
+    });
+    let formatted_msg =
+        format!("[ESCALATED +{escalation_after_mins}m] [{severity}] {title}: {summary}");
+    let sanitized_title: String = title
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let email_subject = format!(
+        "[ESCALATED +{escalation_after_mins}m] [{severity}] {}",
+        sanitized_title.trim()
+    );
+    let email_body = format!(
+        "Alert Escalated (Stage 2, +{escalation_after_mins}m): {title}\nSeverity: {severity}\nSummary: {summary}\nOpened At: {opened_at}\nEscalated At: {escalated_at}\nIncident ID: {incident_id}\n"
+    );
+    expand_channels_to_notifications(
+        channels,
+        ws_settings,
+        incident_id,
+        payload,
+        &formatted_msg,
+        &email_subject,
+        &email_body,
+    )
+}
+
+fn expand_channels_to_notifications(
+    channels: &[serde_json::Value],
+    ws_settings: &serde_json::Value,
+    incident_id: IncidentId,
+    payload: serde_json::Value,
+    formatted_msg: &str,
+    email_subject: &str,
+    email_body: &str,
+) -> Vec<PendingNotification> {
     let non_empty = |v: Option<&serde_json::Value>| -> Option<String> {
         v.and_then(|s| s.as_str())
             .map(str::trim)
@@ -648,16 +736,6 @@ pub(crate) fn build_incident_notifications(
         })
     };
 
-    let formatted_msg = format!("[{severity}] {title}: {summary}");
-    let sanitized_title: String = title
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    let email_subject = format!("[{severity}] {}", sanitized_title.trim());
-    let email_body = format!(
-        "Alert: {title}\nSeverity: {severity}\nSummary: {summary}\nOpened At: {opened_at}\nIncident ID: {incident_id}\n"
-    );
-
     let mut out = Vec::new();
     for ch in channels {
         match ch {
@@ -681,7 +759,7 @@ pub(crate) fn build_incident_notifications(
                         out.push(PendingNotification::Telegram {
                             bot_token: SecretString::from(tok),
                             chat_id: chat,
-                            message: formatted_msg.clone(),
+                            message: formatted_msg.to_owned(),
                         });
                     }
                 }
@@ -689,7 +767,7 @@ pub(crate) fn build_incident_notifications(
                     if let Some(url) = non_empty(ws_settings.get("slack_webhook_url")) {
                         out.push(PendingNotification::Slack {
                             webhook_url: SecretString::from(url),
-                            text: formatted_msg.clone(),
+                            text: formatted_msg.to_owned(),
                         });
                     }
                 }
@@ -697,7 +775,7 @@ pub(crate) fn build_incident_notifications(
                     if let Some(url) = non_empty(ws_settings.get("discord_webhook_url")) {
                         out.push(PendingNotification::Discord {
                             webhook_url: SecretString::from(url),
-                            content: formatted_msg.clone(),
+                            content: formatted_msg.to_owned(),
                         });
                     }
                 }
@@ -708,8 +786,8 @@ pub(crate) fn build_incident_notifications(
                     {
                         out.push(PendingNotification::Email {
                             config: cfg,
-                            subject: email_subject.clone(),
-                            body: email_body.clone(),
+                            subject: email_subject.to_owned(),
+                            body: email_body.to_owned(),
                         });
                     }
                 }
@@ -736,7 +814,7 @@ pub(crate) fn build_incident_notifications(
                             out.push(PendingNotification::Telegram {
                                 bot_token: SecretString::from(tok),
                                 chat_id: chat,
-                                message: formatted_msg.clone(),
+                                message: formatted_msg.to_owned(),
                             });
                         }
                     }
@@ -746,7 +824,7 @@ pub(crate) fn build_incident_notifications(
                         {
                             out.push(PendingNotification::Slack {
                                 webhook_url: SecretString::from(url),
-                                text: formatted_msg.clone(),
+                                text: formatted_msg.to_owned(),
                             });
                         }
                     }
@@ -756,7 +834,7 @@ pub(crate) fn build_incident_notifications(
                         {
                             out.push(PendingNotification::Discord {
                                 webhook_url: SecretString::from(url),
-                                content: formatted_msg.clone(),
+                                content: formatted_msg.to_owned(),
                             });
                         }
                     }
@@ -764,8 +842,8 @@ pub(crate) fn build_incident_notifications(
                         if let Some(cfg) = parse_smtp_from_obj(obj, "from_email", "to_emails") {
                             out.push(PendingNotification::Email {
                                 config: cfg,
-                                subject: email_subject.clone(),
-                                body: email_body.clone(),
+                                subject: email_subject.to_owned(),
+                                body: email_body.to_owned(),
                             });
                         }
                     }

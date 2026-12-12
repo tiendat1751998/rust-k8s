@@ -215,6 +215,10 @@ impl AgentDispatcher {
             AgentCommand::ApplyHostNginxVhost(req) => self.sysops.apply_nginx_vhost(req).await,
             AgentCommand::DeleteHostNginxVhost(req) => self.sysops.delete_nginx_vhost(req).await,
             AgentCommand::IssueNginxTlsCert(req) => self.sysops.issue_nginx_tls_cert(req).await,
+            AgentCommand::InspectHostNginxTraffic(req) => {
+                self.sysops.inspect_nginx_traffic(req).await
+            }
+            AgentCommand::QueryHostNginxLogs(req) => self.sysops.query_nginx_logs(req).await,
             other => return DispatchOutcome::unhandled(other),
         };
         DispatchOutcome::handled(resp)

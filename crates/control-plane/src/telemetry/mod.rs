@@ -24,9 +24,10 @@ pub use ingest::{
     TelemetryIngestBuffer, flush_workspace_samples, spawn_ingest_worker,
 };
 pub use queries::{
-    FleetMetricPoint, FleetMetricsSeriesResponse, MetricsRange, NodeMetricPoint,
-    NodeMetricsSeriesResponse, NodeMetricsSummary, NodeWindowSample, OverviewMetricsResponse,
-    TelemetryTier, aggregate_overview_metrics, query_node_window, query_node_window_at,
+    FleetMetricPoint, FleetMetricsSeriesResponse, FleetTopNodesDto, MAX_TOP_NODES, MetricsRange,
+    NodeMetricPoint, NodeMetricsSeriesResponse, NodeMetricsSummary, NodeWindowSample,
+    OverviewMetricsResponse, TelemetryTier, TopNodeMetricEntry, aggregate_overview_metrics,
+    query_node_window, query_node_window_at,
 };
 pub use rollup::{
     rollup_and_maintain_once, rollup_cycle_once, rollup_workspace_window, spawn_rollup_worker,
@@ -40,6 +41,10 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/metrics/fleet", get(handlers::get_fleet_metrics))
         .route(
             "/api/v1/metrics/nodes/{id}",
+            get(handlers::get_node_metrics),
+        )
+        .route(
+            "/api/v1/hosts/{id}/metrics",
             get(handlers::get_node_metrics),
         )
 }

@@ -214,10 +214,10 @@ fn proc_collector_parses_fixtures_clamps_deltas_excludes_lo_and_reuses_buffers()
 
 #[test]
 fn overview_honest_nulls_and_range_routing_unit_invariants() {
-    for raw in ["15m", "1h", "6h"] {
+    for raw in ["15m", "1h"] {
         assert_eq!(MetricsRange::parse(raw).unwrap().tier(), TelemetryTier::Raw);
     }
-    for raw in ["24h", "7d", "30d"] {
+    for raw in ["6h", "24h", "7d", "30d"] {
         assert_eq!(
             MetricsRange::parse(raw).unwrap().tier(),
             TelemetryTier::Rollup1m

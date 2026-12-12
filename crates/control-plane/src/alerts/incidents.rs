@@ -93,6 +93,7 @@ pub struct IncidentDto {
     pub summary: String,
     pub acknowledged_by: Option<UserId>,
     pub opened_at: DateTime<Utc>,
+    pub escalated_at: Option<DateTime<Utc>>,
     pub resolved_at: Option<DateTime<Utc>>,
 }
 
@@ -115,6 +116,7 @@ fn map_incident_row(row: &sqlx::postgres::PgRow) -> Result<IncidentDto, AppError
             .try_get::<Option<Uuid>, _>("acknowledged_by")?
             .map(UserId::from_uuid),
         opened_at: row.try_get("opened_at")?,
+        escalated_at: row.try_get("escalated_at")?,
         resolved_at: row.try_get("resolved_at")?,
     })
 }
@@ -167,7 +169,7 @@ pub async fn list_incidents(
 
     let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(
         "SELECT id, workspace_id, rule_id, node_id, fingerprint, severity, status, \
-                title, summary, acknowledged_by, opened_at, resolved_at \
+                title, summary, acknowledged_by, opened_at, escalated_at, resolved_at \
          FROM incidents WHERE workspace_id = ",
     );
     qb.push_bind(ws.workspace_id.as_uuid());
@@ -248,7 +250,7 @@ pub async fn get_incident(
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     let row = sqlx::query(
         "SELECT id, workspace_id, rule_id, node_id, fingerprint, severity, status, \
-                title, summary, acknowledged_by, opened_at, resolved_at \
+                title, summary, acknowledged_by, opened_at, escalated_at, resolved_at \
          FROM incidents WHERE id = $1 AND workspace_id = $2",
     )
     .bind(incident_id.as_uuid())
@@ -303,7 +305,7 @@ pub async fn ack_incident(
         "UPDATE incidents SET status = 'acknowledged', acknowledged_by = $3 \
          WHERE id = $1 AND workspace_id = $2 \
          RETURNING id, workspace_id, rule_id, node_id, fingerprint, severity, status, \
-                   title, summary, acknowledged_by, opened_at, resolved_at",
+                   title, summary, acknowledged_by, opened_at, escalated_at, resolved_at",
     )
     .bind(incident_id.as_uuid())
     .bind(ws.workspace_id.as_uuid())
@@ -377,7 +379,7 @@ pub async fn resolve_incident(
         "UPDATE incidents SET status = 'resolved', resolved_at = now() \
          WHERE id = $1 AND workspace_id = $2 \
          RETURNING id, workspace_id, rule_id, node_id, fingerprint, severity, status, \
-                   title, summary, acknowledged_by, opened_at, resolved_at",
+                   title, summary, acknowledged_by, opened_at, escalated_at, resolved_at",
     )
     .bind(incident_id.as_uuid())
     .bind(ws.workspace_id.as_uuid())

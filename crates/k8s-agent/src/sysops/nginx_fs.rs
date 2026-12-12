@@ -20,10 +20,10 @@ use crate::config::sysops::SYSOPS_DEFAULT_FILE_MODE;
 
 const NGINX_TMP_PREFIX: &str = ".k8sagents-tmp-";
 
-struct ReadVhostBytes {
-    bytes: Vec<u8>,
-    mode_bits: u32,
-    modified_at: Option<DateTime<Utc>>,
+pub(super) struct ReadVhostBytes {
+    pub(super) bytes: Vec<u8>,
+    pub(super) mode_bits: u32,
+    pub(super) modified_at: Option<DateTime<Utc>>,
 }
 
 pub(super) struct VhostRollbackSnapshot {
@@ -515,7 +515,7 @@ pub(super) fn restore_vhost_snapshot_blocking(
     }
 }
 
-fn read_regular_vhost_bytes(path: &Path) -> Result<ReadVhostBytes, (ErrorCode, String)> {
+pub(super) fn read_regular_vhost_bytes(path: &Path) -> Result<ReadVhostBytes, (ErrorCode, String)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};

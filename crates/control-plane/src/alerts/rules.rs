@@ -32,6 +32,8 @@ use super::{AlertOperator, MetricKind};
 fn map_rule_row(row: &sqlx::postgres::PgRow) -> Result<AlertRuleDto, AppError> {
     let target_scope: sqlx::types::Json<serde_json::Value> = row.try_get("target_scope")?;
     let notify_channels: sqlx::types::Json<serde_json::Value> = row.try_get("notify_channels")?;
+    let escalation_channels: sqlx::types::Json<serde_json::Value> =
+        row.try_get("escalation_channels")?;
     Ok(AlertRuleDto {
         id: RuleId::from_uuid(row.try_get("id")?),
         workspace_id: WorkspaceId::from_uuid(row.try_get("workspace_id")?),
@@ -43,6 +45,8 @@ fn map_rule_row(row: &sqlx::postgres::PgRow) -> Result<AlertRuleDto, AppError> {
         severity: row.try_get::<String, _>("severity")?.parse()?,
         target_scope: target_scope.0,
         notify_channels: redact_notify_channels(&notify_channels.0),
+        escalation_after_mins: row.try_get("escalation_after_mins")?,
+        escalation_channels: redact_notify_channels(&escalation_channels.0),
         silenced_until: row.try_get("silenced_until")?,
         enabled: row.try_get("enabled")?,
         created_at: row.try_get("created_at")?,
@@ -88,7 +92,8 @@ pub async fn list_rules(
 
     let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(
         "SELECT id, workspace_id, name, metric_name, operator, threshold, window_secs, \
-                severity, target_scope, notify_channels, silenced_until, enabled, created_at, updated_at \
+                severity, target_scope, notify_channels, escalation_after_mins, \
+                escalation_channels, silenced_until, enabled, created_at, updated_at \
          FROM alert_rules WHERE workspace_id = ",
     );
     qb.push_bind(ws.workspace_id.as_uuid());
@@ -164,7 +169,8 @@ pub async fn get_rule(
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     let row = sqlx::query(
         "SELECT id, workspace_id, name, metric_name, operator, threshold, window_secs, \
-                severity, target_scope, notify_channels, silenced_until, enabled, created_at, updated_at \
+                severity, target_scope, notify_channels, escalation_after_mins, \
+                escalation_channels, silenced_until, enabled, created_at, updated_at \
          FROM alert_rules WHERE id = $1 AND workspace_id = $2",
     )
     .bind(rule_id.as_uuid())
@@ -192,7 +198,7 @@ pub async fn create_rule(
 ) -> Result<impl IntoResponse, AppError> {
     policy.require_workspace(Capability::AlertsWrite, WorkspaceRole::Operator)?;
     let req = map_json_rejection(payload)?;
-    let mut v = validate_rule_input(
+    let mut v = validate_rule_input_with_escalation(
         &req.name,
         &req.metric_name,
         &req.operator,
@@ -201,6 +207,9 @@ pub async fn create_rule(
         &req.severity,
         req.target_scope.unwrap_or_else(|| serde_json::json!({})),
         req.notify_channels.unwrap_or_else(|| serde_json::json!([])),
+        req.escalation_after_mins,
+        req.escalation_channels
+            .unwrap_or_else(|| serde_json::json!([])),
         req.silenced_until,
         req.enabled,
     )?;
@@ -210,15 +219,23 @@ pub async fn create_rule(
         &mut v.notify_channels,
     )
     .await?;
+    crate::crypto::encrypt_notify_channels_secrets(
+        &state.crypto,
+        ws.workspace_id,
+        &mut v.escalation_channels,
+    )
+    .await?;
 
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     let row = sqlx::query(
         "INSERT INTO alert_rules \
          (workspace_id, name, metric_name, operator, threshold, window_secs, \
-          severity, target_scope, notify_channels, silenced_until, enabled) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
+          severity, target_scope, notify_channels, escalation_after_mins, \
+          escalation_channels, silenced_until, enabled) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) \
          RETURNING id, workspace_id, name, metric_name, operator, threshold, window_secs, \
-                   severity, target_scope, notify_channels, silenced_until, enabled, created_at, updated_at",
+                   severity, target_scope, notify_channels, escalation_after_mins, \
+                   escalation_channels, silenced_until, enabled, created_at, updated_at",
     )
     .bind(ws.workspace_id.as_uuid())
     .bind(&v.name)
@@ -229,6 +246,8 @@ pub async fn create_rule(
     .bind(v.severity.as_str())
     .bind(sqlx::types::Json(&v.target_scope))
     .bind(sqlx::types::Json(&v.notify_channels))
+    .bind(v.escalation_after_mins)
+    .bind(sqlx::types::Json(&v.escalation_channels))
     .bind(v.silenced_until)
     .bind(v.enabled)
     .fetch_one(&mut *tx)
@@ -284,7 +303,8 @@ pub async fn update_rule(
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     let existing = sqlx::query(
         "SELECT id, workspace_id, name, metric_name, operator, threshold, window_secs, \
-                severity, target_scope, notify_channels, silenced_until, enabled, created_at, updated_at \
+                severity, target_scope, notify_channels, escalation_after_mins, \
+                escalation_channels, silenced_until, enabled, created_at, updated_at \
          FROM alert_rules WHERE id = $1 AND workspace_id = $2 FOR UPDATE",
     )
     .bind(rule_id.as_uuid())
@@ -299,6 +319,9 @@ pub async fn update_rule(
     let raw_existing_channels = existing_row
         .try_get::<sqlx::types::Json<serde_json::Value>, _>("notify_channels")?
         .0;
+    let raw_existing_escalation = existing_row
+        .try_get::<sqlx::types::Json<serde_json::Value>, _>("escalation_channels")?
+        .0;
     let prev_updated_at: chrono::DateTime<chrono::Utc> = existing_row.try_get("updated_at")?;
     let cur = map_rule_row(&existing_row)?;
     tx.commit().await?;
@@ -309,12 +332,22 @@ pub async fn update_rule(
         &raw_existing_channels,
     )
     .await?;
+    let plain_existing_escalation = crate::crypto::decrypt_notify_channels_secrets(
+        &state.crypto,
+        ws.workspace_id,
+        &raw_existing_escalation,
+    )
+    .await?;
     let merged_notify_channels = match req.notify_channels {
         Some(incoming) => merge_preserved_channel_secrets(&plain_existing_channels, incoming)?,
         None => plain_existing_channels,
     };
+    let merged_escalation_channels = match req.escalation_channels {
+        Some(incoming) => merge_preserved_channel_secrets(&plain_existing_escalation, incoming)?,
+        None => plain_existing_escalation,
+    };
 
-    let mut v = validate_rule_input(
+    let mut v = validate_rule_input_with_escalation(
         req.name.as_deref().unwrap_or(&cur.name),
         req.metric_name
             .as_deref()
@@ -325,6 +358,9 @@ pub async fn update_rule(
         req.severity.as_deref().unwrap_or(cur.severity.as_str()),
         req.target_scope.unwrap_or(cur.target_scope),
         merged_notify_channels,
+        req.escalation_after_mins
+            .unwrap_or(cur.escalation_after_mins),
+        merged_escalation_channels,
         req.silenced_until.unwrap_or(cur.silenced_until),
         req.enabled.unwrap_or(cur.enabled),
     )?;
@@ -334,16 +370,24 @@ pub async fn update_rule(
         &mut v.notify_channels,
     )
     .await?;
+    crate::crypto::encrypt_notify_channels_secrets(
+        &state.crypto,
+        ws.workspace_id,
+        &mut v.escalation_channels,
+    )
+    .await?;
 
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     let Some(updated) = sqlx::query(
         "UPDATE alert_rules \
          SET name = $3, metric_name = $4, operator = $5, threshold = $6, window_secs = $7, \
-             severity = $8, target_scope = $9, notify_channels = $10, silenced_until = $11, \
-             enabled = $12, updated_at = now() \
-         WHERE id = $1 AND workspace_id = $2 AND updated_at = $13 \
+             severity = $8, target_scope = $9, notify_channels = $10, \
+             escalation_after_mins = $11, escalation_channels = $12, \
+             silenced_until = $13, enabled = $14, updated_at = now() \
+         WHERE id = $1 AND workspace_id = $2 AND updated_at = $15 \
          RETURNING id, workspace_id, name, metric_name, operator, threshold, window_secs, \
-                   severity, target_scope, notify_channels, silenced_until, enabled, created_at, updated_at",
+                   severity, target_scope, notify_channels, escalation_after_mins, \
+                   escalation_channels, silenced_until, enabled, created_at, updated_at",
     )
     .bind(rule_id.as_uuid())
     .bind(ws.workspace_id.as_uuid())
@@ -355,6 +399,8 @@ pub async fn update_rule(
     .bind(v.severity.as_str())
     .bind(sqlx::types::Json(&v.target_scope))
     .bind(sqlx::types::Json(&v.notify_channels))
+    .bind(v.escalation_after_mins)
+    .bind(sqlx::types::Json(&v.escalation_channels))
     .bind(v.silenced_until)
     .bind(v.enabled)
     .bind(prev_updated_at)
@@ -492,7 +538,8 @@ pub async fn mute_rule(
          SET silenced_until = $3, updated_at = now() \
          WHERE id = $1 AND workspace_id = $2 \
          RETURNING id, workspace_id, name, metric_name, operator, threshold, window_secs, \
-                   severity, target_scope, notify_channels, silenced_until, enabled, created_at, updated_at",
+                   severity, target_scope, notify_channels, escalation_after_mins, \
+                   escalation_channels, silenced_until, enabled, created_at, updated_at",
     )
     .bind(rule_id.as_uuid())
     .bind(ws.workspace_id.as_uuid())
@@ -546,7 +593,7 @@ pub async fn dry_run_rule(
 ) -> Result<impl IntoResponse, AppError> {
     policy.require_workspace(Capability::AlertsWrite, WorkspaceRole::Operator)?;
     let req = map_json_rejection(payload)?;
-    let v = validate_rule_input(
+    let v = validate_rule_input_with_escalation(
         &req.name,
         &req.metric_name,
         &req.operator,
@@ -555,6 +602,9 @@ pub async fn dry_run_rule(
         &req.severity,
         req.target_scope.unwrap_or_else(|| serde_json::json!({})),
         req.notify_channels.unwrap_or_else(|| serde_json::json!([])),
+        req.escalation_after_mins,
+        req.escalation_channels
+            .unwrap_or_else(|| serde_json::json!([])),
         req.silenced_until,
         req.enabled,
     )?;
@@ -577,6 +627,8 @@ pub async fn dry_run_rule(
 
 pub const MIN_WINDOW_SECS: i32 = 15;
 pub const MAX_WINDOW_SECS: i32 = 86_400;
+pub const MIN_ESCALATION_AFTER_MINS: i32 = 1;
+pub const MAX_ESCALATION_AFTER_MINS: i32 = 1_440;
 const MAX_RULE_NAME_LEN: usize = 128;
 const MAX_SCOPE_NODE_IDS: usize = 200;
 
@@ -597,6 +649,13 @@ where
     Option::<DateTime<Utc>>::deserialize(deserializer).map(Some)
 }
 
+fn deserialize_double_option_i32<'de, D>(deserializer: D) -> Result<Option<Option<i32>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<i32>::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateAlertRuleRequest {
@@ -611,6 +670,10 @@ pub struct CreateAlertRuleRequest {
     pub target_scope: Option<serde_json::Value>,
     #[serde(default)]
     pub notify_channels: Option<serde_json::Value>,
+    #[serde(default)]
+    pub escalation_after_mins: Option<i32>,
+    #[serde(default)]
+    pub escalation_channels: Option<serde_json::Value>,
     #[serde(default)]
     pub silenced_until: Option<DateTime<Utc>>,
     #[serde(default = "default_enabled")]
@@ -636,6 +699,10 @@ pub struct UpdateAlertRuleRequest {
     pub target_scope: Option<serde_json::Value>,
     #[serde(default)]
     pub notify_channels: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "deserialize_double_option_i32")]
+    pub escalation_after_mins: Option<Option<i32>>,
+    #[serde(default)]
+    pub escalation_channels: Option<serde_json::Value>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub silenced_until: Option<Option<DateTime<Utc>>>,
     #[serde(default)]
@@ -668,6 +735,8 @@ pub struct AlertRuleDto {
     pub severity: AlertSeverity,
     pub target_scope: serde_json::Value,
     pub notify_channels: serde_json::Value,
+    pub escalation_after_mins: Option<i32>,
+    pub escalation_channels: serde_json::Value,
     pub silenced_until: Option<DateTime<Utc>>,
     pub enabled: bool,
     pub created_at: DateTime<Utc>,
@@ -683,6 +752,8 @@ pub struct ValidatedRuleInput {
     pub severity: AlertSeverity,
     pub target_scope: serde_json::Value,
     pub notify_channels: serde_json::Value,
+    pub escalation_after_mins: Option<i32>,
+    pub escalation_channels: serde_json::Value,
     pub silenced_until: Option<DateTime<Utc>>,
     pub enabled: bool,
 }
@@ -697,6 +768,37 @@ pub fn validate_rule_input(
     raw_severity: &str,
     target_scope: serde_json::Value,
     notify_channels: serde_json::Value,
+    silenced_until: Option<DateTime<Utc>>,
+    enabled: bool,
+) -> Result<ValidatedRuleInput, AppError> {
+    validate_rule_input_with_escalation(
+        raw_name,
+        raw_metric,
+        raw_op,
+        threshold,
+        window_secs,
+        raw_severity,
+        target_scope,
+        notify_channels,
+        None,
+        serde_json::json!([]),
+        silenced_until,
+        enabled,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn validate_rule_input_with_escalation(
+    raw_name: &str,
+    raw_metric: &str,
+    raw_op: &str,
+    threshold: f64,
+    window_secs: i32,
+    raw_severity: &str,
+    target_scope: serde_json::Value,
+    notify_channels: serde_json::Value,
+    escalation_after_mins: Option<i32>,
+    escalation_channels: serde_json::Value,
     silenced_until: Option<DateTime<Utc>>,
     enabled: bool,
 ) -> Result<ValidatedRuleInput, AppError> {
@@ -730,6 +832,7 @@ pub fn validate_rule_input(
     let severity: AlertSeverity = raw_severity.parse()?;
     validate_target_scope(&target_scope)?;
     validate_notify_channels(&notify_channels)?;
+    validate_escalation_policy(escalation_after_mins, &escalation_channels)?;
 
     Ok(ValidatedRuleInput {
         name: name.to_owned(),
@@ -740,9 +843,53 @@ pub fn validate_rule_input(
         severity,
         target_scope,
         notify_channels,
+        escalation_after_mins,
+        escalation_channels,
         silenced_until,
         enabled,
     })
+}
+
+fn validate_escalation_policy(
+    escalation_after_mins: Option<i32>,
+    escalation_channels: &serde_json::Value,
+) -> Result<(), AppError> {
+    validate_notify_channels(escalation_channels)?;
+    let has_channels = escalation_channels
+        .as_array()
+        .is_some_and(|arr| !arr.is_empty());
+    match (escalation_after_mins, has_channels) {
+        (None, false) => Ok(()),
+        (Some(mins), true) => {
+            if !(MIN_ESCALATION_AFTER_MINS..=MAX_ESCALATION_AFTER_MINS).contains(&mins) {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    format!(
+                        "escalation_after_mins must be between {MIN_ESCALATION_AFTER_MINS} and {MAX_ESCALATION_AFTER_MINS}"
+                    ),
+                ));
+            }
+            Ok(())
+        }
+        (Some(mins), false) => {
+            if !(MIN_ESCALATION_AFTER_MINS..=MAX_ESCALATION_AFTER_MINS).contains(&mins) {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    format!(
+                        "escalation_after_mins must be between {MIN_ESCALATION_AFTER_MINS} and {MAX_ESCALATION_AFTER_MINS}"
+                    ),
+                ));
+            }
+            Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "escalation_channels must contain at least one channel when escalation_after_mins is set",
+            ))
+        }
+        (None, true) => Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "escalation_after_mins must be set (1..=1440) when escalation_channels is non-empty",
+        )),
+    }
 }
 
 fn validate_target_scope(scope: &serde_json::Value) -> Result<(), AppError> {

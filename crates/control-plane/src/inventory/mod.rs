@@ -227,6 +227,14 @@ pub fn rest_router() -> Router<AppState> {
             get(sysops::nginx::inspect_host_nginx),
         )
         .route(
+            "/api/v1/hosts/{id}/nginx/traffic",
+            get(sysops::nginx_traffic::inspect_host_nginx_traffic),
+        )
+        .route(
+            "/api/v1/hosts/{id}/nginx/traffic/logs",
+            get(sysops::nginx_traffic::query_host_nginx_logs),
+        )
+        .route(
             "/api/v1/hosts/{id}/nginx/revisions",
             get(sysops::nginx::list_host_nginx_revisions),
         )

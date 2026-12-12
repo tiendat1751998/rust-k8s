@@ -4,6 +4,7 @@
 
 pub mod firewall;
 pub mod nginx;
+pub mod nginx_traffic;
 pub mod nginx_validate;
 pub mod nginx_wizard;
 pub mod packages;
@@ -51,6 +52,16 @@ pub use nginx::{
     NginxCertHealthStatus, NginxCertStatusDto, NginxConfigTestFailed, NginxRevisionChangeKind,
     NginxVhostLayout, NginxVhostSummaryDto, ReadHostNginxVhostRequest,
     validate_nginx_vhost_for_layout, validate_nginx_vhost_name,
+};
+pub use nginx_traffic::{
+    DEFAULT_NGINX_LOGS_LIMIT, DEFAULT_NGINX_TRAFFIC_WINDOW_SECS, HostNginxLogsResult,
+    HostNginxTrafficSnapshot, HostNginxTrafficSummaryDto, InspectHostNginxTrafficRequest,
+    MAX_NGINX_LATENCY_SAMPLES_PER_VHOST, MAX_NGINX_LOG_LINE_BYTES, MAX_NGINX_LOGS_LIMIT,
+    MAX_NGINX_TOP_PATHS, MAX_NGINX_TRAFFIC_LOG_FILES, MAX_NGINX_TRAFFIC_SCAN_BYTES,
+    MAX_NGINX_TRAFFIC_SCAN_LINES, MAX_NGINX_TRAFFIC_SEARCH_LEN, MAX_NGINX_TRAFFIC_WINDOW_SECS,
+    MAX_NGINX_UPSTREAM_PROBES, MIN_NGINX_TRAFFIC_WINDOW_SECS, NginxLogEntryDto, NginxLogKind,
+    NginxStatusClass, NginxTopPathDto, NginxUpstreamProbeDto, NginxVhostTrafficDto,
+    QueryHostNginxLogsRequest, recompute_nginx_traffic_summary, round_2dp,
 };
 pub use nginx_validate::{
     ALLOWED_NGINX_CERT_CANONICAL_ROOTS, ALLOWED_NGINX_CERT_INSPECT_ROOTS,

@@ -9,11 +9,12 @@ use crate::db::begin_workspace_tx;
 use crate::error::AppError;
 
 pub const FRESH_METRIC_WINDOW_SECS: i64 = 300;
-pub const MAX_SERIES_POINTS: i64 = 1440;
+pub const MAX_SERIES_POINTS: i64 = 360;
+pub const MAX_TOP_NODES: usize = 10;
 const RAW_TIER_MAX_SECS: i64 = 6 * 3600;
 const MAX_QUERY_WINDOW_SECS: i64 = 90 * 86_400;
 const MAX_WINDOW_1M_ROWS: i64 = 45_000;
-const TOTALS_LOOKBACK_DAYS: i64 = 7;
+pub(crate) const TOTALS_LOOKBACK_DAYS: i64 = 7;
 
 /// Storage tier selected strictly by requested query window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,8 +64,8 @@ impl MetricsRange {
 
     pub const fn tier(self) -> TelemetryTier {
         match self {
-            Self::M15 | Self::H1 | Self::H6 => TelemetryTier::Raw,
-            Self::H24 | Self::D7 | Self::D30 => TelemetryTier::Rollup1m,
+            Self::M15 | Self::H1 => TelemetryTier::Raw,
+            Self::H6 | Self::H24 | Self::D7 | Self::D30 => TelemetryTier::Rollup1m,
         }
     }
 
@@ -88,10 +89,11 @@ impl MetricsRange {
 
     pub const fn rollup_step_secs(self) -> i32 {
         match self {
-            Self::H24 => 60,
-            Self::D7 => 900,
-            Self::D30 => 3600,
-            Self::M15 | Self::H1 | Self::H6 => 15,
+            Self::M15 | Self::H1 => 15,
+            Self::H6 => 60,
+            Self::H24 => 300,
+            Self::D7 => 3600,
+            Self::D30 => 7200,
         }
     }
 }
@@ -163,6 +165,26 @@ pub struct FleetMetricPoint {
     pub node_count: i32,
 }
 
+/// Single Top-N node entry inside [`FleetTopNodesDto`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TopNodeMetricEntry {
+    pub node_id: NodeId,
+    pub hostname: String,
+    pub runtime_kind: String,
+    pub status: String,
+    pub value: f64,
+    pub max_value: Option<f64>,
+}
+
+/// Top-N node saturation rankings (`<= 10` per metric, authorized non-offline nodes only).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FleetTopNodesDto {
+    pub cpu_pct: Vec<TopNodeMetricEntry>,
+    pub mem_pct: Vec<TopNodeMetricEntry>,
+    pub disk_pct: Vec<TopNodeMetricEntry>,
+    pub net_bytes_sec: Vec<TopNodeMetricEntry>,
+}
+
 /// Fleet-wide saturation series aggregated across all non-offline nodes in the workspace.
 #[derive(Debug, Clone, Serialize)]
 pub struct FleetMetricsSeriesResponse {
@@ -171,6 +193,7 @@ pub struct FleetMetricsSeriesResponse {
     pub tier: TelemetryTier,
     pub node_count: i32,
     pub points: Vec<FleetMetricPoint>,
+    pub top_nodes: FleetTopNodesDto,
 }
 
 /// Normalized metric sample consumed by `T010` (`alerts` continuous hysteresis & 30d SLO).

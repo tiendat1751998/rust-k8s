@@ -554,6 +554,8 @@ pub(super) fn validate_agent_command(cmd: &AgentCommand) -> Result<(), DomainErr
         AgentCommand::RedisInspectDiagnostics(r) => return r.validate(),
         AgentCommand::DbExplain(r) => return r.validate(),
         AgentCommand::DbInspectLocks(r) => return r.validate(),
+        AgentCommand::InspectHostNginxTraffic(r) => return r.validate(),
+        AgentCommand::QueryHostNginxLogs(r) => return r.validate(),
         AgentCommand::ShipLogArchives { s3_uri } => {
             crate::s3::parse_s3_uri_parts(s3_uri, false).map_err(bad_in)?;
             return Ok(());

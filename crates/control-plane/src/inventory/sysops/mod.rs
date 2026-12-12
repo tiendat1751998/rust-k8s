@@ -9,6 +9,7 @@ pub mod firewall;
 pub mod nginx;
 pub mod nginx_revisions;
 pub mod nginx_store;
+pub mod nginx_traffic;
 pub mod packages;
 pub mod process;
 pub mod schedules;

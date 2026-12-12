@@ -5,7 +5,9 @@ pub mod firewall;
 pub mod nginx;
 pub mod nginx_dns;
 mod nginx_fs;
+mod nginx_log_parser;
 pub mod nginx_parse;
+pub mod nginx_traffic;
 pub mod packages;
 pub mod process;
 pub mod schedules;
@@ -19,10 +21,11 @@ use std::time::Duration;
 use common::{
     AddFirewallRuleRequest, AgentResponse, ApplyHostNginxVhostRequest, DeleteFirewallRuleRequest,
     DeleteHostNginxVhostRequest, DeleteManagedCronJobRequest, ErrorCode, InStreamRedactor,
-    InspectHostFirewallRequest, InspectHostNginxRequest, IssueNginxTlsCertRequest,
-    ListHostPackagesRequest, ListHostSchedulesRequest, MAX_SYSOPS_OUTPUT_BYTES,
-    ReadHostNginxVhostRequest, RefreshAptIndexRequest, SignalHostProcessRequest,
-    UpgradeHostPackagesRequest, UpsertManagedCronJobRequest,
+    InspectHostFirewallRequest, InspectHostNginxRequest, InspectHostNginxTrafficRequest,
+    IssueNginxTlsCertRequest, ListHostPackagesRequest, ListHostSchedulesRequest,
+    MAX_SYSOPS_OUTPUT_BYTES, QueryHostNginxLogsRequest, ReadHostNginxVhostRequest,
+    RefreshAptIndexRequest, SignalHostProcessRequest, UpgradeHostPackagesRequest,
+    UpsertManagedCronJobRequest,
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
@@ -196,6 +199,23 @@ impl HostSysOpsService {
             return disabled_err("nginx");
         }
         certbot::issue_nginx_tls_cert(&self.cfg, &self.nginx_sem, req).await
+    }
+
+    pub async fn inspect_nginx_traffic(
+        &self,
+        req: InspectHostNginxTrafficRequest,
+    ) -> AgentResponse {
+        if !self.cfg.allow_nginx {
+            return disabled_err("nginx");
+        }
+        nginx_traffic::inspect_host_nginx_traffic(&self.cfg, req).await
+    }
+
+    pub async fn query_nginx_logs(&self, req: QueryHostNginxLogsRequest) -> AgentResponse {
+        if !self.cfg.allow_nginx {
+            return disabled_err("nginx");
+        }
+        nginx_traffic::query_host_nginx_logs(&self.cfg, req).await
     }
 }
 

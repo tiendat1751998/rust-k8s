@@ -32,10 +32,10 @@ use crate::log_archive::{LogArchiveManifestFrame, LogSourceInfoDto};
 use crate::pg_ha::{PgReplicationSnapshot, PromotePgStandbyResult};
 use crate::script_runner::HostScriptOutcome;
 use crate::sysops::{
-    FirewallRuleMutated, HostFirewallSnapshot, HostNginxSnapshot, HostNginxVhostApplied,
-    HostNginxVhostContent, HostNginxVhostDeleted, HostPackagesOpResult, HostPackagesSnapshot,
-    HostProcessSignaled, HostSchedulesSnapshot, IssueNginxTlsCertResult, ManagedCronJobDto,
-    NginxConfigTestFailed,
+    FirewallRuleMutated, HostFirewallSnapshot, HostNginxLogsResult, HostNginxSnapshot,
+    HostNginxTrafficSnapshot, HostNginxVhostApplied, HostNginxVhostContent, HostNginxVhostDeleted,
+    HostPackagesOpResult, HostPackagesSnapshot, HostProcessSignaled, HostSchedulesSnapshot,
+    IssueNginxTlsCertResult, ManagedCronJobDto, NginxConfigTestFailed,
 };
 use crate::systemd_units::SystemdUnitsSnapshot;
 
@@ -199,6 +199,8 @@ pub enum AgentResponse {
     RedisDiagnostics(Box<RedisDiagnosticsResult>),
     DbExplainResult(Box<DbExplainResult>),
     DbLocksResult(Box<DbLocksResult>),
+    HostNginxTraffic(Box<HostNginxTrafficSnapshot>),
+    HostNginxLogs(Box<HostNginxLogsResult>),
     Error {
         code: ErrorCode,
         message: String,
@@ -270,6 +272,8 @@ pub(super) fn validate_rpc_response(resp: &AgentResponse) -> Result<(), DomainEr
         AgentResponse::RedisDiagnostics(res) => res.validate(),
         AgentResponse::DbExplainResult(res) => res.validate(),
         AgentResponse::DbLocksResult(res) => res.validate(),
+        AgentResponse::HostNginxTraffic(snap) => snap.validate(),
+        AgentResponse::HostNginxLogs(res) => res.validate(),
         _ => Ok(()),
     }
 }

@@ -18,13 +18,14 @@ use common::{
     HostArchiveExtractedResult, HostArchiveResult, HostBaselineSnapshot, HostDeepTelemetrySnapshot,
     HostDirListing, HostDiskInfo, HostFileChunk, HostFileEntryKind, HostFileSearchResult,
     HostFileWriteResult, HostFileWriteStaged, HostFirewallSnapshot, HostInspectInfo,
-    HostListeningPortDto, HostNginxSnapshot, HostNginxVhostApplied, HostNginxVhostContent,
+    HostListeningPortDto, HostNginxLogsResult, HostNginxSnapshot, HostNginxTrafficSnapshot,
+    HostNginxTrafficSummaryDto, HostNginxVhostApplied, HostNginxVhostContent,
     HostNginxVhostDeleted, HostPackagesOpResult, HostPackagesSnapshot, HostProcessInfo,
     HostProcessSignal, HostProcessSignaled, HostSchedulesSnapshot, HostScriptOutcome,
     IssueNginxTlsCertResult, K8sApiProxyResponse, K8sClusterDiscoverySnapshot,
     K8sNodeHealthSnapshot, K8sNodeRemediationResult, K8sRemediationAction, ListeningProto,
     LogArchiveCodec, LogArchiveManifestFrame, LogBatchItem, LogHistogramBucket, LogLevel,
-    LogSourceInfoDto, ManagedCronJobDto, MoveHostPathResult, NginxConfigTestFailed,
+    LogSourceInfoDto, ManagedCronJobDto, MoveHostPathResult, NginxConfigTestFailed, NginxLogKind,
     NginxRevisionChangeKind, NginxVhostLayout, PgReplicationSnapshot, PgSessionSignalKind,
     PromotePgStandbyResult, RecreateContainerResult, RedisBrowseKeysResult, RedisDiagnosticsResult,
     RedisGetKeyResult, RedisKeyType, RedisMutateAction, RedisMutateKeyResult, RpcRequest,
@@ -131,6 +132,8 @@ fn agent_response_variant_name(resp: &AgentResponse) -> &'static str {
         AgentResponse::RedisDiagnostics(_) => "redis_diagnostics",
         AgentResponse::DbExplainResult(_) => "db_explain_result",
         AgentResponse::DbLocksResult(_) => "db_locks_result",
+        AgentResponse::HostNginxTraffic(_) => "host_nginx_traffic",
+        AgentResponse::HostNginxLogs(_) => "host_nginx_logs",
         AgentResponse::Error { .. } => "error",
     }
 }
@@ -940,6 +943,26 @@ fn all_agent_response_samples() -> Vec<AgentResponse> {
             captured_at: now,
             duration_ms: 3,
         })),
+        AgentResponse::HostNginxTraffic(Box::new(HostNginxTrafficSnapshot {
+            checked_at: now,
+            installed: true,
+            active: true,
+            window_secs: 300,
+            summary: HostNginxTrafficSummaryDto::default(),
+            vhosts: Vec::new(),
+            default_unmatched: None,
+            lines_parsed: 0,
+            bytes_scanned: 0,
+            truncated: false,
+            upstreams_truncated: false,
+        })),
+        AgentResponse::HostNginxLogs(Box::new(HostNginxLogsResult {
+            checked_at: now,
+            log_kind: NginxLogKind::Access,
+            entries: Vec::new(),
+            bytes_scanned: 0,
+            truncated: false,
+        })),
         AgentResponse::Error {
             code: ErrorCode::InternalError,
             message: "synthetic error".to_owned(),
@@ -980,7 +1003,7 @@ fn exhaustive_agent_response_wire_roundtrip_covers_every_variant() {
 
     assert_eq!(
         seen.len(),
-        89,
+        91,
         "update all_agent_response_samples() whenever an AgentResponse variant is added"
     );
 }

@@ -23,6 +23,8 @@ pub const DEFAULT_SYSOPS_CRON_D_DIR: &str = "/etc/cron.d";
 pub const DEFAULT_SYSOPS_CRONTAB_PATH: &str = "/etc/crontab";
 /// Default `/etc/nginx` directory root.
 pub const DEFAULT_SYSOPS_NGINX_DIR: &str = "/etc/nginx";
+/// Default `/var/log/nginx` directory root for read-only traffic & log inspection.
+pub const DEFAULT_SYSOPS_NGINX_LOG_DIR: &str = "/var/log/nginx";
 /// Default `/etc/passwd` path used to verify cron job execution users.
 pub const DEFAULT_SYSOPS_PASSWD_PATH: &str = "/etc/passwd";
 /// Default Ubuntu/Debian reboot-required sentinel path.
@@ -41,6 +43,12 @@ pub const NGINX_TEST_STEP_TIMEOUT: Duration = Duration::from_secs(15);
 pub const NGINX_RELOAD_STEP_TIMEOUT: Duration = Duration::from_secs(15);
 /// Bounded DNS lookup timeout (`3s`) when verifying Nginx `proxy_pass` / `upstream server` hostnames against SSRF.
 pub const NGINX_DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
+/// Per-target TCP connect timeout for Nginx upstream health probes (`1,500ms`).
+pub const NGINX_UPSTREAM_PROBE_CONNECT_TIMEOUT: Duration = Duration::from_millis(1_500);
+/// Hard batch wall-clock deadline for all Nginx upstream health probes (`6s`).
+pub const NGINX_UPSTREAM_PROBE_BATCH_DEADLINE: Duration = Duration::from_secs(6);
+/// Maximum concurrent local/private TCP upstream probes per host inspection.
+pub const NGINX_UPSTREAM_PROBE_CONCURRENCY: usize = 4;
 /// Timeout passed via `-o DPkg::Lock::Timeout=15` to `apt-get`.
 pub const DPKG_LOCK_TIMEOUT_ARG: &str = "DPkg::Lock::Timeout=15";
 
@@ -97,6 +105,7 @@ pub struct SysOpsAgentConfig {
     pub cron_d_dir: PathBuf,
     pub crontab_path: PathBuf,
     pub nginx_dir: PathBuf,
+    pub nginx_log_dir: PathBuf,
     pub passwd_path: PathBuf,
     pub reboot_required_path: PathBuf,
     pub protected_firewall_tcp_ports: BTreeSet<u16>,
@@ -182,6 +191,11 @@ pub(crate) fn parse_sysops_config(
         map.remove("AGENT_SYSOPS_NGINX_DIR"),
         DEFAULT_SYSOPS_NGINX_DIR,
         "AGENT_SYSOPS_NGINX_DIR",
+    )?;
+    let nginx_log_dir = parse_abs_path(
+        map.remove("AGENT_SYSOPS_NGINX_LOG_DIR"),
+        DEFAULT_SYSOPS_NGINX_LOG_DIR,
+        "AGENT_SYSOPS_NGINX_LOG_DIR",
     )?;
     let passwd_path = parse_abs_path(
         map.remove("AGENT_SYSOPS_PASSWD_PATH"),
@@ -311,6 +325,7 @@ pub(crate) fn parse_sysops_config(
         cron_d_dir,
         crontab_path,
         nginx_dir,
+        nginx_log_dir,
         passwd_path,
         reboot_required_path,
         protected_firewall_tcp_ports,

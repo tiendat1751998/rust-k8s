@@ -24,6 +24,8 @@ pub struct ParsedNginxDirectives {
     pub listens: Vec<String>,
     pub proxy_passes: Vec<String>,
     pub ssl_cert_paths: Vec<String>,
+    pub access_log_paths: Vec<String>,
+    pub error_log_paths: Vec<String>,
 }
 
 /// Parses `nginx version: nginx/1.24.0 (...)` from `nginx -v` stderr.
@@ -100,6 +102,28 @@ pub fn parse_nginx_vhost_directives(content: &str) -> ParsedNginxDirectives {
                             && !out.ssl_cert_paths.iter().any(|p| p == &sanitized)
                         {
                             out.ssl_cert_paths.push(sanitized);
+                        }
+                    }
+                }
+                "access_log" | "error_log" => {
+                    let log_target = args[0].trim_matches(|c| matches!(c, '"' | '\'' | '{' | '}'));
+                    let lower = log_target.to_ascii_lowercase();
+                    if !log_target.is_empty()
+                        && lower != "off"
+                        && !lower.starts_with("syslog:")
+                        && !log_target.contains('$')
+                    {
+                        let sanitized = sanitize_single_line(log_target, 512);
+                        let dest = if directive == "access_log" {
+                            &mut out.access_log_paths
+                        } else {
+                            &mut out.error_log_paths
+                        };
+                        if !sanitized.is_empty()
+                            && dest.len() < 8
+                            && !dest.iter().any(|p| p == &sanitized)
+                        {
+                            dest.push(sanitized);
                         }
                     }
                 }

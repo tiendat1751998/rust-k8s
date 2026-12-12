@@ -49,9 +49,10 @@ use crate::script_runner::RunHostScriptRequest;
 use crate::sysops::{
     AddFirewallRuleRequest, ApplyHostNginxVhostRequest, DeleteFirewallRuleRequest,
     DeleteHostNginxVhostRequest, DeleteManagedCronJobRequest, InspectHostFirewallRequest,
-    InspectHostNginxRequest, IssueNginxTlsCertRequest, ListHostPackagesRequest,
-    ListHostSchedulesRequest, ReadHostNginxVhostRequest, RefreshAptIndexRequest,
-    SignalHostProcessRequest, UpgradeHostPackagesRequest, UpsertManagedCronJobRequest,
+    InspectHostNginxRequest, InspectHostNginxTrafficRequest, IssueNginxTlsCertRequest,
+    ListHostPackagesRequest, ListHostSchedulesRequest, QueryHostNginxLogsRequest,
+    ReadHostNginxVhostRequest, RefreshAptIndexRequest, SignalHostProcessRequest,
+    UpgradeHostPackagesRequest, UpsertManagedCronJobRequest,
 };
 use crate::systemd_units::ListSystemdUnitsRequest;
 
@@ -376,6 +377,8 @@ pub enum AgentCommand {
     RedisInspectDiagnostics(Box<RedisInspectDiagnosticsRequest>),
     DbExplain(Box<DbExplainRequest>),
     DbInspectLocks(Box<DbInspectLocksRequest>),
+    InspectHostNginxTraffic(InspectHostNginxTrafficRequest),
+    QueryHostNginxLogs(QueryHostNginxLogsRequest),
 }
 
 const fn default_stream_docker_log_tail() -> u32 {
@@ -701,6 +704,8 @@ enum AgentCommandDef {
     RedisInspectDiagnostics(Box<RedisInspectDiagnosticsRequest>),
     DbExplain(Box<DbExplainRequest>),
     DbInspectLocks(Box<DbInspectLocksRequest>),
+    InspectHostNginxTraffic(InspectHostNginxTrafficRequest),
+    QueryHostNginxLogs(QueryHostNginxLogsRequest),
 }
 
 impl<'de> Deserialize<'de> for AgentCommand {

@@ -176,6 +176,15 @@ impl HostFileJail {
         !self.allowed_roots.is_empty()
     }
 
+    /// Builds a read-only jail confined strictly to a single configured root (e.g. `/var/log/nginx`),
+    /// enforcing canonical root confinement, permanent secret denylists, and `O_NOFOLLOW` + `fstat` checks.
+    pub fn from_fixed_readonly_root(root: PathBuf) -> Self {
+        Self {
+            allowed_roots: vec![root],
+            dynamic_denied_paths: Vec::new(),
+        }
+    }
+
     /// Resolves and validates `raw` against allowed roots, permanent/dynamic denylists, and symlinks.
     pub fn resolve_path(
         &self,

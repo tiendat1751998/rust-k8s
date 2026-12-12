@@ -2,6 +2,8 @@ import { apiClient, type ApiEnvelope } from '@/api/client';
 
 export const MIN_WINDOW_SECS = 15;
 export const MAX_WINDOW_SECS = 86_400;
+export const MIN_ESCALATION_MINS = 1;
+export const MAX_ESCALATION_MINS = 1_440;
 
 export const METRIC_KIND = {
   CPU_PCT: 'cpu_pct',
@@ -143,6 +145,8 @@ export interface AlertRuleDto {
   severity: AlertSeverity;
   target_scope: AlertRuleTargetScope;
   notify_channels: NotifyChannelConfig[];
+  escalation_after_mins?: number | null;
+  escalation_channels?: unknown[];
   silenced_until: string | null;
   enabled: boolean;
   created_at: string;
@@ -158,6 +162,8 @@ export interface CreateAlertRuleRequest {
   severity: AlertSeverity;
   target_scope?: AlertRuleTargetScope;
   notify_channels?: NotifyChannelConfig[];
+  escalation_after_mins?: number | null;
+  escalation_channels?: unknown[];
   silenced_until?: string | null;
   enabled?: boolean;
 }
@@ -171,6 +177,8 @@ export interface UpdateAlertRuleRequest {
   severity?: AlertSeverity;
   target_scope?: AlertRuleTargetScope;
   notify_channels?: NotifyChannelConfig[];
+  escalation_after_mins?: number | null;
+  escalation_channels?: unknown[];
   silenced_until?: string | null;
   enabled?: boolean;
 }
@@ -188,6 +196,7 @@ export interface IncidentDto {
   acknowledged_by: string | null;
   opened_at: string;
   resolved_at: string | null;
+  escalated_at?: string | null;
 }
 
 export interface SloSummaryDto {

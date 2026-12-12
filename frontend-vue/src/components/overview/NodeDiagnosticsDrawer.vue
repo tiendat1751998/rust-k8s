@@ -7,6 +7,7 @@ import {
   type NodeMetricsSummary,
 } from '@/api/telemetry';
 import { getHost, type HostSummaryDto } from '@/api/hosts';
+import { DASHBOARD_TIME_RANGES } from '@/api/observabilityDash';
 import type { WorkloadSummary } from '@/api/workloads';
 import SlideOverDrawer from '@/components/common/SlideOverDrawer.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
@@ -33,24 +34,37 @@ const NODE_STATUS = {
   ONLINE: 'online',
 } as const;
 
-const props = defineProps<{
-  open: boolean;
-  node: NodeMetricsSummary | null;
-  workloads: WorkloadSummary[];
-}>();
+const props = withDefaults(
+  defineProps<{
+    open: boolean;
+    node: NodeMetricsSummary | null;
+    workloads: WorkloadSummary[];
+    initialRange?: MetricsRange;
+    syncScope?: string;
+  }>(),
+  {
+    initialRange: '15m',
+    syncScope: undefined,
+  },
+);
 
 const emit = defineEmits<{
   close: [];
 }>();
 
-const RANGES: MetricsRange[] = ['15m', '1h', '6h', '24h'];
+const RANGES: readonly MetricsRange[] = DASHBOARD_TIME_RANGES;
 
-const selectedRange = ref<MetricsRange>('15m');
+const selectedRange = ref<MetricsRange>(props.initialRange);
 const loading = ref(false);
 const seriesError = ref<string | null>(null);
 const points = ref<NodeMetricPoint[]>([]);
 const hostInfo = ref<HostSummaryDto | null>(null);
 const deepTelemetryOpen = ref(false);
+
+const resolvedSyncScope = computed<string | undefined>(() => {
+  if (props.syncScope?.trim()) return props.syncScope.trim();
+  return props.node ? `host:${props.node.node_id}` : undefined;
+});
 
 let controller: AbortController | null = null;
 
@@ -124,6 +138,15 @@ async function loadDetails(): Promise<void> {
 }
 
 watch(
+  () => props.open,
+  (isOpen) => {
+    if (isOpen) {
+      selectedRange.value = props.initialRange;
+    }
+  },
+);
+
+watch(
   [() => props.open, () => props.node?.node_id, selectedRange],
   ([isOpen]) => {
     if (isOpen && props.node) {
@@ -181,6 +204,8 @@ onUnmounted(() => {
         :avg-rtt-ms="node.status === NODE_STATUS.OFFLINE ? null : node.tunnel_rtt_ms"
         :title="`${selectedRange.toUpperCase()} Node Saturation`"
         :window-label="selectedRange"
+        :sync-scope="resolvedSyncScope"
+        :chart-id="`drawer-node-${node.node_id}`"
         compact
       />
 

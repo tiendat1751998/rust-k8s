@@ -4,7 +4,9 @@ import {
   ALERT_METRICS,
   ALERT_OPERATORS,
   ALERT_SEVERITIES,
+  MAX_ESCALATION_MINS,
   MAX_WINDOW_SECS,
+  MIN_ESCALATION_MINS,
   MIN_WINDOW_SECS,
   alertMetricDisplayLabel,
   createAlertRule,
@@ -20,7 +22,7 @@ import {
   type NotifyChannelConfig,
 } from '@/api/alerts';
 import type { HostSummaryDto } from '@/api/hosts';
-import { CHANNEL_KIND } from '@/api/settings';
+import { CHANNEL_KIND, type ChannelKind } from '@/api/settings';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import { alertOperatorSymbol, capitalizeLabel, isAbortError } from '@/utils/format';
 import { MODAL_SELECT_UI } from '@/utils/selectUi';
@@ -49,6 +51,15 @@ const webhookUrlId = `rule-wh-url-${useId()}`;
 const webhookSecId = `rule-wh-sec-${useId()}`;
 const tgChatId = `rule-tg-chat-${useId()}`;
 const tgTokId = `rule-tg-tok-${useId()}`;
+const escMinsId = `rule-esc-mins-${useId()}`;
+
+const ESCALATION_CHANNEL_OPTIONS: ReadonlyArray<{ kind: ChannelKind; label: string }> = [
+  { kind: CHANNEL_KIND.WEBHOOK, label: 'Webhook' },
+  { kind: CHANNEL_KIND.TELEGRAM, label: 'Telegram' },
+  { kind: CHANNEL_KIND.SLACK, label: 'Slack' },
+  { kind: CHANNEL_KIND.DISCORD, label: 'Discord' },
+  { kind: CHANNEL_KIND.EMAIL, label: 'Email (SMTP)' },
+];
 
 const name = ref('');
 const metricName = ref<MetricKind>('cpu_pct');
@@ -68,6 +79,12 @@ const telegramToken = ref('');
 const slackEnabled = ref(false);
 const discordEnabled = ref(false);
 const emailEnabled = ref(false);
+const escalationAfterMinsRaw = ref('');
+const escalationWebhook = ref(false);
+const escalationTelegram = ref(false);
+const escalationSlack = ref(false);
+const escalationDiscord = ref(false);
+const escalationEmail = ref(false);
 const revealWebhookSecret = ref(false);
 const revealBotToken = ref(false);
 const submitting = ref(false);
@@ -118,6 +135,41 @@ function toLocalDatetimeInput(iso: string | null): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+function entryMatchesChannelKind(entry: unknown, channelKind: ChannelKind): boolean {
+  if (entry === channelKind) return true;
+  return (
+    typeof entry === 'object' &&
+    entry !== null &&
+    'kind' in entry &&
+    (entry as { kind?: unknown }).kind === channelKind
+  );
+}
+
+function getEscalationToggle(channelKind: ChannelKind): boolean {
+  if (channelKind === CHANNEL_KIND.WEBHOOK) return escalationWebhook.value;
+  if (channelKind === CHANNEL_KIND.TELEGRAM) return escalationTelegram.value;
+  if (channelKind === CHANNEL_KIND.SLACK) return escalationSlack.value;
+  if (channelKind === CHANNEL_KIND.DISCORD) return escalationDiscord.value;
+  return escalationEmail.value;
+}
+
+function setEscalationToggle(channelKind: ChannelKind, checked: boolean): void {
+  if (channelKind === CHANNEL_KIND.WEBHOOK) escalationWebhook.value = checked;
+  else if (channelKind === CHANNEL_KIND.TELEGRAM) escalationTelegram.value = checked;
+  else if (channelKind === CHANNEL_KIND.SLACK) escalationSlack.value = checked;
+  else if (channelKind === CHANNEL_KIND.DISCORD) escalationDiscord.value = checked;
+  else escalationEmail.value = checked;
+}
+
+function clearEscalation(): void {
+  escalationAfterMinsRaw.value = '';
+  escalationWebhook.value = false;
+  escalationTelegram.value = false;
+  escalationSlack.value = false;
+  escalationDiscord.value = false;
+  escalationEmail.value = false;
+}
+
 function populateFromRule(rule: AlertRuleDto | null): void {
   errorMessage.value = null;
   dryRunResult.value = null;
@@ -143,6 +195,7 @@ function populateFromRule(rule: AlertRuleDto | null): void {
     slackEnabled.value = false;
     discordEnabled.value = false;
     emailEnabled.value = false;
+    clearEscalation();
     return;
   }
   name.value = rule.name;
@@ -155,25 +208,30 @@ function populateFromRule(rule: AlertRuleDto | null): void {
   silencedUntilLocal.value = toLocalDatetimeInput(rule.silenced_until);
   enabled.value = rule.enabled;
 
-  const wh = rule.notify_channels.find((c) => c === 'webhook' || (typeof c === 'object' && c.kind === 'webhook'));
+  const wh = rule.notify_channels.find((c) => entryMatchesChannelKind(c, CHANNEL_KIND.WEBHOOK));
   webhookEnabled.value = Boolean(wh);
-  webhookUrl.value = typeof wh === 'object' ? (wh.url ?? '') : '';
-  webhookSecret.value = typeof wh === 'object' ? (wh.secret ?? '') : '';
+  webhookUrl.value = typeof wh === 'object' && 'url' in wh ? (wh.url ?? '') : '';
+  webhookSecret.value = typeof wh === 'object' && 'secret' in wh ? (wh.secret ?? '') : '';
 
-  const tg = rule.notify_channels.find((c) => c === 'telegram' || (typeof c === 'object' && c.kind === 'telegram'));
+  const tg = rule.notify_channels.find((c) => entryMatchesChannelKind(c, CHANNEL_KIND.TELEGRAM));
   telegramEnabled.value = Boolean(tg);
-  telegramChat.value = typeof tg === 'object' ? (tg.chat_id ?? '') : '';
-  telegramToken.value = typeof tg === 'object' ? (tg.bot_token ?? '') : '';
+  telegramChat.value = typeof tg === 'object' && 'chat_id' in tg ? (tg.chat_id ?? '') : '';
+  telegramToken.value = typeof tg === 'object' && 'bot_token' in tg ? (tg.bot_token ?? '') : '';
 
-  slackEnabled.value = rule.notify_channels.some(
-    (c) => c === CHANNEL_KIND.SLACK || (typeof c === 'object' && c.kind === CHANNEL_KIND.SLACK),
-  );
-  discordEnabled.value = rule.notify_channels.some(
-    (c) => c === CHANNEL_KIND.DISCORD || (typeof c === 'object' && c.kind === CHANNEL_KIND.DISCORD),
-  );
-  emailEnabled.value = rule.notify_channels.some(
-    (c) => c === CHANNEL_KIND.EMAIL || (typeof c === 'object' && c.kind === CHANNEL_KIND.EMAIL),
-  );
+  slackEnabled.value = rule.notify_channels.some((c) => entryMatchesChannelKind(c, CHANNEL_KIND.SLACK));
+  discordEnabled.value = rule.notify_channels.some((c) => entryMatchesChannelKind(c, CHANNEL_KIND.DISCORD));
+  emailEnabled.value = rule.notify_channels.some((c) => entryMatchesChannelKind(c, CHANNEL_KIND.EMAIL));
+
+  escalationAfterMinsRaw.value =
+    rule.escalation_after_mins !== null && rule.escalation_after_mins !== undefined
+      ? String(rule.escalation_after_mins)
+      : '';
+  const escList = Array.isArray(rule.escalation_channels) ? rule.escalation_channels : [];
+  escalationWebhook.value = escList.some((c) => entryMatchesChannelKind(c, CHANNEL_KIND.WEBHOOK));
+  escalationTelegram.value = escList.some((c) => entryMatchesChannelKind(c, CHANNEL_KIND.TELEGRAM));
+  escalationSlack.value = escList.some((c) => entryMatchesChannelKind(c, CHANNEL_KIND.SLACK));
+  escalationDiscord.value = escList.some((c) => entryMatchesChannelKind(c, CHANNEL_KIND.DISCORD));
+  escalationEmail.value = escList.some((c) => entryMatchesChannelKind(c, CHANNEL_KIND.EMAIL));
 }
 
 function applyPreset(preset: AlertRulePresetDto): void {
@@ -204,6 +262,29 @@ async function loadPresets(): Promise<void> {
   }
 }
 
+function findExistingEscalationChannels(channelKind: ChannelKind): unknown[] {
+  const list = Array.isArray(props.rule?.escalation_channels) ? props.rule.escalation_channels : [];
+  return list.filter(
+    (c) => typeof c === 'object' && c !== null && entryMatchesChannelKind(c, channelKind),
+  );
+}
+
+function buildEscalationChannels(): unknown[] {
+  const out: unknown[] = [];
+  for (const opt of ESCALATION_CHANNEL_OPTIONS) {
+    if (getEscalationToggle(opt.kind)) {
+      const existing = findExistingEscalationChannels(opt.kind);
+      if (existing.length > 0) out.push(...existing);
+      else out.push(opt.kind);
+    }
+  }
+  return out;
+}
+
+const hasAnyEscalationInput = computed<boolean>(
+  () => String(escalationAfterMinsRaw.value ?? '').trim() !== '' || buildEscalationChannels().length > 0,
+);
+
 const validationError = computed(() => {
   const trimmedName = name.value.trim();
   if (!trimmedName || trimmedName.length > 128) return 'Rule name must be 1 to 128 characters.';
@@ -212,6 +293,19 @@ const validationError = computed(() => {
   const w = Number(windowRaw.value);
   if (!Number.isInteger(w) || w < MIN_WINDOW_SECS || w > MAX_WINDOW_SECS) {
     return `Window seconds must be an integer between ${MIN_WINDOW_SECS} and ${MAX_WINDOW_SECS}.`;
+  }
+  const minsTrimmed = String(escalationAfterMinsRaw.value ?? '').trim();
+  const escChannels = buildEscalationChannels();
+  if (minsTrimmed !== '') {
+    const mins = Number(minsTrimmed);
+    if (!Number.isInteger(mins) || mins < MIN_ESCALATION_MINS || mins > MAX_ESCALATION_MINS) {
+      return `Escalation delay must be an integer between ${MIN_ESCALATION_MINS} and ${MAX_ESCALATION_MINS} minutes.`;
+    }
+    if (escChannels.length === 0) {
+      return 'Select at least one Stage-2 escalation channel when an escalation delay is set.';
+    }
+  } else if (escChannels.length > 0) {
+    return `Enter an escalation delay (${MIN_ESCALATION_MINS} to ${MAX_ESCALATION_MINS} minutes) when Stage-2 escalation channels are selected.`;
   }
   return null;
 });
@@ -290,6 +384,10 @@ function buildRulePayload() {
   } else {
     delete nextScope.node_id;
   }
+  const escChannels = buildEscalationChannels();
+  const minsTrimmed = String(escalationAfterMinsRaw.value ?? '').trim();
+  const escalationAfterMins =
+    minsTrimmed !== '' && escChannels.length > 0 ? Number(minsTrimmed) : null;
   return {
     name: name.value.trim(),
     metric_name: metricName.value,
@@ -299,6 +397,8 @@ function buildRulePayload() {
     severity: severity.value,
     target_scope: nextScope,
     notify_channels: buildChannels(),
+    escalation_after_mins: escalationAfterMins,
+    escalation_channels: escalationAfterMins !== null ? escChannels : [],
     silenced_until: silencedIso,
     enabled: enabled.value,
   };
@@ -571,6 +671,50 @@ async function submitRule(): Promise<void> {
             </div>
           </div>
 
+          <div class="channels-box" data-testid="rule-escalation-section">
+            <div class="esc-head">
+              <span class="field-label">Stage-2 Escalation (Optional)</span>
+              <button
+                v-if="hasAnyEscalationInput"
+                type="button"
+                class="btn btn-ghost btn-xs"
+                data-testid="rule-escalation-clear-btn"
+                @click="clearEscalation"
+              >
+                Clear Escalation
+              </button>
+            </div>
+            <div class="field-group">
+              <label :for="escMinsId" class="field-label">Escalate Unacknowledged Incident After</label>
+              <div class="input-unit-group">
+                <input
+                  :id="escMinsId"
+                  v-model="escalationAfterMinsRaw"
+                  data-testid="rule-escalation-mins-input"
+                  type="number"
+                  :min="MIN_ESCALATION_MINS"
+                  :max="MAX_ESCALATION_MINS"
+                  step="1"
+                  class="input font-mono text-right"
+                  placeholder="Disabled (1-1440)"
+                />
+                <span class="input-unit-addon">min</span>
+              </div>
+            </div>
+            <div class="esc-channels-grid">
+              <label v-for="opt in ESCALATION_CHANNEL_OPTIONS" :key="opt.kind" class="switch-card">
+                <span>{{ opt.label }}</span>
+                <input
+                  type="checkbox"
+                  class="ui-switch"
+                  :checked="getEscalationToggle(opt.kind)"
+                  :data-testid="`rule-escalation-channel-${opt.kind}`"
+                  @change="setEscalationToggle(opt.kind, ($event.target as HTMLInputElement).checked)"
+                />
+              </label>
+            </div>
+          </div>
+
           <label class="switch-card">
             <span>Rule Enabled</span>
             <input v-model="enabled" type="checkbox" class="ui-switch" />
@@ -657,6 +801,8 @@ async function submitRule(): Promise<void> {
 .preset-name { font-size: var(--text-caption); font-weight: 600; }
 .preset-meta { font-size: 11px; color: var(--text-muted); }
 .extra-channels-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.esc-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.esc-channels-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; }
 .dry-run-card { padding: 12px; display: flex; flex-direction: column; gap: 8px; }
 .dry-run-head, .dry-run-badges { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .dry-run-summary { display: flex; flex-direction: column; gap: 2px; font-size: var(--text-caption); }

@@ -226,9 +226,19 @@ function ackActor(actorId: string | null) {
                 @click="emit('select', inc)"
               >
                 <div class="item-top-row">
-                  <span class="badge" :class="severityBadgeClass(inc.severity)">
-                    {{ capitalizeLabel(inc.severity) }}
-                  </span>
+                  <div class="item-badge-group">
+                    <span class="badge" :class="severityBadgeClass(inc.severity)">
+                      {{ capitalizeLabel(inc.severity) }}
+                    </span>
+                    <span
+                      v-if="inc.escalated_at"
+                      class="badge badge-amber font-mono"
+                      data-testid="incident-escalated-badge"
+                      :title="`Escalated at ${formatUtcTimestamp(inc.escalated_at)}`"
+                    >
+                      Escalated
+                    </span>
+                  </div>
                   <StatusDot :status="inc.status" />
                 </div>
                 <span class="incident-item-title font-semibold">{{ inc.title }}</span>
@@ -266,6 +276,14 @@ function ackActor(actorId: string | null) {
           <div class="detail-badges">
             <span class="badge" :class="severityBadgeClass(selectedIncident.severity)">
               {{ capitalizeLabel(selectedIncident.severity) }}
+            </span>
+            <span
+              v-if="selectedIncident.escalated_at"
+              class="badge badge-amber font-mono"
+              data-testid="incident-escalated-badge"
+              :title="`Escalated at ${formatUtcTimestamp(selectedIncident.escalated_at)}`"
+            >
+              Escalated
             </span>
             <StatusDot :status="selectedIncident.status" />
           </div>
@@ -333,6 +351,10 @@ function ackActor(actorId: string | null) {
           <div class="kv-row">
             <dt>Fired At</dt>
             <dd class="font-mono">{{ formatUtcTimestamp(selectedIncident.opened_at) }}</dd>
+          </div>
+          <div v-if="selectedIncident.escalated_at" class="kv-row">
+            <dt>Escalated At</dt>
+            <dd class="font-mono">{{ formatUtcTimestamp(selectedIncident.escalated_at) }}</dd>
           </div>
           <div class="kv-row">
             <dt>Acknowledged By</dt>
@@ -443,6 +465,13 @@ function ackActor(actorId: string | null) {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+}
+
+.item-badge-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
 }
 
 .incident-item-title {

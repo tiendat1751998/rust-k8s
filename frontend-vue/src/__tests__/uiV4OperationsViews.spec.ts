@@ -180,11 +180,19 @@ describe('UI v4 Wave B1 Operations Views (/, /hosts, /workloads, /logs)', () => 
     await router.isReady();
 
     let seriesPointsPayload = [makePoint(0, 18), makePoint(1, 31), makePoint(2, 42.5)];
+    let holdNextFetch = false;
     const rangeCalls: string[] = [];
-    const seenSignals: AbortSignal[] = [];
+    const inFlightSignals: AbortSignal[] = [];
 
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
-      if (init?.signal) seenSignals.push(init.signal);
+      if (holdNextFetch && init?.signal) {
+        inFlightSignals.push(init.signal);
+        return new Promise<Response>((_resolve, reject) => {
+          init.signal?.addEventListener('abort', () =>
+            reject(new DOMException('Aborted', 'AbortError')),
+          );
+        });
+      }
       const url = String(input);
       if (url.includes('/api/v1/metrics/overview')) {
         return jsonRes({
@@ -287,12 +295,12 @@ describe('UI v4 Wave B1 Operations Views (/, /hosts, /workloads, /logs)', () => 
     expect(mobileCards[1].findAll('.m-metric-tile [role="meter"]').length).toBeGreaterThanOrEqual(3);
     expect(mobileCards[1].text()).toContain('43%');
 
-    // SaturationTrendsCanvas pill range selector switches to 1h and fetches real series
+    // Global TimeRangeBar range selector switches to 1h and fetches real series
     const trends = wrapper.findComponent(SaturationTrendsCanvas);
-    await trends.find('[data-testid="trends-range-1h"]').trigger('click');
+    await wrapper.find('[data-testid="time-range-1h"]').trigger('click');
     await flushPromises();
     expect(rangeCalls.some((u) => u.includes('range=1h'))).toBe(true);
-    expect(trends.find('[data-testid="trends-range-1h"]').attributes('aria-pressed')).toBe('true');
+    expect(wrapper.find('[data-testid="time-range-1h"]').attributes('aria-pressed')).toBe('true');
 
     // Honest degraded sparkline (< 2 real points) falls back to baseline <line> and EmptyState
     seriesPointsPayload = [makePoint(0, 22)];
@@ -330,8 +338,12 @@ describe('UI v4 Wave B1 Operations Views (/, /hosts, /workloads, /logs)', () => 
     expect(diagEmptyPanels.some((el) => el.textContent?.includes('No running containers or pods bound to this node.'))).toBe(true);
     emptyDiagDrawer.unmount();
 
+    holdNextFetch = true;
+    await wrapper.find('[data-testid="overview-refresh-btn"]').trigger('click');
+    await nextTick();
+    expect(inFlightSignals.length).toBeGreaterThan(0);
     wrapper.unmount();
-    expect(seenSignals.every((s) => s.aborted)).toBe(true);
+    expect(inFlightSignals.every((s) => s.aborted)).toBe(true);
   });
 
   it('HostsView, PgHaTab, ConfigDriftTab, K8sNodeRescueDrawer, and HostDetailDrawer adopt Bento, MetricBar, and EmptyState', async () => {

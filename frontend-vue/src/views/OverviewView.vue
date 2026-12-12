@@ -1,7 +1,9 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
+import { useRoute } from 'vue-router';
 import { listAlertRules } from '@/api/alerts';
 import { listBackupPolicies } from '@/api/backups';
+import { isDashboardTimeRange } from '@/api/observabilityDash';
 import { getWorkspaceSettings } from '@/api/settings';
 import {
   fetchNodeMetricsSeries,
@@ -9,15 +11,19 @@ import {
   fetchReadinessSnapshot,
   getFleetMetrics,
   type ControlPlaneMetricsSnapshot,
+  type FleetMetricsSeriesResponse,
+  type FleetTopNodesDto,
   type MetricsRange,
   type NodeMetricPoint,
   type NodeMetricsSummary,
   type OverviewMetricsResponse,
 } from '@/api/telemetry';
 import { listWorkloads, type WorkloadSummary } from '@/api/workloads';
+import { useSwrQuery } from '@/composables/useSwrQuery';
 import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
 import PageHeader from '@/components/common/PageHeader.vue';
+import TimeRangeBar from '@/components/common/TimeRangeBar.vue';
 import CompactSummaryStrip, {
   type SummaryStripItem,
 } from '@/components/common/CompactSummaryStrip.vue';
@@ -30,6 +36,7 @@ import MetricBar from '@/components/common/MetricBar.vue';
 import OnboardingChecklistCard from '@/components/overview/OnboardingChecklistCard.vue';
 import SaturationTrendsCanvas from '@/components/overview/SaturationTrendsCanvas.vue';
 import FleetHostMapCard from '@/components/overview/FleetHostMapCard.vue';
+import DatadogTopNCard from '@/components/overview/DatadogTopNCard.vue';
 import NodeDiagnosticsDrawer from '@/components/overview/NodeDiagnosticsDrawer.vue';
 import {
   computeRatioPct,
@@ -58,60 +65,213 @@ const RUNTIME_FILTER = {
   KUBERNETES: 'kubernetes',
 } as const;
 
+const SERIES_SCOPE = {
+  ALL: 'all',
+} as const;
+
+const LIVE_POLL_INTERVAL_MS = 10_000;
+const OVERVIEW_SYNC_SCOPE = 'overview';
 const WORKLOAD_RUNNING_STATES = new Set(['ready', 'running', 'available', 'active']);
 
 type RuntimeFilter = (typeof RUNTIME_FILTER)[keyof typeof RUNTIME_FILTER];
 type StatusFilter = typeof NODE_STATE.ALL | typeof NODE_STATE.UNHEALTHY | typeof NODE_STATE.ONLINE;
-
-const TREND_RANGES: MetricsRange[] = ['15m', '1h', '6h', '24h'];
-const SERIES_SCOPE = {
-  ALL: 'all',
-} as const;
 
 type OverviewNodeRow = NodeMetricsSummary & {
   mem_pct: number | null;
   disk_pct: number | null;
 };
 
+interface OverviewBundle {
+  overview: OverviewMetricsResponse;
+  workloads: WorkloadSummary[];
+  openAlerts: number;
+  promSnap: ControlPlaneMetricsSnapshot | null;
+  hasAlertRuleOrChannel: boolean;
+  hasBackupPolicy: boolean;
+  lastSyncIso: string;
+}
+
+interface SeriesBundle {
+  points: NodeMetricPoint[];
+  fleetSeries: FleetMetricsSeriesResponse | null;
+}
+
+const route = useRoute();
 const app = useAppStore();
 const auth = useAuthStore();
-const overview = ref<OverviewMetricsResponse | null>(null);
-const workloads = ref<WorkloadSummary[]>([]);
-const seriesPoints = ref<NodeMetricPoint[]>([]);
-const selectedRange = ref<MetricsRange>('15m');
-const selectedSeriesNodeId = ref<string>(SERIES_SCOPE.ALL);
-const promSnap = ref<ControlPlaneMetricsSnapshot | null>(null);
-const openAlerts = ref<number>(0);
-const hasAlertRuleOrChannel = ref(false);
-const hasBackupPolicy = ref(false);
-const onboardingReady = ref(false);
 
-const loading = ref(true);
-const refreshing = ref(false);
-const errorMessage = ref<string | null>(null);
-const lastSyncIso = ref<string | null>(null);
+const selectedRange = ref<MetricsRange>(
+  isDashboardTimeRange(route.query.range) ? route.query.range : '15m',
+);
+const isLivePolling = ref<boolean>(true);
+const selectedSeriesNodeId = ref<string>(SERIES_SCOPE.ALL);
 const search = ref('');
 const runtimeFilter = ref<RuntimeFilter>(RUNTIME_FILTER.ALL);
 const statusFilter = ref<StatusFilter>(NODE_STATE.ALL);
 const viewMode = ref<'table' | 'cards'>('table');
 const selectedNode = ref<NodeMetricsSummary | null>(null);
+const cachedTopNodes = ref<FleetTopNodesDto | null>(null);
 
-let activeController: AbortController | null = null;
-let rangeController: AbortController | null = null;
-let pollTimer: ReturnType<typeof setInterval> | null = null;
-let seriesEpoch = 0;
+let forceIncidentsNext = false;
 
-const asNode = (row: Record<string, unknown>): OverviewNodeRow =>
-  row as unknown as OverviewNodeRow;
+const swrRefreshMs = computed(() => (isLivePolling.value ? LIVE_POLL_INTERVAL_MS : 0));
+
+const overviewQuery = useSwrQuery<OverviewBundle>(
+  'overview:summary',
+  async (signal) => {
+    const forceIncidents = forceIncidentsNext;
+    forceIncidentsNext = false;
+    const [ovRes, wlRes, openIncidentsList, prom, rulesRes, policiesRes, settingsRes] =
+      await Promise.all([
+        fetchOverviewMetrics(signal),
+        listWorkloads({ limit: 100 }, signal).catch(() => null),
+        app.refreshOpenIncidents({ force: forceIncidents, signal }).catch(() => []),
+        fetchReadinessSnapshot(signal),
+        auth.isOperatorOrHigher
+          ? listAlertRules({ limit: 1 }, signal).catch(() => null)
+          : Promise.resolve(null),
+        auth.isOperatorOrHigher
+          ? listBackupPolicies({ limit: 1 }, signal).catch(() => null)
+          : Promise.resolve(null),
+        auth.isAdmin
+          ? getWorkspaceSettings(signal).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+
+    const hasRules = Boolean(rulesRes && Array.isArray(rulesRes.data) && rulesRes.data.length > 0);
+    const settingsDto =
+      settingsRes?.data && typeof settingsRes.data === 'object' && !Array.isArray(settingsRes.data)
+        ? settingsRes.data
+        : null;
+    const hasChannel = Boolean(
+      settingsDto?.webhook_url?.trim() || settingsDto?.telegram_chat_id?.trim(),
+    );
+    return {
+      overview: ovRes.data,
+      workloads: wlRes?.data?.items ?? [],
+      openAlerts: openIncidentsList.length,
+      promSnap: prom,
+      hasAlertRuleOrChannel: hasRules || hasChannel,
+      hasBackupPolicy: Boolean(
+        policiesRes && Array.isArray(policiesRes.data) && policiesRes.data.length > 0,
+      ),
+      lastSyncIso: ovRes.data.checked_at ?? new Date().toISOString(),
+    };
+  },
+  {
+    staleTimeMs: 0,
+    refreshIntervalMs: swrRefreshMs,
+  },
+);
+
+const overview = computed<OverviewMetricsResponse | null>(
+  () => overviewQuery.data.value?.overview ?? null,
+);
+const workloads = computed<WorkloadSummary[]>(() => overviewQuery.data.value?.workloads ?? []);
+const promSnap = computed<ControlPlaneMetricsSnapshot | null>(
+  () => overviewQuery.data.value?.promSnap ?? null,
+);
+const openAlerts = computed<number>(() => overviewQuery.data.value?.openAlerts ?? 0);
+const hasAlertRuleOrChannel = computed<boolean>(
+  () => overviewQuery.data.value?.hasAlertRuleOrChannel ?? false,
+);
+const hasBackupPolicy = computed<boolean>(
+  () => overviewQuery.data.value?.hasBackupPolicy ?? false,
+);
+const onboardingReady = computed<boolean>(() => Boolean(overviewQuery.data.value));
+const lastSyncIso = computed<string | null>(
+  () => overviewQuery.data.value?.lastSyncIso ?? null,
+);
 
 const nodes = computed<NodeMetricsSummary[]>(() => overview.value?.nodes ?? []);
 const onlineNodes = computed<NodeMetricsSummary[]>(() =>
   nodes.value.filter((n) => n.status !== NODE_STATE.OFFLINE),
 );
+
+watch(onlineNodes, (available) => {
+  if (
+    selectedSeriesNodeId.value !== SERIES_SCOPE.ALL &&
+    !available.some((n) => n.node_id === selectedSeriesNodeId.value)
+  ) {
+    selectedSeriesNodeId.value = SERIES_SCOPE.ALL;
+  }
+});
+
+const seriesQueryKey = computed<string | null>(() => {
+  if (!overview.value) return null;
+  return `overview:series:${selectedRange.value}:${selectedSeriesNodeId.value}`;
+});
+
+const seriesQuery = useSwrQuery<SeriesBundle>(
+  seriesQueryKey,
+  async (signal) => {
+    const availableOnline = onlineNodes.value;
+    if (availableOnline.length === 0) {
+      return { points: [], fleetSeries: null };
+    }
+    if (selectedSeriesNodeId.value === SERIES_SCOPE.ALL) {
+      const fleetRes = await getFleetMetrics(
+        selectedRange.value,
+        signal,
+        availableOnline.map((n) => n.node_id),
+      ).catch((err) => {
+        if (isAbortError(err)) throw err;
+        return null;
+      });
+      const fleetData = fleetRes?.data ?? null;
+      if (fleetData?.top_nodes) {
+        cachedTopNodes.value = fleetData.top_nodes;
+      }
+      return {
+        points: fleetData?.points ?? [],
+        fleetSeries: fleetData,
+      };
+    }
+
+    const ser = await fetchNodeMetricsSeries(
+      selectedSeriesNodeId.value,
+      selectedRange.value,
+      signal,
+    ).catch((err) => {
+      if (isAbortError(err)) throw err;
+      return null;
+    });
+    return {
+      points: ser?.data?.points ?? [],
+      fleetSeries: null,
+    };
+  },
+  {
+    staleTimeMs: 0,
+    refreshIntervalMs: swrRefreshMs,
+  },
+);
+
+const fleetSeries = computed<FleetMetricsSeriesResponse | null>(
+  () => seriesQuery.data.value?.fleetSeries ?? null,
+);
+const topNodes = computed<FleetTopNodesDto | null>(
+  () => fleetSeries.value?.top_nodes ?? cachedTopNodes.value,
+);
+const seriesPoints = computed<NodeMetricPoint[]>(() => seriesQuery.data.value?.points ?? []);
+
+const loading = computed<boolean>(() => overviewQuery.isLoading.value && !overview.value);
+const isValidating = computed<boolean>(
+  () => overviewQuery.isValidating.value || seriesQuery.isValidating.value,
+);
+const errorMessage = computed<string | null>(() => overviewQuery.error.value?.message ?? null);
+const lastUpdated = computed<string | number | null>(
+  () => overviewQuery.updatedAt.value ?? lastSyncIso.value,
+);
+
+const asNode = (row: Record<string, unknown>): OverviewNodeRow =>
+  row as unknown as OverviewNodeRow;
+
 const selectedSeriesNodeName = computed<string | null>(() => {
   if (selectedSeriesNodeId.value === SERIES_SCOPE.ALL) return null;
   return onlineNodes.value.find((n) => n.node_id === selectedSeriesNodeId.value)?.hostname ?? null;
 });
+
 const saturationTitle = computed<string>(() => {
   const prefix = selectedRange.value === '15m' ? '15-Minute' : selectedRange.value.toUpperCase();
   return selectedSeriesNodeName.value
@@ -123,21 +283,59 @@ function openInspect(node: NodeMetricsSummary): void {
   selectedNode.value = node;
 }
 
+function openNodeDrawer(nodeId: string): void {
+  const existing = nodes.value.find((n) => n.node_id === nodeId);
+  if (existing) {
+    selectedNode.value = existing;
+    return;
+  }
+  const allTop = topNodes.value
+    ? [
+        ...topNodes.value.cpu_pct,
+        ...topNodes.value.mem_pct,
+        ...topNodes.value.disk_pct,
+        ...topNodes.value.net_bytes_sec,
+      ]
+    : [];
+  const topHit = allTop.find((e) => e.node_id === nodeId);
+  if (!topHit) return;
+  selectedNode.value = {
+    node_id: topHit.node_id,
+    hostname: topHit.hostname,
+    runtime_kind: topHit.runtime_kind,
+    status: topHit.status,
+    cpu_pct: null,
+    mem_used_bytes: null,
+    mem_total_bytes: null,
+    disk_used_bytes: null,
+    disk_total_bytes: null,
+    net_rx_bytes_sec: null,
+    net_tx_bytes_sec: null,
+    load_1m: null,
+    tunnel_rtt_ms: null,
+    checked_at: null,
+  };
+}
+
 const statusRank = (status: string): number =>
   status === NODE_STATE.OFFLINE ? 0 : status === NODE_STATE.DEGRADED ? 1 : 2;
 
 function nodeRowMemPct(row: NodeMetricsSummary): number | null {
-  return row.status === NODE_STATE.OFFLINE ? null : computeRatioPct(row.mem_used_bytes, row.mem_total_bytes);
+  return row.status === NODE_STATE.OFFLINE
+    ? null
+    : computeRatioPct(row.mem_used_bytes, row.mem_total_bytes);
 }
 
 function nodeRowDiskPct(row: NodeMetricsSummary): number | null {
-  return row.status === NODE_STATE.OFFLINE ? null : computeRatioPct(row.disk_used_bytes, row.disk_total_bytes);
+  return row.status === NODE_STATE.OFFLINE
+    ? null
+    : computeRatioPct(row.disk_used_bytes, row.disk_total_bytes);
 }
 
 const sortedFilteredNodes = computed<OverviewNodeRow[]>(() => {
-  const nodes = overview.value?.nodes ?? [];
+  const list = overview.value?.nodes ?? [];
   const q = search.value.trim().toLowerCase();
-  const filtered = nodes.filter((n) => {
+  const filtered = list.filter((n) => {
     if (runtimeFilter.value !== RUNTIME_FILTER.ALL && n.runtime_kind !== runtimeFilter.value) return false;
     if (statusFilter.value === NODE_STATE.ONLINE && n.status !== NODE_STATE.ONLINE) return false;
     if (statusFilter.value === NODE_STATE.UNHEALTHY && n.status === NODE_STATE.ONLINE) return false;
@@ -260,141 +458,22 @@ const columns: TableColumn[] = [
   { key: 'actions', label: 'Actions', align: 'right' },
 ];
 
-async function loadSaturationSeries(
-  range: MetricsRange,
-  signal: AbortSignal,
-  expectedEpoch: number,
-  nodeList: NodeMetricsSummary[],
-): Promise<void> {
-  const availableOnline = nodeList.filter((n) => n.status !== NODE_STATE.OFFLINE);
-  if (availableOnline.length === 0) {
-    if (!signal.aborted && expectedEpoch === seriesEpoch) {
-      selectedSeriesNodeId.value = SERIES_SCOPE.ALL;
-      seriesPoints.value = [];
-    }
-    return;
-  }
-
-  if (
-    selectedSeriesNodeId.value !== SERIES_SCOPE.ALL &&
-    !availableOnline.some((n) => n.node_id === selectedSeriesNodeId.value)
-  ) {
-    selectedSeriesNodeId.value = SERIES_SCOPE.ALL;
-  }
-
-  if (selectedSeriesNodeId.value === SERIES_SCOPE.ALL) {
-    const fleetRes = await getFleetMetrics(
-      range,
-      signal,
-      availableOnline.map((n) => n.node_id),
-    ).catch((err) => {
-      if (isAbortError(err)) throw err;
-      return null;
-    });
-    if (!signal.aborted && expectedEpoch === seriesEpoch) {
-      seriesPoints.value = fleetRes?.data?.points ?? [];
-    }
-    return;
-  }
-
-  const ser = await fetchNodeMetricsSeries(selectedSeriesNodeId.value, range, signal).catch((err) => {
-    if (isAbortError(err)) throw err;
-    return null;
-  });
-  if (!signal.aborted && expectedEpoch === seriesEpoch) {
-    seriesPoints.value = ser?.data?.points ?? [];
-  }
+async function refreshNow(): Promise<void> {
+  forceIncidentsNext = true;
+  await Promise.all([overviewQuery.refresh(), seriesQuery.refresh()]);
 }
 
-async function syncOverview(isManual = false): Promise<void> {
-  activeController?.abort();
-  rangeController?.abort();
-  activeController = new AbortController();
-  const signal = activeController.signal;
-  const mySeriesEpoch = ++seriesEpoch;
-
-  if (isManual) refreshing.value = true;
-  else if (!overview.value) loading.value = true;
-  errorMessage.value = null;
-
-  try {
-    const [ovRes, wlRes, openIncidentsList, prom, rulesRes, policiesRes, settingsRes] = await Promise.all([
-      fetchOverviewMetrics(signal),
-      listWorkloads({ limit: 100 }, signal).catch(() => null),
-      app.refreshOpenIncidents({ force: isManual, signal }).catch(() => []),
-      fetchReadinessSnapshot(signal),
-      auth.isOperatorOrHigher
-        ? listAlertRules({ limit: 1 }, signal).catch(() => null)
-        : Promise.resolve(null),
-      auth.isOperatorOrHigher
-        ? listBackupPolicies({ limit: 1 }, signal).catch(() => null)
-        : Promise.resolve(null),
-      auth.isAdmin
-        ? getWorkspaceSettings(signal).catch(() => null)
-        : Promise.resolve(null),
-    ]);
-    overview.value = ovRes.data;
-    if (wlRes?.data?.items) workloads.value = wlRes.data.items;
-    openAlerts.value = openIncidentsList.length;
-    promSnap.value = prom;
-    lastSyncIso.value = ovRes.data.checked_at ?? new Date().toISOString();
-
-    const hasRules = Boolean(rulesRes && Array.isArray(rulesRes.data) && rulesRes.data.length > 0);
-    const settingsDto =
-      settingsRes?.data && typeof settingsRes.data === 'object' && !Array.isArray(settingsRes.data)
-        ? settingsRes.data
-        : null;
-    const hasChannel = Boolean(
-      settingsDto?.webhook_url?.trim() || settingsDto?.telegram_chat_id?.trim(),
-    );
-    hasAlertRuleOrChannel.value = hasRules || hasChannel;
-    hasBackupPolicy.value = Boolean(
-      policiesRes && Array.isArray(policiesRes.data) && policiesRes.data.length > 0,
-    );
-    onboardingReady.value = true;
-
-    await loadSaturationSeries(selectedRange.value, signal, mySeriesEpoch, ovRes.data.nodes);
-  } catch (err) {
-    if (isAbortError(err)) return;
-    errorMessage.value = err instanceof Error ? err.message : 'Unable to sync fleet overview.';
-  } finally {
-    loading.value = false;
-    refreshing.value = false;
-  }
-}
-
-async function reloadSeriesOnly(): Promise<void> {
-  rangeController?.abort();
-  const mySeriesEpoch = ++seriesEpoch;
-  const reqCtrl = new AbortController();
-  rangeController = reqCtrl;
-  try {
-    await loadSaturationSeries(selectedRange.value, reqCtrl.signal, mySeriesEpoch, nodes.value);
-  } catch (err) {
-    if (isAbortError(err)) return;
-  }
-}
-
-async function handleRangeChange(nextRange: MetricsRange): Promise<void> {
-  selectedRange.value = nextRange;
-  await reloadSeriesOnly();
-}
-
-async function handleSeriesNodeChange(event: Event): Promise<void> {
+function handleSeriesNodeChange(event: Event): void {
   selectedSeriesNodeId.value = (event.target as HTMLSelectElement).value || SERIES_SCOPE.ALL;
-  await reloadSeriesOnly();
 }
 
-onMounted(() => {
-  void syncOverview();
-  pollTimer = setInterval(() => void syncOverview(), 15_000);
-});
-
-onUnmounted(() => {
-  activeController?.abort();
-  rangeController?.abort();
-  if (pollTimer) clearInterval(pollTimer);
-});
+watch(
+  () => auth.workspaceId,
+  () => {
+    cachedTopNodes.value = null;
+    selectedNode.value = null;
+  },
+);
 </script>
 
 <template>
@@ -409,18 +488,22 @@ onUnmounted(() => {
         </span>
       </template>
       <template #actions>
-        <button type="button" class="btn btn-secondary btn-sm" data-testid="overview-refresh-btn" :disabled="refreshing" @click="syncOverview(true)">
-          <span v-if="refreshing" class="spinner" aria-hidden="true" />
-          <BaseIcon v-else name="refresh" :size="14" />
-          <span>Refresh</span>
-        </button>
+        <TimeRangeBar
+          v-model="selectedRange"
+          v-model:live="isLivePolling"
+          sync-url
+          :last-updated="lastUpdated"
+          :loading="isValidating"
+          refresh-test-id="overview-refresh-btn"
+          @refresh="refreshNow"
+        />
       </template>
     </PageHeader>
 
     <div v-if="errorMessage" class="alert-banner" role="alert">
       <BaseIcon name="alert-circle" :size="16" />
       <span class="err-copy">{{ errorMessage }}</span>
-      <button type="button" class="btn btn-secondary btn-xs" @click="syncOverview(true)">Retry Sync</button>
+      <button type="button" class="btn btn-secondary btn-xs" @click="refreshNow">Retry Sync</button>
     </div>
 
     <CompactSummaryStrip :items="summaryItems" />
@@ -435,15 +518,16 @@ onUnmounted(() => {
 
     <div class="overview-observability-deck">
       <SaturationTrendsCanvas
+        class="overview-trends-span"
         :points="seriesPoints"
         :connected-agents="promSnap?.agentsConnected ?? (overview?.online_nodes ?? null)"
         :tunnel-healthy="promSnap?.tunnelHubUp ?? ((overview?.online_nodes ?? 0) > 0)"
         :avg-rtt-ms="avgRttMs"
         :range="selectedRange"
-        :ranges="TREND_RANGES"
         :window-label="selectedRange"
         :title="saturationTitle"
-        @update:range="handleRangeChange"
+        :sync-scope="OVERVIEW_SYNC_SCOPE"
+        chart-id="overview-fleet-trends"
       >
         <template #controls>
           <select
@@ -461,6 +545,11 @@ onUnmounted(() => {
         </template>
       </SaturationTrendsCanvas>
       <FleetHostMapCard :nodes="nodes" :loading="loading" @inspect="openInspect" />
+      <DatadogTopNCard
+        :top-nodes="topNodes"
+        :loading="seriesQuery.isLoading.value && !topNodes"
+        @inspect="openNodeDrawer"
+      />
     </div>
 
     <FilterToolbar v-model:search="search" v-model:view-mode="viewMode" search-placeholder="Filter nodes by hostname..." show-view-toggle>
@@ -514,7 +603,7 @@ onUnmounted(() => {
       empty-title="No nodes enrolled"
       empty-description="Enroll a host to stream live telemetry."
       @row-click="selectedNode = asNode($event)"
-      @retry="syncOverview(true)"
+      @retry="refreshNow"
     >
       <template #empty-actions>
         <router-link to="/hosts" class="btn btn-secondary btn-sm">Enroll First Host</router-link>
@@ -647,7 +736,14 @@ onUnmounted(() => {
       </template>
     </OperationalTable>
 
-    <NodeDiagnosticsDrawer :open="Boolean(selectedNode)" :node="selectedNode" :workloads="workloads" @close="selectedNode = null" />
+    <NodeDiagnosticsDrawer
+      :open="Boolean(selectedNode)"
+      :node="selectedNode"
+      :workloads="workloads"
+      :initial-range="selectedRange"
+      :sync-scope="OVERVIEW_SYNC_SCOPE"
+      @close="selectedNode = null"
+    />
   </div>
 </template>
 
@@ -712,9 +808,12 @@ onUnmounted(() => {
   align-items: stretch;
   min-width: 0;
 }
-@media (min-width: 1280px) {
+@media (min-width: 1024px) {
   .overview-observability-deck {
-    grid-template-columns: minmax(0, 1.55fr) minmax(320px, 1fr);
+    grid-template-columns: minmax(0, 1.25fr) minmax(300px, 1fr);
+  }
+  .overview-trends-span {
+    grid-column: 1 / -1;
   }
 }
 @media (max-width: 479.98px) {

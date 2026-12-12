@@ -137,7 +137,7 @@ function toError(err: unknown): Error {
 
 export interface UseSwrQueryOptions<T> {
   staleTimeMs?: number;
-  refreshIntervalMs?: number;
+  refreshIntervalMs?: MaybeRefOrGetter<number>;
   revalidateOnFocus?: boolean;
   enabled?: MaybeRefOrGetter<boolean>;
   initialData?: T;
@@ -437,15 +437,34 @@ export function useSwrQuery<T>(
     { immediate: true },
   );
 
-  const intervalMs = options.refreshIntervalMs ?? 0;
-  if (intervalMs > 0) {
-    intervalTimer = setInterval(() => {
-      if (disposed) return;
-      if (typeof document !== 'undefined' && document.hidden) return;
-      const activeKey = fullKey.value;
-      if (!activeKey || isValidating.value) return;
-      void executeFetch(activeKey, true);
-    }, intervalMs);
+  function clearIntervalTimer(): void {
+    if (intervalTimer !== null) {
+      clearInterval(intervalTimer);
+      intervalTimer = null;
+    }
+  }
+
+  function applyRefreshInterval(rawMs: number | undefined): void {
+    clearIntervalTimer();
+    const intervalMs =
+      typeof rawMs === 'number' && Number.isFinite(rawMs) ? Math.floor(rawMs) : 0;
+    if (intervalMs > 0 && !disposed) {
+      intervalTimer = setInterval(() => {
+        if (disposed) return;
+        if (typeof document !== 'undefined' && document.hidden) return;
+        const activeKey = fullKey.value;
+        if (!activeKey || isValidating.value) return;
+        void executeFetch(activeKey, true);
+      }, intervalMs);
+    }
+  }
+
+  if (options.refreshIntervalMs !== undefined) {
+    watch(
+      () => toValue(options.refreshIntervalMs),
+      (nextMs) => applyRefreshInterval(nextMs),
+      { immediate: true },
+    );
   }
 
   if (revalidateOnFocus && typeof window !== 'undefined') {
@@ -461,10 +480,7 @@ export function useSwrQuery<T>(
     clearStaleTimer();
     unsubscribeCache?.();
     unsubscribeCache = null;
-    if (intervalTimer !== null) {
-      clearInterval(intervalTimer);
-      intervalTimer = null;
-    }
+    clearIntervalTimer();
     if (revalidateOnFocus && typeof window !== 'undefined') {
       window.removeEventListener('focus', handleWindowFocusOrVisible);
     }

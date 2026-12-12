@@ -59,12 +59,29 @@ export interface NodeMetricsSeriesResponse {
   points: NodeMetricPoint[];
 }
 
+export interface TopNodeMetricEntry {
+  node_id: string;
+  hostname: string;
+  runtime_kind: RuntimeKind | string;
+  status: NodeStatus | string;
+  value: number;
+  max_value: number | null;
+}
+
+export interface FleetTopNodesDto {
+  cpu_pct: TopNodeMetricEntry[];
+  mem_pct: TopNodeMetricEntry[];
+  disk_pct: TopNodeMetricEntry[];
+  net_bytes_sec: TopNodeMetricEntry[];
+}
+
 export interface FleetMetricsSeriesResponse {
   range: MetricsRange | string;
   source_table: 'node_metrics_raw' | 'node_metrics_1m' | string;
   tier: 'raw' | 'rollup1m' | string;
   node_count?: number;
   points: NodeMetricPoint[];
+  top_nodes?: FleetTopNodesDto;
 }
 
 export interface ControlPlaneMetricsSnapshot {

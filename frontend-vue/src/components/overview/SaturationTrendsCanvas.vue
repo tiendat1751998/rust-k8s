@@ -27,6 +27,10 @@ import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from
 import uPlot from 'uplot';
 import type { MetricsRange, NodeMetricPoint } from '@/api/telemetry';
 import { useAppStore } from '@/stores/appStore';
+import {
+  findNearestTimestampIndex,
+  useChartCrosshairSync,
+} from '@/composables/useChartCrosshairSync';
 import EmptyState from '@/components/common/EmptyState.vue';
 import MetricBar from '@/components/common/MetricBar.vue';
 import { computeRatioPct, formatPct, formatRateBytes, formatRttMs } from '@/utils/format';
@@ -67,6 +71,8 @@ const props = withDefaults(
     compact?: boolean;
     range?: MetricsRange;
     ranges?: MetricsRange[];
+    syncScope?: string;
+    chartId?: string;
   }>(),
   {
     title: '15-Minute Fleet Saturation',
@@ -74,6 +80,8 @@ const props = withDefaults(
     compact: false,
     range: undefined,
     ranges: undefined,
+    syncScope: undefined,
+    chartId: undefined,
   },
 );
 
@@ -113,6 +121,36 @@ const tooltipFlipLeft = ref(false);
 let uplotInstance: uPlot | null = null;
 let resizeObserver: ResizeObserver | null = null;
 let lastHandledMouseUpEvent: Event | null = null;
+
+const crosshairSync = useChartCrosshairSync(
+  () => props.syncScope,
+  (tsSec) => {
+    const u = uplotInstance;
+    const pts = normalizedPoints.value;
+    if (!u || pts.length < 2 || isPinned.value) return;
+    if (tsSec === null) {
+      activeIdx.value = null;
+      u.setCursor({ left: -10, top: -10 }, false);
+      return;
+    }
+    const idx = findNearestTimestampIndex(pts.map((p) => p.tsSec), tsSec);
+    if (idx === null) return;
+    const left = u.valToPos(pts[idx].tsSec, 'x');
+    if (Number.isFinite(left)) {
+      const overLeft = u.over?.offsetLeft || Number.parseFloat(u.over?.style.left ?? '') || 0;
+      const overWidth = u.over?.clientWidth || u.width;
+      const chartWidth = u.width || overLeft + overWidth;
+      activeIdx.value = idx;
+      tooltipFlipLeft.value =
+        overLeft + left + TOOLTIP_OFFSET_X + TOOLTIP_MAX_WIDTH > chartWidth ||
+        left > overWidth * TOOLTIP_FLIP_RATIO;
+      tooltipLeft.value = Math.max(0, Math.round(overLeft + left));
+      tooltipTop.value = TOOLTIP_TOP_MIN;
+      u.setCursor({ left, top: 0 }, false);
+    }
+  },
+  () => props.chartId,
+);
 
 function toggleSeries(key: SeriesKey): void {
   const next = !seriesVisible[key];
@@ -372,11 +410,13 @@ function handleSetCursor(u: uPlot): void {
         : overTop + TOOLTIP_TOP_MIN;
     const maxTop = Math.max(TOOLTIP_TOP_MIN, overTop + overHeight - TOOLTIP_TOP_RESERVE);
     tooltipTop.value = Math.round(Math.min(maxTop, Math.max(TOOLTIP_TOP_MIN, rawTop)));
+    crosshairSync.publish(normalizedPoints.value[idx]?.tsSec ?? null);
     return;
   }
 
   isPinned.value = false;
   activeIdx.value = null;
+  crosshairSync.publish(null);
   if (locked) {
     cursor._lock = false;
   }
@@ -630,6 +670,7 @@ onMounted(async () => {
 
 onUnmounted(() => {
   window.removeEventListener('keydown', onWindowKeydown, true);
+  crosshairSync.dispose();
   disconnectResizeObserver();
   destroyPlot();
 });

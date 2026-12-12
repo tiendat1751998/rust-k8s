@@ -667,7 +667,7 @@ describe('T014 Operations Views (/, /hosts, /workloads, /logs)', () => {
     expect(admCard.text()).toContain('Completed');
 
     backupPoliciesCount = 1;
-    await admWrap.find('button').trigger('click');
+    await admWrap.find('[data-testid="overview-refresh-btn"]').trigger('click');
     await flushPromises();
     expect(admWrap.find('[role="progressbar"]').exists()).toBe(false);
     admWrap.unmount();

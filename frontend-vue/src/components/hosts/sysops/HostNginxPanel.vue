@@ -2,6 +2,7 @@
 import { computed, onUnmounted, ref, watch } from 'vue';
 import { APPROVAL_UUID_REGEX } from '@/api/approvals';
 import type { HostSummaryDto } from '@/api/hosts';
+import { CAPABILITY, RESOURCE_KIND } from '@/api/iam';
 import {
   ACTION_HOST_NGINX_MUTATE,
   NGINX_CERT_HEALTH,
@@ -31,7 +32,14 @@ import EmptyState from '@/components/common/EmptyState.vue';
 import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
 import HostCertbotModal from '@/components/hosts/sysops/HostCertbotModal.vue';
 import HostNginxVhostModal from '@/components/hosts/sysops/HostNginxVhostModal.vue';
+import HostNginxTrafficPanel from '@/components/hosts/sysops/HostNginxTrafficPanel.vue';
 import { formatCertDaysRemaining, formatUtcTimestamp, isAbortError, truncateDigest } from '@/utils/format';
+
+const NGINX_PANEL_MODE = {
+  CONFIG: 'config',
+  TRAFFIC: 'traffic',
+} as const;
+type NginxPanelMode = (typeof NGINX_PANEL_MODE)[keyof typeof NGINX_PANEL_MODE];
 
 const props = defineProps<{
   host: HostSummaryDto | null;
@@ -43,6 +51,23 @@ const app = useAppStore();
 const auth = useAuthStore();
 
 const loading = ref(false);
+const panelMode = ref<NginxPanelMode>(NGINX_PANEL_MODE.CONFIG);
+const trafficRef = ref<InstanceType<typeof HostNginxTrafficPanel> | null>(null);
+const canReadNginxTraffic = computed<boolean>(() =>
+  props.host
+    ? auth.can(CAPABILITY.NGINX_READ, {
+        resourceKind: RESOURCE_KIND.NODE,
+        resourceId: props.host.id,
+        nodeId: props.host.id,
+        clusterId: props.host.cluster_id ?? null,
+      })
+    : auth.can(CAPABILITY.NGINX_READ),
+);
+watch(canReadNginxTraffic, (allowed) => {
+  if (!allowed && panelMode.value === NGINX_PANEL_MODE.TRAFFIC) {
+    panelMode.value = NGINX_PANEL_MODE.CONFIG;
+  }
+});
 const revisionsLoading = ref(false);
 const detailLoading = ref(false);
 const submitting = ref(false);
@@ -390,7 +415,15 @@ onUnmounted(() => {
   abortAll();
 });
 
-defineExpose({ refresh });
+function refreshActivePanel(): void {
+  if (panelMode.value === NGINX_PANEL_MODE.TRAFFIC && canReadNginxTraffic.value) {
+    trafficRef.value?.refresh();
+    return;
+  }
+  void refresh();
+}
+
+defineExpose({ refresh: refreshActivePanel });
 </script>
 
 <template>
@@ -400,20 +433,52 @@ defineExpose({ refresh });
         <span class="badge badge-sky font-mono"><BaseIcon name="globe" :size="12" /><span>{{ snapshot?.version || 'Nginx Proxy' }}</span></span>
         <span v-if="snapshot" class="badge font-mono" :class="snapshot.installed && snapshot.active ? 'badge-emerald' : 'badge-amber'">{{ !snapshot.installed ? 'Not Installed' : snapshot.active ? 'Active' : 'Inactive' }}</span>
         <span v-if="snapshot" class="badge badge-neutral font-mono">Layout: {{ snapshot.layout }}</span>
+        <div v-if="canReadNginxTraffic" class="segmented-control" role="tablist" aria-label="Nginx view mode">
+          <button
+            type="button"
+            role="tab"
+            class="segmented-btn"
+            :class="{ 'is-active': panelMode === NGINX_PANEL_MODE.CONFIG }"
+            :aria-selected="panelMode === NGINX_PANEL_MODE.CONFIG"
+            data-testid="nginx-mode-config"
+            @click="panelMode = NGINX_PANEL_MODE.CONFIG"
+          >
+            Sites &amp; Config
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="segmented-btn"
+            :class="{ 'is-active': panelMode === NGINX_PANEL_MODE.TRAFFIC }"
+            :aria-selected="panelMode === NGINX_PANEL_MODE.TRAFFIC"
+            data-testid="nginx-mode-traffic"
+            @click="panelMode = NGINX_PANEL_MODE.TRAFFIC"
+          >
+            Traffic &amp; Health
+          </button>
+        </div>
       </div>
       <div class="head-actions">
-        <button v-if="isAdmin" type="button" class="btn btn-secondary btn-sm" data-testid="nginx-certbot-btn" :disabled="!snapshot?.installed || submitting" @click="certbotOpen = true">
+        <button v-if="isAdmin && panelMode === NGINX_PANEL_MODE.CONFIG" type="button" class="btn btn-secondary btn-sm" data-testid="nginx-certbot-btn" :disabled="!snapshot?.installed || submitting" @click="certbotOpen = true">
           <BaseIcon name="lucide:shield-check" :size="14" /><span>Issue TLS Cert</span>
         </button>
-        <button v-if="isAdmin" type="button" class="btn btn-primary btn-sm" data-testid="nginx-new-vhost-btn" :disabled="!snapshot?.installed || submitting" @click="openCreateVhost">
+        <button v-if="isAdmin && panelMode === NGINX_PANEL_MODE.CONFIG" type="button" class="btn btn-primary btn-sm" data-testid="nginx-new-vhost-btn" :disabled="!snapshot?.installed || submitting" @click="openCreateVhost">
           <BaseIcon name="plus" :size="14" /><span>New Vhost</span>
         </button>
-        <button type="button" class="btn btn-secondary btn-sm" :disabled="!host || loading" @click="refresh">
+        <button v-if="panelMode === NGINX_PANEL_MODE.CONFIG" type="button" class="btn btn-secondary btn-sm" :disabled="!host || loading" @click="refresh">
           <span v-if="loading" class="spinner" aria-hidden="true" /><BaseIcon v-else name="refresh" :size="13" /><span>Refresh</span>
         </button>
       </div>
     </div>
 
+    <HostNginxTrafficPanel
+      v-if="panelMode === NGINX_PANEL_MODE.TRAFFIC && canReadNginxTraffic"
+      ref="trafficRef"
+      :host="host"
+      :workspace-id="workspaceId"
+    />
+
+    <template v-else>
     <div v-if="actionNotice" class="notice-banner" role="status">
       <span>{{ actionNotice }}</span><button type="button" class="btn btn-ghost btn-xs" @click="actionNotice = null">Dismiss</button>
     </div>
@@ -500,6 +565,7 @@ defineExpose({ refresh });
           </table>
         </div>
       </section>
+    </template>
     </template>
 
     <HostNginxVhostModal v-if="host" :open="editorOpen" :node-id="host.id" :hostname="host.hostname" :default-layout="snapshot?.layout ?? NGINX_LAYOUT.CONF_D" :editing-vhost="editingVhost" @close="editorOpen = false; editingVhost = null" @saved="handleVhostSaved" />

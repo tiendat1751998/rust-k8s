@@ -13,6 +13,7 @@ import {
 } from '@/api/automation';
 import { listBackupPolicies, type BackupPolicyDto } from '@/api/backups';
 import { listHosts, type HostSummaryDto } from '@/api/hosts';
+import { CAPABILITY } from '@/api/iam';
 import { listAuditEvents, type AuditEventDto } from '@/api/settings';
 import { useAuthStore } from '@/stores/authStore';
 import PageHeader from '@/components/common/PageHeader.vue';
@@ -28,6 +29,7 @@ import ExecutionOutputDrawer from '@/components/automation/ExecutionOutputDrawer
 import GitOpsWebhooksTab from '@/components/automation/GitOpsWebhooksTab.vue';
 import ScriptRunnerPanel from '@/components/automation/ScriptRunnerPanel.vue';
 import GitDeployAppsPanel from '@/components/automation/GitDeployAppsPanel.vue';
+import FleetScheduleMatrixTab from '@/components/automation/FleetScheduleMatrixTab.vue';
 import { capitalizeLabel, computeRatioPct, formatRelativeTime, isAbortError, playbookCommandLabel, triggerKindLabel } from '@/utils/format';
 
 const EXEC_STATUS = {
@@ -41,6 +43,7 @@ const AUTOMATION_TAB = {
   HISTORY: 'history',
   GITOPS: 'gitops',
   DEPLOY: 'deploy',
+  SCHEDULES: 'schedules',
 } as const;
 type AutomationTab = (typeof AUTOMATION_TAB)[keyof typeof AUTOMATION_TAB];
 
@@ -50,6 +53,7 @@ const AUTOMATION_TAB_MAP: Record<string, AutomationTab> = {
   history: AUTOMATION_TAB.HISTORY,
   gitops: AUTOMATION_TAB.GITOPS,
   deploy: AUTOMATION_TAB.DEPLOY,
+  schedules: AUTOMATION_TAB.SCHEDULES,
 };
 
 function normalizeAutomationTab(raw: unknown): AutomationTab {
@@ -61,10 +65,28 @@ function normalizeAutomationTab(raw: unknown): AutomationTab {
 const route = useRoute();
 const auth = useAuthStore();
 
-const activeTab = ref<AutomationTab>(normalizeAutomationTab(route.query.tab));
+const canViewSchedules = computed<boolean>(() =>
+  auth.canAny([
+    CAPABILITY.AUTOMATION_READ,
+    CAPABILITY.BACKUPS_READ,
+    CAPABILITY.ALERTS_READ,
+    CAPABILITY.SYSOPS_READ,
+  ]),
+);
+
+function resolveAllowedTab(raw: unknown): AutomationTab {
+  const tab = normalizeAutomationTab(raw);
+  if (tab === AUTOMATION_TAB.SCHEDULES && !canViewSchedules.value) {
+    return AUTOMATION_TAB.PLAYBOOKS;
+  }
+  return tab;
+}
+
+const activeTab = ref<AutomationTab>(resolveAllowedTab(route.query.tab));
 const gitopsRef = ref<InstanceType<typeof GitOpsWebhooksTab> | null>(null);
 const scriptsRef = ref<InstanceType<typeof ScriptRunnerPanel> | null>(null);
 const deployRef = ref<InstanceType<typeof GitDeployAppsPanel> | null>(null);
+const schedulesRef = ref<InstanceType<typeof FleetScheduleMatrixTab> | null>(null);
 const playbooks = ref<PlaybookDto[]>([]);
 const auditEvents = ref<AuditEventDto[]>([]);
 const sessionRuns = ref<ExecutionHistoryEntry[]>([]);
@@ -84,7 +106,13 @@ let controller: AbortController | null = null;
 const EXEC_ACTIONS = new Set(['automation.playbook.executed', 'automation.playbook.failed', 'automation.skipped_unapproved']);
 
 watch(() => route.query.tab, (q) => {
-  activeTab.value = normalizeAutomationTab(q);
+  activeTab.value = resolveAllowedTab(q);
+});
+
+watch(canViewSchedules, (ok) => {
+  if (!ok && activeTab.value === AUTOMATION_TAB.SCHEDULES) {
+    activeTab.value = AUTOMATION_TAB.PLAYBOOKS;
+  }
 });
 
 const hostNames = computed(() => new Map(hosts.value.map((h) => [h.id, h.hostname])));
@@ -202,13 +230,15 @@ const tabs = computed(() => [
   { id: AUTOMATION_TAB.GITOPS, label: 'GitOps Webhooks' },
   { id: AUTOMATION_TAB.SCRIPTS, label: 'Script Runner' },
   { id: AUTOMATION_TAB.DEPLOY, label: 'Git Deploy Apps' },
+  ...(canViewSchedules.value ? [{ id: AUTOMATION_TAB.SCHEDULES, label: 'Schedule Matrix' }] : []),
 ]);
 
 const isStandaloneTab = computed(
   () =>
     activeTab.value === AUTOMATION_TAB.GITOPS ||
     activeTab.value === AUTOMATION_TAB.SCRIPTS ||
-    activeTab.value === AUTOMATION_TAB.DEPLOY,
+    activeTab.value === AUTOMATION_TAB.DEPLOY ||
+    (activeTab.value === AUTOMATION_TAB.SCHEDULES && canViewSchedules.value),
 );
 
 function handleRefresh(): void {
@@ -222,6 +252,10 @@ function handleRefresh(): void {
   }
   if (activeTab.value === AUTOMATION_TAB.DEPLOY) {
     void deployRef.value?.refreshAll();
+    return;
+  }
+  if (activeTab.value === AUTOMATION_TAB.SCHEDULES && canViewSchedules.value) {
+    void schedulesRef.value?.refresh();
     return;
   }
   void loadAll();
@@ -453,6 +487,12 @@ onUnmounted(() => controller?.abort());
       :hosts="hosts"
       :is-admin="auth.isAdmin"
       :is-operator-or-higher="auth.isOperatorOrHigher"
+      :workspace-id="auth.workspaceId"
+    />
+
+    <FleetScheduleMatrixTab
+      v-else-if="activeTab === AUTOMATION_TAB.SCHEDULES && canViewSchedules"
+      ref="schedulesRef"
       :workspace-id="auth.workspaceId"
     />
 

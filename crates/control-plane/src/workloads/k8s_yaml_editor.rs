@@ -4,7 +4,7 @@ use axum::Json;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::response::IntoResponse;
-use common::{ClusterId, ErrorCode, sha256_hex};
+use common::{Capability, ClusterId, ErrorCode, sha256_hex};
 use http::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use crate::AppState;
 use crate::alerts::rules::map_json_rejection;
 use crate::approvals::{ACTION_K8S_KUBE_SYSTEM_MUTATE, canonical_payload_sha256};
+use crate::auth::policy::PolicyEngine;
 use crate::auth::{StepUpVerified, WorkspaceRole};
 use crate::error::AppError;
 use crate::http::ok_json;
@@ -24,8 +25,8 @@ use crate::workloads::k8s_ops::{
     resolve_k8s_manifest_doc, ssa_apply_or_fallback,
 };
 use crate::workloads::rbac_scope::{
-    MemberRbacScope, RequestAuditCtx, check_k8s_cluster_scope, consume_governance_gates_in_tx,
-    load_member_rbac_scope, record_workload_audit,
+    RequestAuditCtx, consume_governance_gates_in_tx, record_workload_audit,
+    resolve_effective_k8s_cluster_id,
 };
 use crate::workloads::yaml_subset::{json_to_yaml, parse_yaml_or_json};
 
@@ -125,33 +126,39 @@ fn validate_path_target(
     Ok((kind, ns_opt, name))
 }
 
-fn enforce_target_rbac_scope(
-    scope: &MemberRbacScope,
+struct K8sTargetPolicyCheck<'a> {
+    cluster_id: ClusterId,
     kind: K8sExplorerKind,
-    ns_opt: Option<&str>,
-    name: &str,
+    ns_opt: Option<&'a str>,
+    name: &'a str,
+    cap: Capability,
+    min_role: WorkspaceRole,
     for_mutation: bool,
+}
+
+fn enforce_target_policy(
+    policy: &PolicyEngine,
+    check: K8sTargetPolicyCheck<'_>,
 ) -> Result<(), AppError> {
-    if kind.is_cluster_scoped() {
-        if let Some(ref allowed) = scope.allowed_namespaces {
-            if !for_mutation && kind == K8sExplorerKind::Namespace {
-                if !allowed.iter().any(|a| a == name) {
-                    return Err(AppError::new(
-                        ErrorCode::Forbidden,
-                        format!("namespace '{name}' is outside member allowed_namespaces scope"),
-                    ));
-                }
-            } else {
-                return Err(AppError::new(
-                    ErrorCode::Forbidden,
-                    "namespace-scoped members cannot access cluster-scoped resources",
-                ));
-            }
+    if check.kind.is_cluster_scoped() {
+        if !check.for_mutation && check.kind == K8sExplorerKind::Namespace {
+            policy.require_cluster(
+                check.cap,
+                Some(check.cluster_id),
+                Some(check.name),
+                check.min_role,
+            )
+        } else {
+            policy.require_k8s_cluster_scoped(check.cap, Some(check.cluster_id), check.min_role)
         }
-    } else if let Some(ns) = ns_opt {
-        scope.check_namespace(ns)?;
+    } else {
+        policy.require_cluster(
+            check.cap,
+            Some(check.cluster_id),
+            check.ns_opt,
+            check.min_role,
+        )
     }
-    Ok(())
 }
 
 /// Strips volatile cluster-managed fields (`managedFields`, `uid`, `resourceVersion`, `generation`, `creationTimestamp`, `last-applied-configuration`, `status`).
@@ -268,7 +275,8 @@ pub async fn get_k8s_resource_yaml(
     Path((raw_kind, raw_ns, raw_name)): Path<(String, String, String)>,
     query_res: Result<Query<K8sClusterScopeQuery>, QueryRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Viewer)?;
+    ctx.policy
+        .require_any_scope(Capability::K8sRead, WorkspaceRole::Viewer)?;
     let Query(query) = query_res.map_err(|rej| {
         AppError::new(
             ErrorCode::InvalidInput,
@@ -276,17 +284,27 @@ pub async fn get_k8s_resource_yaml(
         )
     })?;
     let (kind, ns_opt, name) = validate_path_target(&raw_kind, &raw_ns, &raw_name, true)?;
-    let scope = load_member_rbac_scope(&state, ctx.ws.workspace_id, &ctx.auth).await?;
-    enforce_target_rbac_scope(&scope, kind, ns_opt.as_deref(), &name, false)?;
-
-    let cluster_id = check_k8s_cluster_scope(&state, ctx.ws.workspace_id, &scope, query.cluster_id)
-        .await?
-        .ok_or_else(|| {
-            AppError::new(
-                ErrorCode::NotFound,
-                "no Kubernetes cluster configured in workspace",
-            )
-        })?;
+    let cluster_id =
+        resolve_effective_k8s_cluster_id(&state, ctx.ws.workspace_id, query.cluster_id)
+            .await?
+            .ok_or_else(|| {
+                AppError::new(
+                    ErrorCode::NotFound,
+                    "no Kubernetes cluster configured in workspace",
+                )
+            })?;
+    enforce_target_policy(
+        &ctx.policy,
+        K8sTargetPolicyCheck {
+            cluster_id,
+            kind,
+            ns_opt: ns_opt.as_deref(),
+            name: &name,
+            cap: Capability::K8sRead,
+            min_role: WorkspaceRole::Viewer,
+            for_mutation: false,
+        },
+    )?;
     let client = resolve_workspace_k8s_client_pg(&state, ctx.ws.workspace_id, Some(cluster_id))
         .await?
         .ok_or_else(|| {
@@ -346,15 +364,13 @@ pub async fn dry_run_diff_k8s_resource_yaml(
     Path((raw_kind, raw_ns, raw_name)): Path<(String, String, String)>,
     payload: Result<Json<K8sYamlDryRunDiffRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Operator)?;
+    ctx.policy
+        .require_any_scope(Capability::K8sWrite, WorkspaceRole::Operator)?;
     let req = map_json_rejection(payload)?;
     let (kind, ns_opt, name) = validate_path_target(&raw_kind, &raw_ns, &raw_name, false)?;
     let doc = parse_and_verify_single_target_doc(&req.yaml, kind, ns_opt.as_deref(), &name)?;
 
-    let scope = load_member_rbac_scope(&state, ctx.ws.workspace_id, &ctx.auth).await?;
-    enforce_target_rbac_scope(&scope, kind, ns_opt.as_deref(), &name, true)?;
-
-    let cluster_id = check_k8s_cluster_scope(&state, ctx.ws.workspace_id, &scope, req.cluster_id)
+    let cluster_id = resolve_effective_k8s_cluster_id(&state, ctx.ws.workspace_id, req.cluster_id)
         .await?
         .ok_or_else(|| {
             AppError::new(
@@ -362,6 +378,18 @@ pub async fn dry_run_diff_k8s_resource_yaml(
                 "no Kubernetes cluster configured in workspace",
             )
         })?;
+    enforce_target_policy(
+        &ctx.policy,
+        K8sTargetPolicyCheck {
+            cluster_id,
+            kind,
+            ns_opt: ns_opt.as_deref(),
+            name: &name,
+            cap: Capability::K8sWrite,
+            min_role: WorkspaceRole::Operator,
+            for_mutation: true,
+        },
+    )?;
     let client = resolve_workspace_k8s_client_pg(&state, ctx.ws.workspace_id, Some(cluster_id))
         .await?
         .ok_or_else(|| {
@@ -432,20 +460,25 @@ pub async fn apply_k8s_resource_yaml(
     Path((raw_kind, raw_ns, raw_name)): Path<(String, String, String)>,
     payload: Result<Json<K8sYamlApplyRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Operator)?;
+    ctx.policy
+        .require_any_scope(Capability::K8sWrite, WorkspaceRole::Operator)?;
     let req = map_json_rejection(payload)?;
     let expected_rv = validate_expected_rv(&req.expected_resource_version)?;
     let (kind, ns_opt, name) = validate_path_target(&raw_kind, &raw_ns, &raw_name, false)?;
     let mut doc = parse_and_verify_single_target_doc(&req.yaml, kind, ns_opt.as_deref(), &name)?;
 
+    let apply_min_role = if doc.is_privileged_scope {
+        WorkspaceRole::Admin
+    } else {
+        WorkspaceRole::Operator
+    };
+    ctx.policy
+        .require_any_scope(Capability::K8sWrite, apply_min_role)?;
     if doc.is_privileged_scope {
-        ctx.ws.require(WorkspaceRole::Admin)?;
+        ctx.policy.require_workspace_admin()?;
     }
 
-    let scope = load_member_rbac_scope(&state, ctx.ws.workspace_id, &ctx.auth).await?;
-    enforce_target_rbac_scope(&scope, kind, ns_opt.as_deref(), &name, true)?;
-
-    let cluster_id = check_k8s_cluster_scope(&state, ctx.ws.workspace_id, &scope, req.cluster_id)
+    let cluster_id = resolve_effective_k8s_cluster_id(&state, ctx.ws.workspace_id, req.cluster_id)
         .await?
         .ok_or_else(|| {
             AppError::new(
@@ -453,6 +486,18 @@ pub async fn apply_k8s_resource_yaml(
                 "no Kubernetes cluster configured in workspace",
             )
         })?;
+    enforce_target_policy(
+        &ctx.policy,
+        K8sTargetPolicyCheck {
+            cluster_id,
+            kind,
+            ns_opt: ns_opt.as_deref(),
+            name: &name,
+            cap: Capability::K8sWrite,
+            min_role: apply_min_role,
+            for_mutation: true,
+        },
+    )?;
     let client = resolve_workspace_k8s_client_pg(&state, ctx.ws.workspace_id, Some(cluster_id))
         .await?
         .ok_or_else(|| {
@@ -499,7 +544,19 @@ pub async fn apply_k8s_resource_yaml(
     let was_privileged = doc.is_privileged_scope;
     escalate_doc_from_live_k8s_obj(&mut doc, &live_obj)?;
     if doc.is_privileged_scope && !was_privileged {
-        ctx.ws.require(WorkspaceRole::Admin)?;
+        enforce_target_policy(
+            &ctx.policy,
+            K8sTargetPolicyCheck {
+                cluster_id,
+                kind,
+                ns_opt: ns_opt.as_deref(),
+                name: &name,
+                cap: Capability::K8sWrite,
+                min_role: WorkspaceRole::Admin,
+                for_mutation: true,
+            },
+        )?;
+        ctx.policy.require_workspace_admin()?;
     }
 
     let live_rv = live_obj

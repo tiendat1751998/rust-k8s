@@ -28,6 +28,8 @@ import OperationalTable, { type TableColumn } from '@/components/common/Operatio
 import StatusDot from '@/components/common/StatusDot.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import BindTelegramUidModal from '@/components/settings/BindTelegramUidModal.vue';
+import IamRolesPanel from '@/components/settings/IamRolesPanel.vue';
+import MemberIamPolicyDrawer from '@/components/settings/MemberIamPolicyDrawer.vue';
 import RotateApiKeyModal from '@/components/settings/RotateApiKeyModal.vue';
 import { formatRelativeTime, isAbortError } from '@/utils/format';
 import { FORM_SELECT_UI, PAGE_SELECT_UI } from '@/utils/selectUi';
@@ -84,6 +86,7 @@ const createKeyFourEyesRequired = ref(false);
 const createdApiKey = ref<CreatedApiKeyDto | null>(null);
 const rotateTargetKey = ref<ApiKeySummaryDto | null>(null);
 const bindTelegramTarget = ref<TelegramMemberDto | null>(null);
+const iamTargetMember = ref<WorkspaceMemberDto | null>(null);
 const busyId = ref<string | null>(null);
 const localError = ref<string | null>(null);
 
@@ -356,6 +359,7 @@ watch(
     createdApiKey.value = null;
     rotateTargetKey.value = null;
     bindTelegramTarget.value = null;
+    iamTargetMember.value = null;
   },
 );
 
@@ -364,6 +368,7 @@ onUnmounted(() => {
   createdApiKey.value = null;
   rotateTargetKey.value = null;
   bindTelegramTarget.value = null;
+  iamTargetMember.value = null;
   issuedInviteToken.value = null;
 });
 </script>
@@ -551,6 +556,24 @@ onUnmounted(() => {
       </template>
       <template #cell-actions="{ row }">
         <div class="row-actions">
+          <span
+            v-if="asMember(row).role === WORKSPACE_ROLE.ADMIN"
+            class="badge badge-sky"
+            :data-testid="`member-iam-admin-badge-${asMember(row).user_id}`"
+            title="Workspace Admins inherit full access across all resources"
+          >
+            Full Access
+          </span>
+          <button
+            v-else
+            type="button"
+            class="btn btn-secondary btn-xs"
+            :data-testid="`member-iam-btn-${asMember(row).user_id}`"
+            :disabled="busyId === asMember(row).user_id"
+            @click="iamTargetMember = asMember(row)"
+          >
+            Permissions / IAM
+          </button>
           <button
             type="button"
             class="btn btn-secondary btn-xs"
@@ -604,6 +627,22 @@ onUnmounted(() => {
           </div>
         </div>
         <div class="row-actions mobile-actions m-actions">
+          <span
+            v-if="asMember(row).role === WORKSPACE_ROLE.ADMIN"
+            class="badge badge-sky"
+            title="Workspace Admins inherit full access across all resources"
+          >
+            Full Access
+          </span>
+          <button
+            v-else
+            type="button"
+            class="btn btn-secondary btn-xs"
+            :disabled="busyId === asMember(row).user_id"
+            @click="iamTargetMember = asMember(row)"
+          >
+            Permissions / IAM
+          </button>
           <button
             type="button"
             class="btn btn-secondary btn-xs"
@@ -712,6 +751,19 @@ onUnmounted(() => {
         </template>
       </OperationalTable>
     </section>
+
+    <IamRolesPanel
+      :require-four-eyes="requireFourEyes"
+      @changed="emit('reload')"
+    />
+
+    <MemberIamPolicyDrawer
+      :open="Boolean(iamTargetMember)"
+      :member="iamTargetMember"
+      :require-four-eyes="requireFourEyes"
+      @close="iamTargetMember = null"
+      @saved="emit('reload')"
+    />
 
     <RotateApiKeyModal
       :open="Boolean(rotateTargetKey)"

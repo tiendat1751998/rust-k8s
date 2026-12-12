@@ -11,7 +11,9 @@ use chrono::{DateTime, Utc};
 use common::ssrf::{
     validate_http_or_https_url_with_allowed_private, validate_https_url_with_allowed_private,
 };
-use common::{DomainError, EphemeralRegistryAuth, ErrorCode, PageCursor, WorkspaceId, clamp_limit};
+use common::{
+    Capability, DomainError, EphemeralRegistryAuth, ErrorCode, PageCursor, WorkspaceId, clamp_limit,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::Row;
@@ -26,6 +28,7 @@ use crate::approvals::{
     ACTION_REGISTRY_DELETE, ACTION_REGISTRY_MUTATE, canonical_payload_sha256,
     consume_four_eyes_defer_audit_in_tx_with_governance,
 };
+use crate::auth::policy::PolicyEngine;
 use crate::auth::rbac::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
@@ -341,9 +344,10 @@ pub async fn list_registries(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Query(query): Query<ListRegistriesQuery>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
+    policy.require_workspace(Capability::DockerRead, WorkspaceRole::Viewer)?;
     let limit = clamp_limit(query.limit)?;
     let cursor = match query.cursor.as_deref() {
         Some(raw) => {
@@ -418,7 +422,8 @@ pub async fn create_registry(
     ctx: RequestAuditCtx,
     payload: Result<Json<CreateRegistryRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_workspace(Capability::DockerWrite, WorkspaceRole::Admin)?;
     let req = map_json_rejection(payload)?;
 
     let name = validate_registry_name(&req.name)?;
@@ -579,7 +584,8 @@ pub async fn update_registry(
     Path(id): Path<Uuid>,
     payload: Result<Json<UpdateRegistryRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_workspace(Capability::DockerWrite, WorkspaceRole::Admin)?;
     let req = map_json_rejection(payload)?;
 
     if req.secret.is_some() && req.clear_credentials {
@@ -832,7 +838,8 @@ pub async fn delete_registry(
     ctx: RequestAuditCtx,
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_workspace(Capability::DockerWrite, WorkspaceRole::Admin)?;
     let target_binding = id.to_string();
 
     let peek_totp = StepUpVerified::peek_with_governance(

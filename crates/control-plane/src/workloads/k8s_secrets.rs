@@ -15,7 +15,7 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use chrono::{DateTime, Utc};
-use common::{ClusterId, ErrorCode};
+use common::{Capability, ClusterId, ErrorCode};
 use http::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -27,6 +27,7 @@ use crate::alerts::rules::map_json_rejection;
 use crate::approvals::{
     ACTION_K8S_KUBE_SYSTEM_MUTATE, ACTION_K8S_SECRET_MUTATE, canonical_payload_sha256,
 };
+use crate::auth::policy::PolicyResource;
 use crate::auth::{StepUpVerified, WorkspaceRole};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
@@ -35,8 +36,8 @@ use crate::workloads::k8s::{resolve_workspace_k8s_client_pg, validate_k8s_ident}
 use crate::workloads::k8s_explorer::K8sClusterScopeQuery;
 use crate::workloads::k8s_ops::map_k8s_http_status;
 use crate::workloads::rbac_scope::{
-    RequestAuditCtx, check_k8s_cluster_scope, consume_governance_gates_in_tx,
-    consume_governance_gates_on_tx, load_member_rbac_scope, record_workload_audit,
+    RequestAuditCtx, consume_governance_gates_in_tx, consume_governance_gates_on_tx,
+    record_workload_audit, resolve_effective_k8s_cluster_id,
 };
 
 pub const MAX_K8S_SECRET_DATA_BYTES: usize = 1024 * 1024;
@@ -366,7 +367,8 @@ pub async fn list_k8s_secrets(
     ctx: RequestAuditCtx,
     query_res: Result<Query<K8sSecretsListQuery>, QueryRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Viewer)?;
+    ctx.policy
+        .require_any_scope(Capability::K8sRead, WorkspaceRole::Viewer)?;
     let Query(query) = query_res.map_err(|rej| {
         AppError::new(
             ErrorCode::InvalidInput,
@@ -390,18 +392,21 @@ pub async fn list_k8s_secrets(
         None => None,
     };
 
-    let scope = load_member_rbac_scope(&state, ctx.ws.workspace_id, &ctx.auth).await?;
-    if let Some(ref ns) = ns_filter {
-        scope.check_namespace(ns)?;
-    }
-    let cluster_id = check_k8s_cluster_scope(&state, ctx.ws.workspace_id, &scope, query.cluster_id)
-        .await?
-        .ok_or_else(|| {
-            AppError::new(
-                ErrorCode::NotFound,
-                "no Kubernetes cluster configured in workspace",
-            )
-        })?;
+    let cluster_id =
+        resolve_effective_k8s_cluster_id(&state, ctx.ws.workspace_id, query.cluster_id)
+            .await?
+            .ok_or_else(|| {
+                AppError::new(
+                    ErrorCode::NotFound,
+                    "no Kubernetes cluster configured in workspace",
+                )
+            })?;
+    ctx.policy.require_cluster(
+        Capability::K8sRead,
+        Some(cluster_id),
+        ns_filter.as_deref(),
+        WorkspaceRole::Viewer,
+    )?;
     let client = resolve_workspace_k8s_client_pg(&state, ctx.ws.workspace_id, Some(cluster_id))
         .await?
         .ok_or_else(|| {
@@ -424,9 +429,14 @@ pub async fn list_k8s_secrets(
     if let Some(arr) = val.get("items").and_then(Value::as_array) {
         for raw in arr.iter().take(usize::from(limit)) {
             let meta = extract_secret_metadata(raw);
-            if let Some(ref allowed) = scope.allowed_namespaces
-                && !allowed.iter().any(|a| a == &meta.namespace)
-            {
+            if !ctx.policy.allows(
+                Capability::K8sRead,
+                PolicyResource::Cluster {
+                    cluster_id: Some(cluster_id),
+                    namespace: Some(&meta.namespace),
+                },
+                WorkspaceRole::Viewer,
+            ) {
                 continue;
             }
             items.push(meta);
@@ -448,7 +458,8 @@ pub async fn reveal_k8s_secret(
     query_res: Result<Query<K8sClusterScopeQuery>, QueryRejection>,
     raw_body: Bytes,
 ) -> Result<Response, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_any_scope(Capability::K8sSecretsManage, WorkspaceRole::Admin)?;
     let ns = validate_k8s_ident(&raw_ns, "namespace")?;
     let name = validate_k8s_ident(&raw_name, "secret name")?;
     let is_kube_system = ns.eq_ignore_ascii_case("kube-system");
@@ -471,9 +482,7 @@ pub async fn reveal_k8s_secret(
     };
     let req_cluster_id = body.cluster_id.or(query.cluster_id);
 
-    let scope = load_member_rbac_scope(&state, ctx.ws.workspace_id, &ctx.auth).await?;
-    scope.check_namespace(&ns)?;
-    let cluster_id = check_k8s_cluster_scope(&state, ctx.ws.workspace_id, &scope, req_cluster_id)
+    let cluster_id = resolve_effective_k8s_cluster_id(&state, ctx.ws.workspace_id, req_cluster_id)
         .await?
         .ok_or_else(|| {
             AppError::new(
@@ -481,6 +490,15 @@ pub async fn reveal_k8s_secret(
                 "no Kubernetes cluster configured in workspace",
             )
         })?;
+    ctx.policy.require_cluster(
+        Capability::K8sSecretsManage,
+        Some(cluster_id),
+        Some(&ns),
+        WorkspaceRole::Admin,
+    )?;
+    if is_kube_system {
+        ctx.policy.require_workspace_admin()?;
+    }
     let client = resolve_workspace_k8s_client_pg(&state, ctx.ws.workspace_id, Some(cluster_id))
         .await?
         .ok_or_else(|| {
@@ -517,6 +535,9 @@ pub async fn reveal_k8s_secret(
         ));
     }
     let requires_elevated_four_eyes = is_kube_system || meta.secret_type == SA_TOKEN_SECRET_TYPE;
+    if requires_elevated_four_eyes {
+        ctx.policy.require_workspace_admin()?;
+    }
 
     let decoded_map = decode_secret_data_map(&secret_obj)?;
 
@@ -630,11 +651,13 @@ pub async fn update_k8s_secret(
     let name = validate_k8s_ident(&raw_name, "secret name")?;
     let is_kube_system = ns.eq_ignore_ascii_case("kube-system");
 
-    if is_kube_system {
-        ctx.ws.require(WorkspaceRole::Admin)?;
+    let init_min_role = if is_kube_system {
+        WorkspaceRole::Admin
     } else {
-        ctx.ws.require(WorkspaceRole::Operator)?;
-    }
+        WorkspaceRole::Operator
+    };
+    ctx.policy
+        .require_any_scope(Capability::K8sSecretsManage, init_min_role)?;
 
     let req = map_json_rejection(payload)?;
     let expected_rv = validate_expected_rv(&req.expected_resource_version)?;
@@ -644,9 +667,7 @@ pub async fn update_k8s_secret(
         remove_set.insert(validate_secret_key(raw_k)?);
     }
 
-    let scope = load_member_rbac_scope(&state, ctx.ws.workspace_id, &ctx.auth).await?;
-    scope.check_namespace(&ns)?;
-    let cluster_id = check_k8s_cluster_scope(&state, ctx.ws.workspace_id, &scope, req.cluster_id)
+    let cluster_id = resolve_effective_k8s_cluster_id(&state, ctx.ws.workspace_id, req.cluster_id)
         .await?
         .ok_or_else(|| {
             AppError::new(
@@ -654,6 +675,15 @@ pub async fn update_k8s_secret(
                 "no Kubernetes cluster configured in workspace",
             )
         })?;
+    ctx.policy.require_cluster(
+        Capability::K8sSecretsManage,
+        Some(cluster_id),
+        Some(&ns),
+        init_min_role,
+    )?;
+    if is_kube_system {
+        ctx.policy.require_workspace_admin()?;
+    }
     let client = resolve_workspace_k8s_client_pg(&state, ctx.ws.workspace_id, Some(cluster_id))
         .await?
         .ok_or_else(|| {
@@ -693,7 +723,13 @@ pub async fn update_k8s_secret(
     }
     let requires_elevated_admin = is_kube_system || live_meta.secret_type == SA_TOKEN_SECRET_TYPE;
     if requires_elevated_admin {
-        ctx.ws.require(WorkspaceRole::Admin)?;
+        ctx.policy.require_cluster(
+            Capability::K8sSecretsManage,
+            Some(cluster_id),
+            Some(&ns),
+            WorkspaceRole::Admin,
+        )?;
+        ctx.policy.require_workspace_admin()?;
     }
     if live_meta.immutable {
         return Err(AppError::new(

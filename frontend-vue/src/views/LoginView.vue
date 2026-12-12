@@ -147,6 +147,7 @@ async function finishLogin(res: LoginResult): Promise<void> {
     auth.clearSession();
     throw err;
   }
+  await auth.fetchPermissions();
   const target = route.query.redirect;
   await router.replace(isSafeRedirect(target) ? target : '/');
 }

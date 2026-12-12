@@ -20,7 +20,6 @@ use axum::http::{HeaderName, StatusCode};
 use chrono::{Duration as ChronoDuration, Utc};
 use common::{ClusterId, DEPLOY_IMAGE_PREFIX, NodeId, UserId, WorkspaceId};
 use control_plane::AppState;
-use control_plane::EphemeralTokenPayload;
 use control_plane::approvals::{
     ACTION_DEPLOY_APP_DELETE, ACTION_DEPLOY_APP_MUTATE, ACTION_DEPLOY_APP_ROLLBACK,
     ACTION_DEPLOY_APP_TRIGGER, X_APPROVAL_REQUEST_ID_HEADER,
@@ -29,7 +28,6 @@ use control_plane::auth::jwt::sign_access_token;
 use control_plane::auth::rbac::{
     X_STEP_UP_TOKEN_HEADER, X_WORKSPACE_ID_HEADER, generate_opaque_token,
 };
-use control_plane::auth::step_up_handlers::step_up_binding_sha256;
 use control_plane::config::AppConfig;
 use control_plane::db::begin_workspace_tx;
 use control_plane::deploy::reconcile_stale_deploy_releases_in_workspace;
@@ -610,18 +608,7 @@ async fn mint_bound_step_up(
     action: &str,
     target_id: &str,
 ) -> String {
-    let tok = generate_opaque_token("stp_");
-    let binding = step_up_binding_sha256(action, target_id);
-    state
-        .ephemeral_tokens
-        .insert_async(
-            &tok,
-            EphemeralTokenPayload::step_up_with_binding(user_id, ws, Uuid::new_v4(), Some(binding)),
-            Duration::from_secs(60),
-        )
-        .await
-        .unwrap();
-    tok
+    pg_test_helpers::mint_bound_step_up_token(state, user_id, ws, action, target_id).await
 }
 
 struct ApiClient {

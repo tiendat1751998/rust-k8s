@@ -2,6 +2,7 @@ import { buildApprovalHelper, type ApprovalHelperBundle } from '@/api/approvals'
 import { ApiError, apiClient, type ApiEnvelope } from '@/api/client';
 
 export const ACTION_GITOPS_CREATE_WEBHOOK = 'gitops.create_webhook';
+export const ACTION_GITOPS_DELETE_WEBHOOK = 'gitops.delete_webhook';
 export const ACTION_GITOPS_SYNC = 'gitops.sync';
 export const ACTION_MEMBER_BIND_TELEGRAM = 'member.bind_telegram';
 
@@ -285,6 +286,24 @@ export function buildGitopsSyncApprovalHelper(
   };
 }
 
+export interface GitopsDeleteWebhookApprovalPayload extends Record<string, unknown> {
+  target_id: string;
+  target_kind: GitopsTargetKind | string;
+  webhook_id: string;
+}
+
+export function buildGitOpsDeleteWebhookApprovalPayload(params: {
+  targetId: string;
+  targetKind: GitopsTargetKind | string;
+  webhookId: string;
+}): GitopsDeleteWebhookApprovalPayload {
+  return {
+    target_id: params.targetId.trim(),
+    target_kind: params.targetKind.trim(),
+    webhook_id: params.webhookId.trim(),
+  };
+}
+
 export function buildTelegramBindApprovalPayload(
   userId: string,
   telegramUserId: number | null,
@@ -375,10 +394,18 @@ export async function createGitOpsWebhook(
 
 export async function deleteGitOpsWebhook(
   id: string,
+  approvalRequestId?: string,
 ): Promise<ApiEnvelope<{ deleted: boolean; id: string }>> {
+  const cleanId = id.trim();
   return apiClient.request<{ deleted: boolean; id: string }>(
-    `/api/v1/automation/gitops/webhooks/${encodeURIComponent(id)}`,
-    { method: 'DELETE' },
+    `/api/v1/automation/gitops/webhooks/${encodeURIComponent(cleanId)}`,
+    {
+      method: 'DELETE',
+      stepUpAction: ACTION_GITOPS_DELETE_WEBHOOK,
+      stepUpTargetId: cleanId,
+      stepUpSummary: `Delete GitOps webhook "${cleanId}"`,
+      approvalRequestId: approvalRequestId?.trim() || undefined,
+    },
   );
 }
 

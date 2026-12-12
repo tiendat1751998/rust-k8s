@@ -6,6 +6,7 @@ import {
   type RouterHistory,
 } from 'vue-router';
 import { setUnauthorizedHandler } from '@/api/client';
+import { ROUTE_CAPABILITY_MAP, type Capability } from '@/api/iam';
 import { useAuthStore } from '@/stores/authStore';
 
 export const CANONICAL_ROUTES = [
@@ -25,8 +26,32 @@ export interface RouteMetaInfo {
   section?: 'Operations' | 'Governance & Admin';
   public?: boolean;
   requiresAdmin?: boolean;
+  requiredAnyCapabilities?: readonly Capability[];
   showContextSelector?: boolean;
   routeClass?: string;
+}
+
+const OPERATIONAL_ROUTE_ORDER = [
+  '/',
+  '/hosts',
+  '/workloads',
+  '/logs',
+  '/alerts',
+  '/backups',
+  '/automation',
+  '/settings',
+] as const;
+
+export function findFirstPermittedRoute(
+  canAnyFn: (caps: readonly Capability[]) => boolean,
+): string | null {
+  for (const path of OPERATIONAL_ROUTE_ORDER) {
+    const req = ROUTE_CAPABILITY_MAP[path];
+    if (!req || req.length === 0 || canAnyFn(req)) {
+      return path;
+    }
+  }
+  return null;
 }
 
 export function isSafeRedirect(target: unknown): target is string {
@@ -62,6 +87,7 @@ const routes: RouteRecordRaw[] = [
     meta: {
       title: 'Fleet Overview',
       section: 'Operations',
+      requiredAnyCapabilities: ROUTE_CAPABILITY_MAP['/'],
       showContextSelector: true,
     } satisfies RouteMetaInfo,
   },
@@ -72,6 +98,7 @@ const routes: RouteRecordRaw[] = [
     meta: {
       title: 'Nodes & Clusters',
       section: 'Operations',
+      requiredAnyCapabilities: ROUTE_CAPABILITY_MAP['/hosts'],
       showContextSelector: true,
     } satisfies RouteMetaInfo,
   },
@@ -82,6 +109,7 @@ const routes: RouteRecordRaw[] = [
     meta: {
       title: 'Workloads',
       section: 'Operations',
+      requiredAnyCapabilities: ROUTE_CAPABILITY_MAP['/workloads'],
       showContextSelector: true,
     } satisfies RouteMetaInfo,
   },
@@ -92,6 +120,7 @@ const routes: RouteRecordRaw[] = [
     meta: {
       title: 'Log Stream',
       section: 'Operations',
+      requiredAnyCapabilities: ROUTE_CAPABILITY_MAP['/logs'],
       showContextSelector: true,
       routeClass: 'route-logs',
     } satisfies RouteMetaInfo,
@@ -103,6 +132,7 @@ const routes: RouteRecordRaw[] = [
     meta: {
       title: 'Alerts & SLOs',
       section: 'Governance & Admin',
+      requiredAnyCapabilities: ROUTE_CAPABILITY_MAP['/alerts'],
     } satisfies RouteMetaInfo,
   },
   {
@@ -112,6 +142,7 @@ const routes: RouteRecordRaw[] = [
     meta: {
       title: 'Backups',
       section: 'Governance & Admin',
+      requiredAnyCapabilities: ROUTE_CAPABILITY_MAP['/backups'],
     } satisfies RouteMetaInfo,
   },
   {
@@ -121,6 +152,7 @@ const routes: RouteRecordRaw[] = [
     meta: {
       title: 'Automation',
       section: 'Governance & Admin',
+      requiredAnyCapabilities: ROUTE_CAPABILITY_MAP['/automation'],
     } satisfies RouteMetaInfo,
   },
   {
@@ -131,6 +163,7 @@ const routes: RouteRecordRaw[] = [
       title: 'Settings',
       section: 'Governance & Admin',
       requiresAdmin: true,
+      requiredAnyCapabilities: ROUTE_CAPABILITY_MAP['/settings'],
     } satisfies RouteMetaInfo,
   },
 ];
@@ -165,11 +198,32 @@ export function createAppRouter(history?: RouterHistory): Router {
           query: { redirect: to.fullPath },
         };
       }
-      if (meta.requiresAdmin && !auth.isAdmin) {
-        if (to.path === '/settings' && to.query.tab === 'security') {
+      const isPersonalSecurityRoute = to.path === '/settings' && to.query.tab === 'security';
+      if (auth.permissions?.custom_policy_only && !isPersonalSecurityRoute) {
+        const required = meta.requiredAnyCapabilities;
+        if (required && required.length > 0 && !auth.canAny(required)) {
+          const firstPermitted = findFirstPermittedRoute((caps) => auth.canAny(caps));
+          if (firstPermitted && firstPermitted !== to.path) {
+            return { path: firstPermitted };
+          }
+          return { path: '/settings', query: { tab: 'security' } };
+        }
+      }
+      if (
+        meta.requiresAdmin &&
+        !auth.isAdmin &&
+        !(meta.requiredAnyCapabilities && auth.canAny(meta.requiredAnyCapabilities))
+      ) {
+        if (isPersonalSecurityRoute) {
           return true;
         }
-        return { path: '/' };
+        const fallback = auth.isCustomPolicyOnly
+          ? (findFirstPermittedRoute((caps) => auth.canAny(caps)) ?? '/settings')
+          : '/';
+        if (fallback === '/settings') {
+          return { path: '/settings', query: { tab: 'security' } };
+        }
+        return { path: fallback };
       }
     }
 

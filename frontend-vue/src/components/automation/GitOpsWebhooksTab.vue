@@ -1,11 +1,17 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, useId, watch } from 'vue';
 import type { PlaybookDto } from '@/api/automation';
-import { APPROVAL_UUID_REGEX, validateOptionalApprovalUuid } from '@/api/approvals';
+import {
+  APPROVAL_UUID_REGEX,
+  isFourEyesApprovalRequiredError,
+  validateOptionalApprovalUuid,
+} from '@/api/approvals';
 import { useAuthStore } from '@/stores/authStore';
 import {
+  ACTION_GITOPS_DELETE_WEBHOOK,
   ACTION_GITOPS_SYNC,
   GITOPS_TARGET_KIND,
+  buildGitOpsDeleteWebhookApprovalPayload,
   buildGitopsIngestPath,
   buildGitopsSyncApprovalHelper,
   computeRawPayloadSha256Hex,
@@ -45,6 +51,7 @@ const auth = useAuthStore();
 const execTitleId = `gitops-exec-title-${useId()}`;
 const execShaId = `gitops-exec-sha-${useId()}`;
 const execRawId = `gitops-exec-raw-${useId()}`;
+const deleteTitleId = `gitops-del-title-${useId()}`;
 
 const webhooks = ref<GitopsWebhookDto[]>([]);
 const loading = ref(true);
@@ -61,6 +68,11 @@ const approvalIdInput = ref('');
 const rawPayloadHelper = ref('');
 const execSubmitting = ref(false);
 const execError = ref<string | null>(null);
+
+const deletingWebhook = ref<GitopsWebhookDto | null>(null);
+const deleteApprovalId = ref('');
+const deleteSubmitting = ref(false);
+const deleteError = ref<string | null>(null);
 
 let controller: AbortController | null = null;
 let loadEpoch = 0;
@@ -196,9 +208,59 @@ async function handleDeleteWebhook(wh: GitopsWebhookDto): Promise<void> {
     webhooks.value = webhooks.value.filter((item) => item.id !== wh.id);
     actionNotice.value = `Deleted GitOps webhook "${wh.name}".`;
   } catch (err) {
+    if (isFourEyesApprovalRequiredError(err)) {
+      deletingWebhook.value = wh;
+      deleteApprovalId.value = '';
+      deleteError.value =
+        err instanceof Error ? err.message : '4-Eyes approval required to delete this GitOps webhook.';
+      return;
+    }
     errorMessage.value = err instanceof Error ? err.message : 'Failed to delete GitOps webhook.';
   } finally {
     busyId.value = null;
+  }
+}
+
+const deleteApprovalPayload = computed(() =>
+  deletingWebhook.value
+    ? buildGitOpsDeleteWebhookApprovalPayload({
+        targetId: deletingWebhook.value.target_id,
+        targetKind: deletingWebhook.value.target_kind,
+        webhookId: deletingWebhook.value.id,
+      })
+    : null,
+);
+
+const deleteValidationError = computed<string | null>(() => {
+  if (!deletingWebhook.value) return null;
+  if (!APPROVAL_UUID_REGEX.test(deleteApprovalId.value.trim())) {
+    return 'Approved X-Approval-Request-Id UUID is required for gitops.delete_webhook.';
+  }
+  return null;
+});
+
+function closeDeleteModal(): void {
+  if (deleteSubmitting.value) return;
+  deletingWebhook.value = null;
+  deleteApprovalId.value = '';
+  deleteError.value = null;
+}
+
+async function submitApprovedDelete(): Promise<void> {
+  const target = deletingWebhook.value;
+  if (!target || !props.isAdmin || deleteValidationError.value || deleteSubmitting.value) return;
+  deleteSubmitting.value = true;
+  deleteError.value = null;
+  try {
+    await deleteGitOpsWebhook(target.id, deleteApprovalId.value.trim());
+    webhooks.value = webhooks.value.filter((item) => item.id !== target.id);
+    actionNotice.value = `Deleted GitOps webhook "${target.name}".`;
+    deletingWebhook.value = null;
+    deleteApprovalId.value = '';
+  } catch (err) {
+    deleteError.value = err instanceof Error ? err.message : 'Failed to delete GitOps webhook.';
+  } finally {
+    deleteSubmitting.value = false;
   }
 }
 
@@ -278,6 +340,9 @@ watch(
   () => props.workspaceId,
   (nextWs, prevWs) => {
     if (!nextWs || nextWs === prevWs) return;
+    deletingWebhook.value = null;
+    deleteApprovalId.value = '';
+    deleteError.value = null;
     void loadWebhooks();
   },
 );
@@ -574,6 +639,67 @@ defineExpose({ loadWebhooks });
               >
                 <span v-if="execSubmitting" class="spinner" aria-hidden="true" />
                 <span>Execute Sync</span>
+              </button>
+            </footer>
+          </form>
+        </section>
+      </div>
+    </Teleport>
+
+    <Teleport to="body">
+      <div
+        v-if="deletingWebhook"
+        class="modal-backdrop"
+        data-testid="gitops-delete-approval-modal"
+        @click.self="closeDeleteModal"
+      >
+        <section class="modal-dialog exec-modal" role="dialog" aria-modal="true" :aria-labelledby="deleteTitleId">
+          <header class="modal-head">
+            <h2 :id="deleteTitleId" class="modal-title">Delete GitOps Webhook (4-Eyes Approval)</h2>
+            <button type="button" class="btn btn-ghost btn-xs icon-btn" aria-label="Close modal" @click="closeDeleteModal">
+              <BaseIcon name="x" :size="16" />
+            </button>
+          </header>
+
+          <div v-if="deleteError" class="alert-banner modal-alert" role="alert">
+            <BaseIcon name="alert-circle" :size="16" />
+            <span>{{ deleteError }}</span>
+          </div>
+
+          <form class="exec-form" data-testid="gitops-delete-form" @submit.prevent="submitApprovedDelete">
+            <p class="sub-copy">
+              Deleting <strong>{{ deletingWebhook.name }}</strong> requires an approved 4-Eyes change request bound to this webhook.
+            </p>
+
+            <FourEyesApprovalBar
+              v-model="deleteApprovalId"
+              :action-kind="ACTION_GITOPS_DELETE_WEBHOOK"
+              :target-id="deletingWebhook.id"
+              :target-label="deletingWebhook.name"
+              :payload="deleteApprovalPayload"
+              :mandatory="true"
+              :allow-solo-bypass="false"
+              :reason="`Delete GitOps webhook ${deletingWebhook.name}`"
+              input-test-id="gitops-delete-approval-input"
+              queue-btn-test-id="gitops-delete-queue-approval-btn"
+              toggle-helper-test-id="gitops-delete-toggle-helper"
+              :disabled="deleteSubmitting"
+            />
+
+            <p v-if="deleteValidationError" class="field-err" role="alert">{{ deleteValidationError }}</p>
+
+            <footer class="modal-foot">
+              <button type="button" class="btn btn-secondary" :disabled="deleteSubmitting" @click="closeDeleteModal">
+                Cancel
+              </button>
+              <button
+                type="submit"
+                class="btn btn-danger"
+                data-testid="gitops-delete-confirm-btn"
+                :disabled="deleteSubmitting || Boolean(deleteValidationError)"
+              >
+                <span v-if="deleteSubmitting" class="spinner" aria-hidden="true" />
+                <span>Confirm Delete</span>
               </button>
             </footer>
           </form>

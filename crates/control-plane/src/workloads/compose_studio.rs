@@ -9,9 +9,10 @@ use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
 use common::{
-    AgentCommand, AgentResponse, ComposeActionKind, ComposeDeployStatus, ComposeEnvUpdateMode,
-    ComposeStackActionRequest, ComposeStackActionResult, DockerStackKind, EphemeralRegistryAuth,
-    ErrorCode, NodeId, WorkspaceId, sha256_hex, validate_compose_yaml_security,
+    AgentCommand, AgentResponse, Capability, ComposeActionKind, ComposeDeployStatus,
+    ComposeEnvUpdateMode, ComposeStackActionRequest, ComposeStackActionResult, DockerStackKind,
+    EphemeralRegistryAuth, ErrorCode, NodeId, WorkspaceId, sha256_hex,
+    validate_compose_yaml_security,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -35,7 +36,7 @@ use super::docker_exec::{
     OwnedAuditCtx, map_docker_ops_agent_err, release_docker_lease_with_warn, rollback_with_warn,
     unexpected_resp_err,
 };
-use super::rbac_scope::{RequestAuditCtx, check_docker_node_scope};
+use super::rbac_scope::RequestAuditCtx;
 use super::registries::decrypt_registries_outside_tx;
 use super::stacks::{
     DockerStackDto, ensure_node_exists_in_workspace, parse_deploy_status, parse_stack_kind,
@@ -43,6 +44,7 @@ use super::stacks::{
 use crate::AppState;
 use crate::alerts::rules::map_json_rejection;
 use crate::approvals::{ACTION_DOCKER_STACK_BIND_MOUNT, ACTION_DOCKER_STACK_REMOVE_VOLUMES};
+use crate::auth::policy::PolicyEngine;
 use crate::auth::rbac::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
 use crate::db::begin_workspace_tx;
 use crate::ephemeral::try_acquire_lease_async;
@@ -228,15 +230,18 @@ pub async fn upsert_compose_stack(
     let has_ext_vols = report.has_external_or_explicit_volumes();
     let has_priv_ports = report.has_privileged_ports();
     let spec_sha256 = sha256_hex(req.compose_yaml.as_bytes());
-    ctx.ws
-        .require(if has_binds || has_ext_vols || has_priv_ports {
-            WorkspaceRole::Admin
-        } else {
-            WorkspaceRole::Operator
-        })?;
-
     let node_id = req.node_id;
-    check_docker_node_scope(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
+    let init_min_role = if has_binds || has_ext_vols || has_priv_ports {
+        WorkspaceRole::Admin
+    } else {
+        WorkspaceRole::Operator
+    };
+    ctx.policy
+        .require_node_lookup(&state, Capability::DockerWrite, node_id, init_min_role)
+        .await?;
+    if init_min_role == WorkspaceRole::Admin {
+        ctx.policy.require_workspace_admin()?;
+    }
     ensure_node_exists_in_workspace(&state, ctx.ws.workspace_id, node_id).await?;
 
     let (existing_env, pre_existing_priv, pre_env_redirect) = {
@@ -289,7 +294,15 @@ pub async fn upsert_compose_stack(
     let pre_requires_gov =
         has_binds || has_ext_vols || has_priv_ports || pre_existing_priv || pre_env_redirect;
     if pre_requires_gov {
-        ctx.ws.require(WorkspaceRole::Admin)?;
+        ctx.policy
+            .require_node_lookup(
+                &state,
+                Capability::DockerWrite,
+                node_id,
+                WorkspaceRole::Admin,
+            )
+            .await?;
+        ctx.policy.require_workspace_admin()?;
     }
 
     let bind_target = format!("{node_id}:{stack_name}");
@@ -349,7 +362,18 @@ pub async fn upsert_compose_stack(
         };
         let locked_requires_gov =
             has_binds || has_ext_vols || has_priv_ports || locked_priv || locked_env_redirect;
-        if locked_requires_gov && let Err(err) = ctx.ws.require(WorkspaceRole::Admin) {
+        if locked_requires_gov
+            && let Err(err) = ctx
+                .policy
+                .require_node_lookup(
+                    &state,
+                    Capability::DockerWrite,
+                    node_id,
+                    WorkspaceRole::Admin,
+                )
+                .await
+                .and_then(|()| ctx.policy.require_workspace_admin())
+        {
             rollback_with_warn(tx, "compose save rbac").await;
             return Err(err);
         }
@@ -435,7 +459,18 @@ pub async fn upsert_compose_stack(
     };
     let locked_requires_gov =
         has_binds || has_ext_vols || has_priv_ports || locked_priv || locked_env_redirect;
-    if locked_requires_gov && let Err(err) = ctx.ws.require(WorkspaceRole::Admin) {
+    if locked_requires_gov
+        && let Err(err) = ctx
+            .policy
+            .require_node_lookup(
+                &state,
+                Capability::DockerWrite,
+                node_id,
+                WorkspaceRole::Admin,
+            )
+            .await
+            .and_then(|()| ctx.policy.require_workspace_admin())
+    {
         rollback_with_warn(tx1, "compose deploy rbac").await;
         release_docker_lease_with_warn(&state.pool, &lease_key, lease_owner).await;
         return Err(err);
@@ -552,10 +587,18 @@ pub async fn run_compose_stack_action(
             "remove_volumes/remove_files only valid for 'down'",
         ));
     }
-    match action {
-        ComposeActionKind::Logs | ComposeActionKind::Ps => ctx.ws.require(WorkspaceRole::Viewer)?,
-        ComposeActionKind::Down if req.remove_volumes => ctx.ws.require(WorkspaceRole::Admin)?,
-        _ => ctx.ws.require(WorkspaceRole::Operator)?,
+    let (cap, legacy_min_role) = match action {
+        ComposeActionKind::Logs | ComposeActionKind::Ps => {
+            (Capability::DockerRead, WorkspaceRole::Viewer)
+        }
+        ComposeActionKind::Down if req.remove_volumes => {
+            (Capability::DockerWrite, WorkspaceRole::Admin)
+        }
+        _ => (Capability::DockerWrite, WorkspaceRole::Operator),
+    };
+    ctx.policy.require_any_scope(cap, legacy_min_role)?;
+    if legacy_min_role == WorkspaceRole::Admin {
+        ctx.policy.require_workspace_admin()?;
     }
 
     let (node_id, name, stack_kind, compose_yaml, spec_sha256, prev_status, env_enc, env_keys) = {
@@ -567,9 +610,21 @@ pub async fn run_compose_stack_action(
         .bind(id)
         .bind(ctx.ws.workspace_id.as_uuid())
         .fetch_optional(&mut *rtx)
-        .await?
-        .ok_or_else(|| AppError::new(ErrorCode::NotFound, "docker stack not found"))?;
+        .await?;
         rtx.commit().await?;
+        let Some(row) = row else {
+            if !ctx.policy.allows(
+                cap,
+                crate::auth::policy::PolicyResource::Workspace,
+                legacy_min_role,
+            ) {
+                return Err(AppError::new(
+                    ErrorCode::Forbidden,
+                    "insufficient permissions for docker stack",
+                ));
+            }
+            return Err(AppError::new(ErrorCode::NotFound, "docker stack not found"));
+        };
         (
             NodeId::from_uuid(row.try_get("node_id")?),
             row.try_get::<String, _>("name")?,
@@ -587,7 +642,6 @@ pub async fn run_compose_stack_action(
             "stack is a legacy structured stack; use /reconcile instead of /compose/{action}",
         ));
     }
-    check_docker_node_scope(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
 
     let (up_bind_sources, up_has_ext_vols, up_has_priv_ports) = if action == ComposeActionKind::Up {
         let up_rep = validate_compose_yaml_security(&compose_yaml)?;
@@ -599,8 +653,17 @@ pub async fn run_compose_stack_action(
     };
     let up_has_binds = !up_bind_sources.is_empty();
     let up_requires_admin = up_has_binds || up_has_ext_vols || up_has_priv_ports;
-    if up_requires_admin {
-        ctx.ws.require(WorkspaceRole::Admin)?;
+    let effective_min_role = if up_requires_admin {
+        WorkspaceRole::Admin
+    } else {
+        legacy_min_role
+    };
+    let stack_id_str = id.to_string();
+    ctx.policy
+        .require_docker_stack_lookup(&state, cap, &stack_id_str, node_id, effective_min_role)
+        .await?;
+    if effective_min_role == WorkspaceRole::Admin {
+        ctx.policy.require_workspace_admin()?;
     }
     let gov_action = if action == ComposeActionKind::Down && req.remove_volumes {
         Some(ACTION_DOCKER_STACK_REMOVE_VOLUMES)
@@ -804,9 +867,10 @@ pub async fn get_compose_deploy_log(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
+    policy.require_any_scope(Capability::DockerRead, WorkspaceRole::Viewer)?;
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     let row = sqlx::query(
         "SELECT id, node_id, name, stack_kind, status, last_deploy_status, last_deploy_log, \
@@ -821,7 +885,16 @@ pub async fn get_compose_deploy_log(
     tx.commit().await?;
 
     let node_id = NodeId::from_uuid(row.try_get("node_id")?);
-    check_docker_node_scope(&state, ws.workspace_id, &auth, node_id).await?;
+    let stack_id_str = id.to_string();
+    policy
+        .require_docker_stack_lookup(
+            &state,
+            Capability::DockerRead,
+            &stack_id_str,
+            node_id,
+            WorkspaceRole::Viewer,
+        )
+        .await?;
     let deploy_st_raw: Option<String> = row.try_get("last_deploy_status")?;
     Ok(ok_json(
         &req_id,

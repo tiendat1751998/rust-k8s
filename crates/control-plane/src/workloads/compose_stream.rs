@@ -12,9 +12,9 @@ use axum::extract::{Path, State};
 use axum::response::Response;
 use axum::response::sse::Event;
 use common::{
-    AgentCommand, AgentResponse, ComposeActionKind, ComposeDeployStatus, ComposeStackActionRequest,
-    ComposeStackActionResult, DockerStackKind, ErrorCode, MAX_COMPOSE_DEPLOY_LOG_BYTES, NodeId,
-    StreamOutputChunk, validate_compose_yaml_security,
+    AgentCommand, AgentResponse, Capability, ComposeActionKind, ComposeDeployStatus,
+    ComposeStackActionRequest, ComposeStackActionResult, DockerStackKind, ErrorCode,
+    MAX_COMPOSE_DEPLOY_LOG_BYTES, NodeId, StreamOutputChunk, validate_compose_yaml_security,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -31,7 +31,7 @@ use super::compose_store::{
 };
 use super::compose_studio::compose_lease_key;
 use super::docker_exec::{OwnedAuditCtx, release_docker_lease_with_warn, rollback_with_warn};
-use super::rbac_scope::{RequestAuditCtx, check_docker_node_scope};
+use super::rbac_scope::RequestAuditCtx;
 use super::registries::decrypt_registries_outside_tx;
 use super::stacks::parse_stack_kind;
 use crate::AppState;
@@ -156,10 +156,18 @@ async fn execute_stream_compose_action(
             "remove_volumes/remove_files only valid for 'down'",
         ));
     }
-    match action {
-        ComposeActionKind::Logs | ComposeActionKind::Ps => ctx.ws.require(WorkspaceRole::Viewer)?,
-        ComposeActionKind::Down if req.remove_volumes => ctx.ws.require(WorkspaceRole::Admin)?,
-        _ => ctx.ws.require(WorkspaceRole::Operator)?,
+    let (cap, legacy_min_role) = match action {
+        ComposeActionKind::Logs | ComposeActionKind::Ps => {
+            (Capability::DockerRead, WorkspaceRole::Viewer)
+        }
+        ComposeActionKind::Down if req.remove_volumes => {
+            (Capability::DockerWrite, WorkspaceRole::Admin)
+        }
+        _ => (Capability::DockerWrite, WorkspaceRole::Operator),
+    };
+    ctx.policy.require_any_scope(cap, legacy_min_role)?;
+    if legacy_min_role == WorkspaceRole::Admin {
+        ctx.policy.require_workspace_admin()?;
     }
 
     let (node_id, name, stack_kind, compose_yaml, spec_sha256, prev_status, env_enc, env_keys) = {
@@ -171,9 +179,21 @@ async fn execute_stream_compose_action(
         .bind(id)
         .bind(ctx.ws.workspace_id.as_uuid())
         .fetch_optional(&mut *rtx)
-        .await?
-        .ok_or_else(|| AppError::new(ErrorCode::NotFound, "docker stack not found"))?;
+        .await?;
         rtx.commit().await?;
+        let Some(row) = row else {
+            if !ctx.policy.allows(
+                cap,
+                crate::auth::policy::PolicyResource::Workspace,
+                legacy_min_role,
+            ) {
+                return Err(AppError::new(
+                    ErrorCode::Forbidden,
+                    "insufficient permissions for docker stack",
+                ));
+            }
+            return Err(AppError::new(ErrorCode::NotFound, "docker stack not found"));
+        };
         (
             NodeId::from_uuid(row.try_get("node_id")?),
             row.try_get::<String, _>("name")?,
@@ -191,7 +211,6 @@ async fn execute_stream_compose_action(
             "stack is a legacy structured stack; use /reconcile instead of compose stream",
         ));
     }
-    check_docker_node_scope(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
 
     let (up_bind_sources, up_has_ext_vols, up_has_priv_ports) = if action == ComposeActionKind::Up {
         let up_rep = validate_compose_yaml_security(&compose_yaml)?;
@@ -203,8 +222,17 @@ async fn execute_stream_compose_action(
     };
     let up_has_binds = !up_bind_sources.is_empty();
     let up_requires_admin = up_has_binds || up_has_ext_vols || up_has_priv_ports;
-    if up_requires_admin {
-        ctx.ws.require(WorkspaceRole::Admin)?;
+    let effective_min_role = if up_requires_admin {
+        WorkspaceRole::Admin
+    } else {
+        legacy_min_role
+    };
+    let stack_id_str = id.to_string();
+    ctx.policy
+        .require_docker_stack_lookup(&state, cap, &stack_id_str, node_id, effective_min_role)
+        .await?;
+    if effective_min_role == WorkspaceRole::Admin {
+        ctx.policy.require_workspace_admin()?;
     }
     let gov_action = if action == ComposeActionKind::Down && req.remove_volumes {
         Some(ACTION_DOCKER_STACK_REMOVE_VOLUMES)

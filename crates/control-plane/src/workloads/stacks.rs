@@ -10,8 +10,9 @@ use axum::extract::{Path, Query, State};
 use axum::response::IntoResponse;
 use chrono::{DateTime, Utc};
 use common::{
-    ComposeDeployStatus, DockerStackInspectReport, DockerStackKind, DockerStackSpec, DomainError,
-    ErrorCode, InStreamRedactor, NodeId, PageCursor, WorkspaceId, clamp_limit,
+    Capability, ClusterId, ComposeDeployStatus, DockerStackInspectReport, DockerStackKind,
+    DockerStackSpec, DomainError, ErrorCode, InStreamRedactor, NodeId, PageCursor, ResourceKind,
+    WorkspaceId, clamp_limit,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -20,9 +21,7 @@ use uuid::Uuid;
 
 use super::compose_spec::{parse_and_validate_compose, validate_compose_identifier};
 use super::docker::{DeployDockerStackArgs, DockerWorkloadsAdapter};
-use super::rbac_scope::{
-    RequestAuditCtx, check_docker_node_scope, resolve_allowed_docker_read_nodes,
-};
+use super::rbac_scope::RequestAuditCtx;
 use super::registries::decrypt_registries_outside_tx;
 use crate::AppState;
 use crate::alerts::rules::map_json_rejection;
@@ -30,6 +29,7 @@ use crate::approvals::{
     ACTION_DOCKER_STACK_BIND_MOUNT, ACTION_DOCKER_STACK_REMOVE_VOLUMES, canonical_payload_sha256,
     consume_four_eyes_defer_audit_in_tx_with_governance,
 };
+use crate::auth::policy::{PolicyEngine, PolicyResource};
 use crate::auth::rbac::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
@@ -318,9 +318,10 @@ pub async fn list_stacks(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Query(query): Query<ListStacksQuery>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
+    policy.require_any_scope(Capability::DockerRead, WorkspaceRole::Viewer)?;
     let limit = clamp_limit(query.limit)?;
     let cursor = match query.cursor.as_deref() {
         Some(raw) => {
@@ -350,10 +351,23 @@ pub async fn list_stacks(
     };
 
     let allowed_nodes =
-        resolve_allowed_docker_read_nodes(&state, ws.workspace_id, &auth, query.node_id).await?;
+        if policy.has_explicit_resource_allow(Capability::DockerRead, ResourceKind::DockerStack) {
+            None
+        } else {
+            policy
+                .resolve_allowed_nodes(
+                    &state,
+                    Capability::DockerRead,
+                    WorkspaceRole::Viewer,
+                    query.node_id,
+                )
+                .await?
+        };
 
     let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(format!(
-        "SELECT {STACK_COLS} FROM docker_stacks WHERE workspace_id = "
+        "SELECT {STACK_COLS}, \
+                (SELECT n.cluster_id FROM nodes n WHERE n.id = docker_stacks.node_id AND n.workspace_id = docker_stacks.workspace_id) AS node_cluster_id \
+         FROM docker_stacks WHERE workspace_id = "
     ));
     qb.push_bind(ws.workspace_id.as_uuid());
 
@@ -386,17 +400,33 @@ pub async fn list_stacks(
 
     let has_more = rows.len() > usize::from(limit);
     let mut items = Vec::with_capacity(rows.len().min(usize::from(limit)));
+    let mut last_cursor_row: Option<(DateTime<Utc>, Uuid)> = None;
     for row in rows.into_iter().take(usize::from(limit)) {
-        items.push(row_to_stack_dto(&row)?);
+        let dto = row_to_stack_dto(&row)?;
+        last_cursor_row = Some((dto.updated_at, dto.id));
+        let cluster_id = row
+            .try_get::<Option<Uuid>, _>("node_cluster_id")?
+            .map(ClusterId::from_uuid);
+        let sid_str = dto.id.to_string();
+        if policy.allows(
+            Capability::DockerRead,
+            PolicyResource::DockerStack {
+                stack_id: &sid_str,
+                node_id: Some(dto.node_id),
+                cluster_id,
+            },
+            WorkspaceRole::Viewer,
+        ) {
+            items.push(dto);
+        }
     }
     let next_cursor = if has_more {
-        items
-            .last()
-            .map(|s| {
+        last_cursor_row
+            .map(|(ts, id)| {
                 PageCursor {
-                    ts: Some(s.updated_at),
+                    ts: Some(ts),
                     sort_key: None,
-                    id: s.id,
+                    id,
                 }
                 .encode()
             })
@@ -415,12 +445,20 @@ pub async fn preview_stack(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     payload: Result<Json<PreviewStackRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Operator)?;
+    policy.require_any_scope(Capability::DockerWrite, WorkspaceRole::Operator)?;
     let req = map_json_rejection(payload)?;
 
-    check_docker_node_scope(&state, ws.workspace_id, &auth, req.node_id).await?;
+    policy
+        .require_node_lookup(
+            &state,
+            Capability::DockerWrite,
+            req.node_id,
+            WorkspaceRole::Operator,
+        )
+        .await?;
     ensure_node_exists_in_workspace(&state, ws.workspace_id, req.node_id).await?;
 
     let stack_name = validate_compose_identifier("stack name", &req.name)?;
@@ -476,10 +514,18 @@ pub async fn deploy_stack(
     ctx: RequestAuditCtx,
     payload: Result<Json<DeployStackRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Operator)?;
+    ctx.policy
+        .require_any_scope(Capability::DockerWrite, WorkspaceRole::Operator)?;
     let req = map_json_rejection(payload)?;
 
-    check_docker_node_scope(&state, ctx.ws.workspace_id, &ctx.auth, req.node_id).await?;
+    ctx.policy
+        .require_node_lookup(
+            &state,
+            Capability::DockerWrite,
+            req.node_id,
+            WorkspaceRole::Operator,
+        )
+        .await?;
     ensure_node_exists_in_workspace(&state, ctx.ws.workspace_id, req.node_id).await?;
 
     let stack_name = validate_compose_identifier("stack name", &req.name)?;
@@ -494,7 +540,15 @@ pub async fn deploy_stack(
     let bind_target = format!("{}:{stack_name}", req.node_id);
 
     let peek_totp = if requires_privileged_gov {
-        ctx.ws.require(WorkspaceRole::Admin)?;
+        ctx.policy
+            .require_node_lookup(
+                &state,
+                Capability::DockerWrite,
+                req.node_id,
+                WorkspaceRole::Admin,
+            )
+            .await?;
+        ctx.policy.require_workspace_admin()?;
         if has_privileged_ports && !allow_privileged_ports {
             return Err(AppError::new(
                 ErrorCode::Forbidden,
@@ -766,10 +820,11 @@ pub async fn get_stack(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Path(id): Path<Uuid>,
     Query(query): Query<GetStackQuery>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
+    policy.require_any_scope(Capability::DockerRead, WorkspaceRole::Viewer)?;
 
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     let q = format!("SELECT {STACK_COLS} FROM docker_stacks WHERE id = $1 AND workspace_id = $2");
@@ -777,12 +832,33 @@ pub async fn get_stack(
         .bind(id)
         .bind(ws.workspace_id.as_uuid())
         .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(|| AppError::new(ErrorCode::NotFound, "docker stack not found"))?;
+        .await?;
     tx.commit().await?;
+    let Some(row) = row else {
+        if !policy.allows(
+            Capability::DockerRead,
+            PolicyResource::Workspace,
+            WorkspaceRole::Viewer,
+        ) {
+            return Err(AppError::new(
+                ErrorCode::Forbidden,
+                "insufficient permissions for docker stack",
+            ));
+        }
+        return Err(AppError::new(ErrorCode::NotFound, "docker stack not found"));
+    };
     let stack = row_to_stack_dto(&row)?;
 
-    check_docker_node_scope(&state, ws.workspace_id, &auth, stack.node_id).await?;
+    let stack_id_str = stack.id.to_string();
+    policy
+        .require_docker_stack_lookup(
+            &state,
+            Capability::DockerRead,
+            &stack_id_str,
+            stack.node_id,
+            WorkspaceRole::Viewer,
+        )
+        .await?;
 
     let live = if query.live {
         Some(
@@ -805,7 +881,8 @@ pub async fn reconcile_stack(
     Path(id): Path<Uuid>,
     body: Bytes,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Operator)?;
+    ctx.policy
+        .require_any_scope(Capability::DockerWrite, WorkspaceRole::Operator)?;
     let req: ReconcileStackRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
         ReconcileStackRequest::default()
     } else {
@@ -823,12 +900,33 @@ pub async fn reconcile_stack(
         .bind(id)
         .bind(ctx.ws.workspace_id.as_uuid())
         .fetch_optional(&mut *read_tx)
-        .await?
-        .ok_or_else(|| AppError::new(ErrorCode::NotFound, "docker stack not found"))?;
+        .await?;
     read_tx.commit().await?;
+    let Some(row) = row else {
+        if !ctx.policy.allows(
+            Capability::DockerWrite,
+            PolicyResource::Workspace,
+            WorkspaceRole::Operator,
+        ) {
+            return Err(AppError::new(
+                ErrorCode::Forbidden,
+                "insufficient permissions for docker stack",
+            ));
+        }
+        return Err(AppError::new(ErrorCode::NotFound, "docker stack not found"));
+    };
     let existing = row_to_stack_dto(&row)?;
 
-    check_docker_node_scope(&state, ctx.ws.workspace_id, &ctx.auth, existing.node_id).await?;
+    let stack_id_str = id.to_string();
+    ctx.policy
+        .require_docker_stack_lookup(
+            &state,
+            Capability::DockerWrite,
+            &stack_id_str,
+            existing.node_id,
+            WorkspaceRole::Operator,
+        )
+        .await?;
     if existing.stack_kind == DockerStackKind::ComposeYaml {
         return Err(AppError::new(
             ErrorCode::InvalidInput,
@@ -852,7 +950,16 @@ pub async fn reconcile_stack(
         has_bind_mounts || allow_existing_volumes || has_privileged_ports || allow_privileged_ports;
     let target_binding = id.to_string();
     let peek_totp = if requires_privileged_gov {
-        ctx.ws.require(WorkspaceRole::Admin)?;
+        ctx.policy
+            .require_docker_stack_lookup(
+                &state,
+                Capability::DockerWrite,
+                &stack_id_str,
+                existing.node_id,
+                WorkspaceRole::Admin,
+            )
+            .await?;
+        ctx.policy.require_workspace_admin()?;
         if has_privileged_ports && !allow_privileged_ports {
             return Err(AppError::new(
                 ErrorCode::Forbidden,
@@ -1015,10 +1122,15 @@ pub async fn delete_stack(
     Path(id): Path<Uuid>,
     Query(query): Query<DeleteStackQuery>,
 ) -> Result<impl IntoResponse, AppError> {
-    if query.remove_volumes {
-        ctx.ws.require(WorkspaceRole::Admin)?;
+    let legacy_min_role = if query.remove_volumes {
+        WorkspaceRole::Admin
     } else {
-        ctx.ws.require(WorkspaceRole::Operator)?;
+        WorkspaceRole::Operator
+    };
+    ctx.policy
+        .require_any_scope(Capability::DockerWrite, legacy_min_role)?;
+    if query.remove_volumes {
+        ctx.policy.require_workspace_admin()?;
     }
 
     let mut read_tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
@@ -1029,9 +1141,21 @@ pub async fn delete_stack(
     .bind(id)
     .bind(ctx.ws.workspace_id.as_uuid())
     .fetch_optional(&mut *read_tx)
-    .await?
-    .ok_or_else(|| AppError::new(ErrorCode::NotFound, "docker stack not found"))?;
+    .await?;
     read_tx.commit().await?;
+    let Some(row) = row else {
+        if !ctx.policy.allows(
+            Capability::DockerWrite,
+            PolicyResource::Workspace,
+            legacy_min_role,
+        ) {
+            return Err(AppError::new(
+                ErrorCode::Forbidden,
+                "insufficient permissions for docker stack",
+            ));
+        }
+        return Err(AppError::new(ErrorCode::NotFound, "docker stack not found"));
+    };
 
     let node_id = NodeId::from_uuid(row.try_get("node_id")?);
     let name: String = row.try_get("name")?;
@@ -1039,9 +1163,16 @@ pub async fn delete_stack(
     let compose_yaml: String = row.try_get("compose_yaml")?;
     let env_enc: Option<Vec<u8>> = row.try_get("env_enc")?;
 
-    check_docker_node_scope(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
-
     let target_binding = id.to_string();
+    ctx.policy
+        .require_docker_stack_lookup(
+            &state,
+            Capability::DockerWrite,
+            &target_binding,
+            node_id,
+            legacy_min_role,
+        )
+        .await?;
     let peek_totp = if query.remove_volumes {
         StepUpVerified::peek_with_governance(
             &state,

@@ -16,21 +16,18 @@ use common::{
     PgReplicationSnapshot, PromotePgStandbyResult, RpcResponse, TunnelFrame, UserId, WorkspaceId,
 };
 use control_plane::AppState;
+use control_plane::SystemEvent;
 use control_plane::alerts::notifiers::encode_telegram_callback_data;
 use control_plane::alerts::rca::spawn_rca_worker;
 use control_plane::approvals::{
-    ACTION_GITOPS_SYNC, ACTION_MEMBER_BIND_TELEGRAM, ACTION_PG_PROMOTE,
-    X_APPROVAL_REQUEST_ID_HEADER,
+    ACTION_GITOPS_DELETE_WEBHOOK, ACTION_GITOPS_SYNC, ACTION_MEMBER_BIND_TELEGRAM,
+    ACTION_PG_PROMOTE, X_APPROVAL_REQUEST_ID_HEADER,
 };
-use control_plane::auth::rbac::{
-    X_STEP_UP_TOKEN_HEADER, X_WORKSPACE_ID_HEADER, generate_opaque_token,
-};
-use control_plane::auth::step_up_handlers::step_up_binding_sha256;
+use control_plane::auth::rbac::{X_STEP_UP_TOKEN_HEADER, X_WORKSPACE_ID_HEADER};
 use control_plane::config::AppConfig;
 use control_plane::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use control_plane::http::build_router;
 use control_plane::inventory::RuntimeKind;
-use control_plane::{EphemeralTokenPayload, SystemEvent};
 use futures_util::{SinkExt, StreamExt};
 use hmac::{Hmac, Mac};
 use pg_test_helpers::{
@@ -160,18 +157,7 @@ async fn mint_bound_step_up(
     action: &str,
     target_id: &str,
 ) -> String {
-    let tok = generate_opaque_token("sup_");
-    let binding = step_up_binding_sha256(action, target_id);
-    state
-        .ephemeral_tokens
-        .insert_async(
-            &tok,
-            EphemeralTokenPayload::step_up_with_binding(user_id, ws, Uuid::new_v4(), Some(binding)),
-            Duration::from_secs(30),
-        )
-        .await
-        .unwrap();
-    tok
+    pg_test_helpers::mint_bound_step_up_token(state, user_id, ws, action, target_id).await
 }
 
 async fn spawn_http_router(state: AppState) -> (SocketAddr, CancellationToken, JoinHandle<()>) {
@@ -1571,17 +1557,35 @@ async fn gitops_hmac_webhooks_and_telegram_interactive_four_eyes_flows() {
             stop2.cancel();
             let _ = h2.await;
 
-            // Delete webhook cleanup
-            let (st_wh_del, _) = tc
+            // Delete webhook cleanup (requires Step-Up + 4-Eyes in 2-admin workspace)
+            let su_wh_del =
+                mint_bound_step_up(&state, adm1, ws_a, ACTION_GITOPS_DELETE_WEBHOOK, &wh_id).await;
+            let appr_wh_del = tc
+                .approve_four_eyes(
+                    &jwt_adm1,
+                    &jwt_adm2,
+                    ACTION_GITOPS_DELETE_WEBHOOK,
+                    &wh_id,
+                    json!({
+                        "target_id": cluster_id.as_uuid(),
+                        "target_kind": "k8s_cluster",
+                        "webhook_id": &wh_id,
+                    }),
+                )
+                .await;
+            let (st_wh_del, del_body) = tc
                 .call(
                     reqwest::Method::DELETE,
                     &format!("/api/v1/automation/gitops/webhooks/{wh_id}"),
                     &jwt_adm1,
-                    vec![],
+                    vec![
+                        (X_STEP_UP_TOKEN_HEADER.as_str(), su_wh_del),
+                        (X_APPROVAL_REQUEST_ID_HEADER.as_str(), appr_wh_del),
+                    ],
                     None,
                 )
                 .await;
-            assert_eq!(st_wh_del, StatusCode::OK);
+            assert_eq!(st_wh_del, StatusCode::OK, "delete webhook: {del_body}");
             let _ = jwt_b;
 
             stop_srv.cancel();

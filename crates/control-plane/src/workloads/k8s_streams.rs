@@ -12,13 +12,14 @@ use axum::http::HeaderMap;
 use axum::response::Response;
 #[cfg(any(test, feature = "test-support"))]
 use axum::routing::get;
-use common::{ClusterId, ErrorCode, WorkspaceId};
+use common::{Capability, ClusterId, ErrorCode, WorkspaceId};
 use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
 
 use crate::AppState;
 use crate::approvals::merge_ws_approval_header;
+use crate::auth::policy::PolicyEngine;
 use crate::auth::{WorkspaceRole, WsScope};
 use crate::automation::load_effective_workspace_policy_for_state;
 use crate::error::AppError;
@@ -37,8 +38,8 @@ use crate::workloads::k8s::{
 use crate::workloads::k8s_exec_relay::relay_k8s_exec_ws;
 pub use crate::workloads::k8s_pod_logs::{PodLogsQuery, pod_logs_sse};
 use crate::workloads::rbac_scope::{
-    ExecWsAudit, check_k8s_cluster_scope, check_kube_system_four_eyes, load_member_rbac_scope,
-    record_exec_ws_audit,
+    ExecWsAudit, check_kube_system_four_eyes, record_exec_ws_audit,
+    resolve_effective_k8s_cluster_id,
 };
 
 #[derive(Debug, Deserialize)]
@@ -110,15 +111,12 @@ async fn exec_k8s_ws_with_timeout(
         step_up_verified,
         solo_admin_authorized,
         target_id: ticket_target,
+        api_key_max_role,
     } = authenticate_ws_ticket_detailed_pg(&state, Some(ticket), WsScope::Exec, workspace_id)
         .await?;
 
-    if !role.satisfies(WorkspaceRole::Operator) {
-        return Err(AppError::new(
-            ErrorCode::Forbidden,
-            "operator or admin role is required for pod exec",
-        ));
-    }
+    let policy = PolicyEngine::load(&state, workspace_id, &auth_user, api_key_max_role).await?;
+    policy.require_any_scope(Capability::K8sExec, WorkspaceRole::Operator)?;
     let used_totp_step_up = require_ws_step_up_or_solo_admin(
         &state,
         workspace_id,
@@ -173,10 +171,17 @@ async fn exec_k8s_ws_with_timeout(
         None => vec!["/bin/sh".to_owned(), "-i".to_owned()],
     };
 
-    let scope = load_member_rbac_scope(&state, workspace_id, &auth_user).await?;
-    scope.check_namespace(&target.namespace)?;
     let resolved_cluster_id =
-        check_k8s_cluster_scope(&state, workspace_id, &scope, query.cluster_id).await?;
+        resolve_effective_k8s_cluster_id(&state, workspace_id, query.cluster_id).await?;
+    policy.require_cluster(
+        Capability::K8sExec,
+        resolved_cluster_id,
+        Some(&target.namespace),
+        WorkspaceRole::Operator,
+    )?;
+    if target.namespace.eq_ignore_ascii_case("kube-system") {
+        policy.require_workspace_admin()?;
+    }
     let effective_headers = merge_ws_approval_header(&headers, query.approval_request_id)?;
     check_kube_system_four_eyes(
         &state,
@@ -215,10 +220,18 @@ async fn exec_k8s_ws_with_timeout(
     let cancel = state.shutdown.child_token();
     let actor_uid = auth_user.user_id;
     let session_id = auth_user.ws_session_id();
-    let (session_uuid, ws_guard) =
-        state
-            .active_ws
-            .register_with_session(workspace_id, actor_uid, session_id, cancel.clone());
+    let ws_policy_scope = crate::ws_registry::WsPolicyScope::K8sExec {
+        cluster_id: resolved_cluster_id,
+        namespace: target.namespace.clone(),
+    };
+    let (session_uuid, ws_guard) = state.active_ws.register_scoped(
+        workspace_id,
+        actor_uid,
+        session_id,
+        ws_policy_scope.clone(),
+        api_key_max_role,
+        cancel.clone(),
+    );
     let target_id = format!("pod:{}:{}", target.namespace, target.name);
 
     Ok(ws.on_upgrade(move |mut socket| async move {
@@ -265,6 +278,7 @@ async fn exec_k8s_ws_with_timeout(
                 user_id: actor_uid,
                 session_id,
                 host_pty_node_id: None,
+                policy_check: Some((ws_policy_scope, api_key_max_role)),
             }),
         )
         .await;

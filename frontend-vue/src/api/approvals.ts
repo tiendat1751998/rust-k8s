@@ -133,6 +133,7 @@ const APPROVAL_ACTION_LABELS: Record<string, string> = {
   'agent.token.issue': 'Issue Agent Token',
   'pg.promote': 'PG Standby Promote',
   'gitops.sync': 'GitOps Sync',
+  'gitops.delete_webhook': 'Delete GitOps Webhook',
   'deploy.app.mutate': 'Mutate Deploy App',
   'deploy.app.delete': 'Delete Deploy App',
   'deploy.app.trigger': 'Trigger Deploy App',
@@ -140,6 +141,9 @@ const APPROVAL_ACTION_LABELS: Record<string, string> = {
   'db_ops.conn.mutate': 'Mutate DB Connection',
   'db_ops.conn.delete': 'Delete DB Connection',
   'db_ops.conn.dump': 'Logical Database Dump',
+  'iam.role.mutate': 'Mutate IAM Role',
+  'iam.role.delete': 'Delete IAM Role',
+  'iam.member_policy.update': 'Update Member IAM Policy',
 };
 
 export function formatApprovalActionLabel(actionKind: string | null | undefined): string {

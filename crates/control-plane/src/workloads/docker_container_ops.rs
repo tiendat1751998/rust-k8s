@@ -9,10 +9,10 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use common::{
-    AgentCommand, AgentResponse, ContainerEnvSecret, ContainerMountSpec, ContainerPortBinding,
-    CreateContainerRequest, DEFAULT_CONTAINER_STOP_TIMEOUT_SECS, DockerMountKind, DockerPullPolicy,
-    DockerRestartPolicy, EphemeralRegistryAuth, ErrorCode, InStreamRedactor, NodeId,
-    RecreateContainerRequest, RecreateContainerResult, WorkspaceId,
+    AgentCommand, AgentResponse, Capability, ContainerEnvSecret, ContainerMountSpec,
+    ContainerPortBinding, CreateContainerRequest, DEFAULT_CONTAINER_STOP_TIMEOUT_SECS,
+    DockerMountKind, DockerPullPolicy, DockerRestartPolicy, EphemeralRegistryAuth, ErrorCode,
+    InStreamRedactor, NodeId, RecreateContainerRequest, RecreateContainerResult, WorkspaceId,
 };
 use secrecy::ExposeSecret;
 use serde::Deserialize;
@@ -25,9 +25,7 @@ use super::docker::DockerWorkloadsAdapter;
 use super::docker_exec::{
     OwnedAuditCtx, map_docker_ops_agent_err, release_docker_lease_with_warn, unexpected_resp_err,
 };
-use super::rbac_scope::{
-    RequestAuditCtx, check_docker_node_scope, resolve_scoped_single_docker_node,
-};
+use super::rbac_scope::RequestAuditCtx;
 use super::registries::decrypt_registries_outside_tx;
 use super::stacks::ensure_node_exists_in_workspace;
 use crate::AppState;
@@ -404,13 +402,18 @@ pub async fn create_docker_container(
         || req.allow_existing_volumes
         || has_privileged_port
         || req.allow_privileged_ports;
-    ctx.ws.require(if require_privileged_mounts {
+    let legacy_min_role = if require_privileged_mounts {
         WorkspaceRole::Admin
     } else {
         WorkspaceRole::Operator
-    })?;
+    };
     let node_id = req.node_id;
-    check_docker_node_scope(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
+    ctx.policy
+        .require_node_lookup(&state, Capability::DockerWrite, node_id, legacy_min_role)
+        .await?;
+    if require_privileged_mounts {
+        ctx.policy.require_workspace_admin()?;
+    }
     ensure_node_exists_in_workspace(&state, ctx.ws.workspace_id, node_id).await?;
     let registry = decrypt_optional_registry(&state, ctx.ws.workspace_id, req.registry_id).await?;
     let wire_req = CreateContainerRequest {
@@ -586,11 +589,16 @@ pub async fn recreate_docker_container(
         || req.allow_existing_volumes
         || req.allow_privileged_ports
         || has_privileged_port;
-    ctx.ws.require(if require_privileged_recreate {
+    let legacy_min_role = if require_privileged_recreate {
         WorkspaceRole::Admin
     } else {
         WorkspaceRole::Operator
-    })?;
+    };
+    ctx.policy
+        .require_any_scope(Capability::DockerWrite, legacy_min_role)?;
+    if require_privileged_recreate {
+        ctx.policy.require_workspace_admin()?;
+    }
     let explicit_node = match (req.node_id, query.node_id) {
         (Some(a), Some(b)) if a != b => {
             return Err(AppError::new(
@@ -603,11 +611,12 @@ pub async fn recreate_docker_container(
     };
     let (parsed_node, cid) = parse_composite_node_and_cid(&raw_id, explicit_node)?;
     let adapter = DockerWorkloadsAdapter::new(state.clone());
-    let node_id = resolve_scoped_single_docker_node(
+    let node_id = crate::workloads::rbac_scope::resolve_scoped_single_docker_node_with_policy(
         &adapter,
         &state,
-        ctx.ws.workspace_id,
-        &ctx.auth,
+        &ctx.policy,
+        Capability::DockerWrite,
+        legacy_min_role,
         parsed_node,
     )
     .await?;

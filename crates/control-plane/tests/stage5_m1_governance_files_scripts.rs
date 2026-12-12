@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use axum::http::StatusCode;
 use chrono::{Duration as ChronoDuration, Utc};
 use common::{HOST_FILE_CHUNK_BYTES, NodeId, UserId, WorkspaceId};
+use control_plane::AppState;
 use control_plane::approvals::{
     ACTION_HOST_FILE_MUTATE, ACTION_MEMBER_DEMOTE_ADMIN, ACTION_MEMBER_REMOVE_ADMIN,
     ACTION_SCRIPT_RUN, ACTION_SETTINGS_SECURITY_DOWNGRADE, X_APPROVAL_REQUEST_ID_HEADER,
@@ -23,13 +24,11 @@ use control_plane::auth::jwt::sign_access_token;
 use control_plane::auth::rbac::{
     X_STEP_UP_TOKEN_HEADER, X_WORKSPACE_ID_HEADER, generate_opaque_token,
 };
-use control_plane::auth::step_up_handlers::step_up_binding_sha256;
 use control_plane::db::begin_workspace_tx;
 use control_plane::http::build_router;
 use control_plane::inventory::RuntimeKind;
 use control_plane::terminal_relay::{WS_SUBPROTOCOL_V1, WS_TICKET_PROTO_PREFIX};
 use control_plane::ws_registry::{WsFencingTarget, check_ws_session_active};
-use control_plane::{AppState, EphemeralTokenPayload};
 use k8s_agent::config::AgentConfig;
 use k8s_agent::dispatcher::{AgentDispatcher, TunnelClientConfig};
 use k8s_agent::health::AgentTelemetryState;
@@ -209,18 +208,7 @@ async fn mint_bound_step_up(
     action: &str,
     target_id: &str,
 ) -> String {
-    let tok = generate_opaque_token("sup_");
-    let binding = step_up_binding_sha256(action, target_id);
-    state
-        .ephemeral_tokens
-        .insert_async(
-            &tok,
-            EphemeralTokenPayload::step_up_with_binding(user_id, ws, Uuid::new_v4(), Some(binding)),
-            Duration::from_secs(30),
-        )
-        .await
-        .unwrap();
-    tok
+    pg_test_helpers::mint_bound_step_up_token(state, user_id, ws, action, target_id).await
 }
 
 async fn create_session_jwt_with_id(
@@ -564,6 +552,7 @@ async fn class1_migration_0015_solo_devops_files_scripts_and_solo_pty() {
                 user_id: admin,
                 session_id: Some(admin_sid),
                 host_pty_node_id: Some(node_id),
+                policy_check: None,
             })
             .await
             .unwrap();
@@ -1074,6 +1063,7 @@ async fn class2_rls_isolation_and_adversarial_governance_gates() {
                 user_id: team_adm1,
                 session_id: Some(team1_sid),
                 host_pty_node_id: Some(node_t),
+                policy_check: None,
             })
             .await
             .unwrap();

@@ -98,6 +98,14 @@ pub fn build_m4_state(
     .unwrap()
 }
 
+fn deterministic_m4_session_id(user_id: UserId, ws: WorkspaceId) -> Uuid {
+    let mut b = *user_id.as_uuid().as_bytes();
+    for (x, y) in b.iter_mut().zip(ws.as_uuid().as_bytes()) {
+        *x ^= *y;
+    }
+    Uuid::from_bytes(b)
+}
+
 pub fn layered_m4_app(
     state: AppState,
     user_id: UserId,
@@ -108,7 +116,7 @@ pub fn layered_m4_app(
     let auth = AuthUser {
         user_id,
         is_superadmin: false,
-        session_id: interactive_session.then(Uuid::new_v4),
+        session_id: interactive_session.then(|| deterministic_m4_session_id(user_id, ws)),
         token_session_id: (!interactive_session).then(Uuid::new_v4),
     };
     let wctx = WorkspaceContext {
@@ -209,11 +217,12 @@ pub async fn mint_step_up_token(
 ) -> String {
     let raw = generate_opaque_token("stp_");
     let binding = step_up_binding_sha256(action, target_id);
+    let sid = deterministic_m4_session_id(user_id, ws);
     state
         .ephemeral_tokens
         .insert_async(
             &raw,
-            EphemeralTokenPayload::step_up_with_binding(user_id, ws, Uuid::new_v4(), Some(binding)),
+            EphemeralTokenPayload::step_up_with_binding(user_id, ws, sid, Some(binding)),
             Duration::from_secs(300),
         )
         .await

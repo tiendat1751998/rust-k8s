@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
+import { CAPABILITY } from '@/api/iam';
 import { WORKSPACE_ROLE, listTelegramMembers, type TelegramMemberDto } from '@/api/m6Gov';
+import { findFirstPermittedRoute } from '@/router';
 import {
   exportAuditEvents,
   getWorkspaceSettings,
@@ -80,12 +82,49 @@ const errorMessage = ref<string | null>(null);
 let controller: AbortController | null = null;
 let auditController: AbortController | null = null;
 
-const tabs = computed(() => [
-  { id: SETTINGS_TAB.GENERAL, label: 'General & Security' },
-  { id: SETTINGS_TAB.ACCESS, label: 'Users & RBAC', count: members.value.length },
-  { id: SETTINGS_TAB.CHANNELS, label: 'Notification Channels' },
-  { id: SETTINGS_TAB.AUDIT, label: 'Audit Ledger' },
-]);
+const canManageSettings = computed(() => auth.isAdmin || auth.can(CAPABILITY.SETTINGS_MANAGE));
+const canManageIam = computed(() => auth.isAdmin || auth.can(CAPABILITY.IAM_MANAGE));
+const canReadAudit = computed(() => auth.isAdmin || auth.can(CAPABILITY.AUDIT_READ));
+const canAccessAdminSettings = computed(
+  () => canManageSettings.value || canManageIam.value || canReadAudit.value,
+);
+const showAdminLayout = computed(
+  () => canAccessAdminSettings.value && !(route.query.tab === PERSONAL_SECURITY_TAB && !auth.isAdmin),
+);
+
+const tabs = computed(() => {
+  const items: { id: SettingsTab; label: string; count?: number }[] = [];
+  if (canManageSettings.value) {
+    items.push({ id: SETTINGS_TAB.GENERAL, label: 'General & Security' });
+  }
+  if (canManageIam.value) {
+    items.push({ id: SETTINGS_TAB.ACCESS, label: 'Users & RBAC', count: members.value.length });
+  }
+  if (canManageSettings.value) {
+    items.push({ id: SETTINGS_TAB.CHANNELS, label: 'Notification Channels' });
+  }
+  if (canReadAudit.value) {
+    items.push({ id: SETTINGS_TAB.AUDIT, label: 'Audit Ledger' });
+  }
+  return items;
+});
+
+function isTabPermitted(tab: SettingsTab): boolean {
+  if (tab === SETTINGS_TAB.GENERAL || tab === SETTINGS_TAB.CHANNELS) return canManageSettings.value;
+  if (tab === SETTINGS_TAB.ACCESS) return canManageIam.value;
+  return canReadAudit.value;
+}
+
+function redirectUnauthorizedSettings(): void {
+  const fallback = auth.isCustomPolicyOnly
+    ? findFirstPermittedRoute((caps) => auth.canAny(caps))
+    : '/';
+  if (!fallback || fallback === '/settings') {
+    void router.replace({ path: '/settings', query: { tab: PERSONAL_SECURITY_TAB } });
+  } else {
+    void router.replace(fallback);
+  }
+}
 
 const boundTelegramAdminCount = computed(
   () =>
@@ -95,14 +134,28 @@ const boundTelegramAdminCount = computed(
 );
 
 watch(
-  () => route.query.tab,
-  (q) => {
-    if (!auth.isAdmin && q !== PERSONAL_SECURITY_TAB) {
-      void router.replace('/');
+  [() => route.query.tab, canManageSettings, canManageIam, canReadAudit],
+  ([q]) => {
+    if (!canAccessAdminSettings.value) {
+      if (q !== PERSONAL_SECURITY_TAB) {
+        redirectUnauthorizedSettings();
+      }
       return;
     }
-    activeTab.value = normalizeTab(q);
-    if (q === LEGACY_RBAC_TAB && auth.isAdmin) {
+    if (q === PERSONAL_SECURITY_TAB && !auth.isAdmin) {
+      return;
+    }
+    const normalized = normalizeTab(q);
+    if (!isTabPermitted(normalized)) {
+      const firstPermitted = tabs.value[0]?.id ?? SETTINGS_TAB.GENERAL;
+      activeTab.value = firstPermitted;
+      if (q !== firstPermitted) {
+        void router.replace({ query: { ...route.query, tab: firstPermitted } });
+      }
+      return;
+    }
+    activeTab.value = normalized;
+    if (q === LEGACY_RBAC_TAB) {
       void router.replace({ query: { ...route.query, tab: SETTINGS_TAB.ACCESS } });
     }
   },
@@ -141,7 +194,7 @@ function clearAuditFilters(): void {
 }
 
 async function handleExportAudit(format: AuditExportFormat): Promise<void> {
-  if (!auth.isAdmin || auditExporting.value) return;
+  if (!canReadAudit.value || auditExporting.value) return;
   auditExporting.value = true;
   errorMessage.value = null;
   try {
@@ -167,33 +220,42 @@ async function handleExportAudit(format: AuditExportFormat): Promise<void> {
 }
 
 async function loadAdminData(): Promise<void> {
-  if (!auth.isAdmin) return;
+  if (!canAccessAdminSettings.value) return;
   controller?.abort();
   controller = new AbortController();
+  const signal = controller.signal;
   loading.value = true;
   errorMessage.value = null;
   try {
     const [setRes, memRes, keyRes, audRes, tgRes] = await Promise.all([
-      getWorkspaceSettings(controller.signal),
-      listWorkspaceMembers({ limit: 100 }, controller.signal),
-      listApiKeys(controller.signal),
-      listAuditEvents(
-        {
-          limit: 50,
-          ...buildCurrentAuditFilter(),
-        },
-        controller.signal,
-      ),
-      listTelegramMembers(controller.signal).catch(() => null),
+      canManageSettings.value ? getWorkspaceSettings(signal) : Promise.resolve(null),
+      canManageIam.value ? listWorkspaceMembers({ limit: 100 }, signal) : Promise.resolve(null),
+      canManageIam.value ? listApiKeys(signal) : Promise.resolve(null),
+      canReadAudit.value
+        ? listAuditEvents({ limit: 50, ...buildCurrentAuditFilter() }, signal)
+        : Promise.resolve(null),
+      canManageSettings.value || canManageIam.value
+        ? listTelegramMembers(signal).catch(() => null)
+        : Promise.resolve(null),
     ]);
-    settings.value = setRes.data;
-    auth.syncWorkspaceName(setRes.data.workspace_id, setRes.data.name);
-    members.value = Array.isArray(memRes.data) ? memRes.data : [];
-    telegramMembers.value = Array.isArray(tgRes?.data) ? tgRes.data : [];
-    apiKeys.value = Array.isArray(keyRes.data) ? keyRes.data : [];
-    auditEvents.value = Array.isArray(audRes.data) ? audRes.data : [];
-    auditCursor.value = audRes.meta.next_cursor ?? null;
-    auditHasMore.value = Boolean(audRes.meta.has_more);
+    if (setRes) {
+      settings.value = setRes.data;
+      auth.syncWorkspaceName(setRes.data.workspace_id, setRes.data.name);
+    }
+    if (memRes) {
+      members.value = Array.isArray(memRes.data) ? memRes.data : [];
+    }
+    if (tgRes) {
+      telegramMembers.value = Array.isArray(tgRes.data) ? tgRes.data : [];
+    }
+    if (keyRes) {
+      apiKeys.value = Array.isArray(keyRes.data) ? keyRes.data : [];
+    }
+    if (audRes) {
+      auditEvents.value = Array.isArray(audRes.data) ? audRes.data : [];
+      auditCursor.value = audRes.meta.next_cursor ?? null;
+      auditHasMore.value = Boolean(audRes.meta.has_more);
+    }
   } catch (err) {
     if (isAbortError(err)) return;
     errorMessage.value = err instanceof Error ? err.message : 'Failed to load workspace settings.';
@@ -203,7 +265,7 @@ async function loadAdminData(): Promise<void> {
 }
 
 async function reloadAudit(): Promise<void> {
-  if (!auth.isAdmin) return;
+  if (!canReadAudit.value) return;
   auditController?.abort();
   auditController = new AbortController();
   loading.value = true;
@@ -228,7 +290,7 @@ async function reloadAudit(): Promise<void> {
 }
 
 async function loadMoreAudit(): Promise<void> {
-  if (!auth.isAdmin || !auditCursor.value) return;
+  if (!canReadAudit.value || !auditCursor.value) return;
   loading.value = true;
   try {
     const res = await listAuditEvents(
@@ -261,7 +323,7 @@ watch(
     auditActorUserId,
   ],
   () => {
-    if (auth.isAdmin && activeTab.value === SETTINGS_TAB.AUDIT) {
+    if (canReadAudit.value && activeTab.value === SETTINGS_TAB.AUDIT) {
       void reloadAudit();
     }
   },
@@ -277,14 +339,22 @@ function handleSettingsUpdated(next: WorkspaceSettingsDto): void {
   });
 }
 
+watch(showAdminLayout, (active, prev) => {
+  if (active && !prev) {
+    void loadAdminData();
+  }
+});
+
 onMounted(() => {
-  if (!auth.isAdmin) {
-    if (route.query.tab !== 'security') {
-      void router.replace('/');
+  if (!canAccessAdminSettings.value) {
+    if (route.query.tab !== PERSONAL_SECURITY_TAB) {
+      redirectUnauthorizedSettings();
     }
     return;
   }
-  void loadAdminData();
+  if (showAdminLayout.value) {
+    void loadAdminData();
+  }
 });
 
 onUnmounted(() => {
@@ -295,8 +365,8 @@ onUnmounted(() => {
 
 <template>
   <div class="view-container">
-    <PageHeader :title="auth.isAdmin ? 'Settings' : 'Account Security'">
-      <template v-if="auth.isAdmin" #actions>
+    <PageHeader :title="showAdminLayout ? 'Settings' : 'Account Security'">
+      <template v-if="showAdminLayout" #actions>
         <button type="button" class="btn btn-secondary btn-sm" :disabled="loading" @click="loadAdminData">
           <span v-if="loading" class="spinner" aria-hidden="true" /><BaseIcon v-else name="refresh" :size="14" />
           <span>Refresh</span>
@@ -304,7 +374,7 @@ onUnmounted(() => {
       </template>
     </PageHeader>
 
-    <div v-if="auth.isAdmin" class="settings-content" data-testid="settings-unified-layout">
+    <div v-if="showAdminLayout" class="settings-content" data-testid="settings-unified-layout">
       <UnderlineTabs v-model="activeTab" :tabs="tabs" query-param="tab" sync-url />
 
       <div v-if="errorMessage" class="alert-banner" role="alert">
@@ -313,15 +383,15 @@ onUnmounted(() => {
       </div>
 
       <GeneralSecurityTab
-        v-if="activeTab === SETTINGS_TAB.GENERAL"
-        :is-admin="true"
+        v-if="activeTab === SETTINGS_TAB.GENERAL && canManageSettings"
+        :is-admin="canManageSettings"
         :settings="settings"
         @updated="handleSettingsUpdated"
         @open-enroll="totpEnrollOpen = true"
       />
 
       <RbacAccessTab
-        v-else-if="activeTab === SETTINGS_TAB.ACCESS"
+        v-else-if="activeTab === SETTINGS_TAB.ACCESS && canManageIam"
         :members="members"
         :telegram-members="telegramMembers"
         :api-keys="apiKeys"
@@ -332,14 +402,14 @@ onUnmounted(() => {
       />
 
       <ChannelsTab
-        v-else-if="activeTab === SETTINGS_TAB.CHANNELS"
+        v-else-if="activeTab === SETTINGS_TAB.CHANNELS && canManageSettings"
         :settings="settings"
         :bound-admin-count="boundTelegramAdminCount"
         @updated="handleSettingsUpdated"
       />
 
       <AuditLedgerTab
-        v-else
+        v-else-if="activeTab === SETTINGS_TAB.AUDIT && canReadAudit"
         :events="auditEvents"
         :loading="loading"
         :error="errorMessage"

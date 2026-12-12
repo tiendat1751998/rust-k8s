@@ -6,13 +6,14 @@ use std::convert::Infallible;
 use axum::extract::{Path, Query, State};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use common::{ClusterId, ErrorCode, InStreamRedactor};
+use common::{Capability, ClusterId, ErrorCode, InStreamRedactor};
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
 use crate::AppState;
+use crate::auth::policy::PolicyEngine;
 use crate::auth::{AuthUser, WorkspaceContext, WorkspaceRole};
 use crate::error::AppError;
 use crate::inventory::stream_bridge::bind_sse_revocation;
@@ -20,7 +21,7 @@ use crate::inventory::{StreamPoolKind, StreamQuotaPermit};
 use crate::workloads::k8s::{
     resolve_workspace_k8s_client_pg, validate_k8s_dns_label, validate_k8s_ident,
 };
-use crate::workloads::rbac_scope::{check_k8s_cluster_scope, load_member_rbac_scope};
+use crate::workloads::rbac_scope::resolve_effective_k8s_cluster_id;
 use crate::ws_registry::ActiveWsGuard;
 
 const MAX_LOG_TAIL_LINES: u16 = 1000;
@@ -98,15 +99,20 @@ pub async fn pod_logs_sse(
     State(state): State<AppState>,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Path((raw_ns, raw_pod)): Path<(String, String)>,
     Query(query): Query<PodLogsQuery>,
 ) -> Result<Response, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
+    policy.require_any_scope(Capability::K8sRead, WorkspaceRole::Viewer)?;
     let opts = parse_pod_logs_params(&raw_ns, &raw_pod, &query)?;
-    let scope = load_member_rbac_scope(&state, ws.workspace_id, &auth).await?;
-    scope.check_namespace(&opts.ns)?;
     let resolved_cluster_id =
-        check_k8s_cluster_scope(&state, ws.workspace_id, &scope, query.cluster_id).await?;
+        resolve_effective_k8s_cluster_id(&state, ws.workspace_id, query.cluster_id).await?;
+    policy.require_cluster(
+        Capability::K8sRead,
+        resolved_cluster_id,
+        Some(&opts.ns),
+        WorkspaceRole::Viewer,
+    )?;
     let client = resolve_workspace_k8s_client_pg(&state, ws.workspace_id, resolved_cluster_id)
         .await?
         .ok_or_else(|| {

@@ -1,9 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-//! Stage 7 Permanent Security Gate — PG16 43-Table Auto-RLS Invariant Suite & Red-Team Regressions.
+//! Stage 7/8 Permanent Security Gate — PG16 46-Table Auto-RLS Invariant Suite & Red-Team Regressions.
 //!
 //! Zero internal mocks, zero silent `DATABASE_URL` skips, zero raw secret literals:
-//! 1. Verifies exact 43 logical public tables = 34 `ENABLE+FORCE` RLS tenant tables (with active
+//! 1. Verifies exact 46 logical public tables = 37 `ENABLE+FORCE` RLS tenant tables (with active
 //!    non-permissive policies) + 9 allowlisted global tables, and `app_user` `NOBYPASSRLS`/`NOSUPERUSER`.
 //! 2. Verifies systemic `MemberRbacScope` (`allowed_cluster_ids`) `403` enforcement across all 5
 //!    per-node endpoint families (Host PTY, Script Runner, Host File Manager, Linux SysOps, K8s Rescue/Journal).
@@ -132,8 +132,8 @@ async fn stage7_pg16_43_table_auto_rls_and_app_user_invariants() {
 
     assert_eq!(
         table_rows.len(),
-        43,
-        "expected exactly 43 logical public tables (34 FORCE-RLS tenant + 9 global); found {}: {:?}",
+        46,
+        "expected exactly 46 logical public tables (37 FORCE-RLS tenant + 9 global); found {}: {:?}",
         table_rows.len(),
         table_rows
             .iter()
@@ -147,8 +147,8 @@ async fn stage7_pg16_43_table_auto_rls_and_app_user_invariants() {
     );
     assert_eq!(
         tenant_tables.len(),
-        34,
-        "expected exactly 34 tenant tables with ENABLE+FORCE RLS, found {}: {tenant_tables:?}",
+        37,
+        "expected exactly 37 tenant tables with ENABLE+FORCE RLS, found {}: {tenant_tables:?}",
         tenant_tables.len()
     );
     assert!(

@@ -206,6 +206,7 @@ pub struct AuthenticatedWsTicket {
     pub step_up_verified: bool,
     pub solo_admin_authorized: bool,
     pub target_id: Option<String>,
+    pub api_key_max_role: Option<WorkspaceRole>,
 }
 
 /// Consumes a single-use scoped WS ticket and verifies PostgreSQL workspace membership and user status.
@@ -228,6 +229,7 @@ pub async fn authenticate_ws_ticket_detailed_pg(
         step_up_verified: consumed.step_up_verified,
         solo_admin_authorized: consumed.solo_admin_authorized,
         target_id: consumed.target_id,
+        api_key_max_role: consumed.api_key_max_role,
     })
 }
 

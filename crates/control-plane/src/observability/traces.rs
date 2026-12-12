@@ -9,7 +9,7 @@ use axum::extract::rejection::{PathRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::response::IntoResponse;
 use chrono::{DateTime, Utc};
-use common::{DomainError, ErrorCode, PageCursor, WorkspaceId, clamp_limit};
+use common::{Capability, DomainError, ErrorCode, PageCursor, WorkspaceId, clamp_limit};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{PgPool, Postgres, QueryBuilder, Row};
@@ -20,6 +20,7 @@ use uuid::Uuid;
 
 use super::otlp::FinishedSpan;
 use crate::AppState;
+use crate::auth::policy::PolicyEngine;
 use crate::auth::rbac::{AuthUser, WorkspaceContext, WorkspaceRole};
 use crate::db::begin_workspace_tx;
 use crate::error::AppError;
@@ -514,9 +515,10 @@ pub async fn list_traces(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     query_res: Result<Query<ListTracesParams>, QueryRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
+    policy.require_workspace(Capability::LogsRead, WorkspaceRole::Viewer)?;
     let Query(params) = query_res
         .map_err(|_| AppError::new(ErrorCode::InvalidInput, "invalid traces query params"))?;
     validate_time_window(params.since, params.until)?;
@@ -713,9 +715,10 @@ pub async fn get_trace(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     path_res: Result<Path<String>, PathRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
+    policy.require_workspace(Capability::LogsRead, WorkspaceRole::Viewer)?;
     let Path(raw_trace_id) =
         path_res.map_err(|_| AppError::new(ErrorCode::InvalidInput, "invalid trace_id path"))?;
     let trace_id = raw_trace_id.trim().to_owned();

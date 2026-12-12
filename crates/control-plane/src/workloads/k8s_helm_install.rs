@@ -11,7 +11,7 @@ use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::response::IntoResponse;
 use chrono::Utc;
-use common::{ClusterId, ErrorCode, InStreamRedactor, sha256_hex};
+use common::{Capability, ClusterId, ErrorCode, InStreamRedactor, sha256_hex};
 use http::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -30,7 +30,7 @@ use crate::http::ok_json;
 use crate::workloads::k8s::{resolve_workspace_k8s_client_pg, validate_k8s_ident};
 use crate::workloads::k8s_client::K8sClient;
 use crate::workloads::k8s_helm::{
-    HelmReleaseCodec, MAX_HELM_MANIFEST_DOCS, check_helm_docs_scope, encode_helm_release_payload,
+    HelmReleaseCodec, MAX_HELM_MANIFEST_DOCS, check_helm_docs_policy, encode_helm_release_payload,
     fetch_helm_release_secrets, sanitize_helm_manifest, supersede_helm_release_revisions,
 };
 use crate::workloads::k8s_helm_archive::{
@@ -41,8 +41,8 @@ use crate::workloads::k8s_ops::{
     diff_k8s_manifests, map_k8s_http_status, resolve_k8s_manifest_doc, ssa_apply_or_fallback,
 };
 use crate::workloads::rbac_scope::{
-    RequestAuditCtx, check_k8s_cluster_scope, consume_governance_gates_in_tx,
-    load_member_rbac_scope, record_workload_audit,
+    RequestAuditCtx, consume_governance_gates_in_tx, record_workload_audit,
+    resolve_effective_k8s_cluster_id,
 };
 use crate::workloads::yaml_subset::{
     MAX_YAML_DEPTH, parse_yaml_documents_with_limit, parse_yaml_with_limit,
@@ -618,7 +618,8 @@ async fn execute_helm_install_or_upgrade(
     ctx: &RequestAuditCtx,
     input: HelmMutateInput,
 ) -> Result<(StatusCode, Value), AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_any_scope(Capability::K8sWrite, WorkspaceRole::Admin)?;
     let safe_ns = validate_k8s_ident(&input.namespace, "namespace")?;
     let safe_name = validate_k8s_ident(&input.name, "release name")?;
     if let Some(ref v) = input.values_yaml
@@ -639,10 +640,17 @@ async fn execute_helm_install_or_upgrade(
         None => json!({}),
     };
 
-    let scope = load_member_rbac_scope(state, ctx.ws.workspace_id, &ctx.auth).await?;
-    scope.check_namespace(&safe_ns)?;
     let resolved_cid =
-        check_k8s_cluster_scope(state, ctx.ws.workspace_id, &scope, input.cluster_id).await?;
+        resolve_effective_k8s_cluster_id(state, ctx.ws.workspace_id, input.cluster_id).await?;
+    ctx.policy.require_cluster(
+        Capability::K8sWrite,
+        resolved_cid,
+        Some(&safe_ns),
+        WorkspaceRole::Admin,
+    )?;
+    if safe_ns.eq_ignore_ascii_case("kube-system") {
+        ctx.policy.require_workspace_admin()?;
+    }
     let cid_for_bind = resolved_cid.unwrap_or_else(|| ClusterId::from_uuid(Uuid::nil()));
     let helm_target = format!("{cid_for_bind}:{safe_ns}:{safe_name}");
 
@@ -690,11 +698,7 @@ async fn execute_helm_install_or_upgrade(
         }
         validated_docs.push(resolved);
     }
-    let action_label = match input.op {
-        HelmReleaseOp::Install => "install",
-        HelmReleaseOp::Upgrade => "upgrade",
-    };
-    check_helm_docs_scope(&scope, &validated_docs, action_label)?;
+    check_helm_docs_policy(&ctx.policy, resolved_cid, &validated_docs)?;
     let has_privileged = safe_ns.eq_ignore_ascii_case("kube-system")
         || validated_docs.iter().any(|d| d.is_privileged_scope);
 
@@ -765,6 +769,10 @@ async fn execute_helm_install_or_upgrade(
         .values_yaml
         .as_deref()
         .map(|v| sha256_hex(v.as_bytes()));
+    let action_label = match input.op {
+        HelmReleaseOp::Install => "install",
+        HelmReleaseOp::Upgrade => "upgrade",
+    };
     let four_eyes_action = if has_privileged {
         ACTION_K8S_KUBE_SYSTEM_MUTATE
     } else {

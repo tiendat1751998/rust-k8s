@@ -1166,6 +1166,7 @@ async fn wave14a_db_fencing_15s_ws_and_30s_tunnel_loops_plus_direct_fencing_chec
                 user_id: member_id,
                 session_id: Some(sid_direct),
                 host_pty_node_id: Some(node_pty),
+                policy_check: None,
             };
             assert!(check_ws_session_active(&target).await.unwrap());
 
@@ -1409,6 +1410,7 @@ async fn wave14a_deactivated_non_superadmin_member_terminates_ws_via_fencing_and
                 user_id: direct_uid,
                 session_id: Some(sid_direct),
                 host_pty_node_id: None,
+                policy_check: None,
             };
             let target_no_sid = WsFencingTarget {
                 session_id: None,

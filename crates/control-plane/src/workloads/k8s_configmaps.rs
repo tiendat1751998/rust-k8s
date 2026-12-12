@@ -13,7 +13,7 @@ use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
 use axum::response::IntoResponse;
 use chrono::{DateTime, Utc};
-use common::{ClusterId, ErrorCode};
+use common::{Capability, ClusterId, ErrorCode};
 use http::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -21,6 +21,7 @@ use serde_json::{Map, Value, json};
 use crate::AppState;
 use crate::alerts::rules::map_json_rejection;
 use crate::approvals::{ACTION_K8S_KUBE_SYSTEM_MUTATE, canonical_payload_sha256};
+use crate::auth::policy::PolicyEngine;
 use crate::auth::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
@@ -28,10 +29,7 @@ use crate::http::middleware::RequestId;
 use crate::http::ok_json;
 use crate::workloads::k8s::{resolve_workspace_k8s_client_pg, validate_k8s_ident};
 use crate::workloads::k8s_ops::map_k8s_http_status;
-use crate::workloads::rbac_scope::{
-    RequestAuditCtx, check_k8s_cluster_scope, consume_governance_gates_on_tx,
-    load_member_rbac_scope,
-};
+use crate::workloads::rbac_scope::{RequestAuditCtx, consume_governance_gates_on_tx};
 
 pub const MAX_K8S_CONFIGMAP_DATA_BYTES: usize = 1024 * 1024;
 pub const STEP_UP_K8S_CONFIGMAP_UPDATE: &str = "k8s.configmap.update";
@@ -162,22 +160,24 @@ pub async fn list_k8s_configmaps(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Path((raw_cluster_id, raw_ns)): Path<(String, String)>,
     Query(query): Query<K8sConfigMapsListQuery>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
     let cluster_id: ClusterId = raw_cluster_id.parse()?;
     let ns = validate_k8s_ident(&raw_ns, "namespace")?;
+    policy.require_cluster(
+        Capability::K8sRead,
+        Some(cluster_id),
+        Some(&ns),
+        WorkspaceRole::Viewer,
+    )?;
     let limit = query
         .limit
         .unwrap_or(DEFAULT_CONFIGMAPS_LIMIT)
         .clamp(1, MAX_CONFIGMAPS_LIMIT);
 
-    let scope = load_member_rbac_scope(&state, ws.workspace_id, &auth).await?;
-    scope.check_namespace(&ns)?;
-    let resolved_cid =
-        check_k8s_cluster_scope(&state, ws.workspace_id, &scope, Some(cluster_id)).await?;
-    let client = resolve_workspace_k8s_client_pg(&state, ws.workspace_id, resolved_cid)
+    let client = resolve_workspace_k8s_client_pg(&state, ws.workspace_id, Some(cluster_id))
         .await?
         .ok_or_else(|| {
             AppError::new(
@@ -225,11 +225,19 @@ pub async fn update_k8s_configmap(
     let ns = validate_k8s_ident(&raw_ns, "namespace")?;
     let name = validate_k8s_ident(&raw_name, "configmap name")?;
     let is_kube_system = ns.eq_ignore_ascii_case("kube-system");
-    ctx.ws.require(if is_kube_system {
-        WorkspaceRole::Admin
-    } else {
-        WorkspaceRole::Operator
-    })?;
+    ctx.policy.require_cluster(
+        Capability::K8sWrite,
+        Some(cluster_id),
+        Some(&ns),
+        if is_kube_system {
+            WorkspaceRole::Admin
+        } else {
+            WorkspaceRole::Operator
+        },
+    )?;
+    if is_kube_system {
+        ctx.policy.require_workspace_admin()?;
+    }
 
     let req = map_json_rejection(payload)?;
     let mut validated_data = BTreeMap::new();
@@ -242,11 +250,7 @@ pub async fn update_k8s_configmap(
         validated_remove.push(validate_configmap_key(&k)?);
     }
 
-    let scope = load_member_rbac_scope(&state, ctx.ws.workspace_id, &ctx.auth).await?;
-    scope.check_namespace(&ns)?;
-    let resolved_cid =
-        check_k8s_cluster_scope(&state, ctx.ws.workspace_id, &scope, Some(cluster_id)).await?;
-    let client = resolve_workspace_k8s_client_pg(&state, ctx.ws.workspace_id, resolved_cid)
+    let client = resolve_workspace_k8s_client_pg(&state, ctx.ws.workspace_id, Some(cluster_id))
         .await?
         .ok_or_else(|| {
             AppError::new(

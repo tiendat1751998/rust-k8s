@@ -3,17 +3,39 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use common::{ErrorCode, NodeId, UserId, WorkspaceId};
+use common::{Capability, ClusterId, ErrorCode, NodeId, UserId, WorkspaceId, WorkspaceRole};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::auth::policy::PolicyEngine;
+use crate::auth::rbac::AuthUser;
 use crate::error::AppError;
+
+/// Capability/resource scope re-evaluated on every 15s WS heartbeat and lag reconciliation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WsPolicyScope {
+    HostPty {
+        node_id: NodeId,
+    },
+    DockerExec {
+        node_id: NodeId,
+        require_admin: bool,
+    },
+    K8sExec {
+        cluster_id: Option<ClusterId>,
+        namespace: String,
+    },
+    Logs {
+        node_id: NodeId,
+    },
+}
 
 #[derive(Debug, Clone)]
 struct StreamEntry {
     stream_id: Uuid,
     session_id: Option<Uuid>,
     node_id: Option<NodeId>,
+    policy_scope: Option<(WsPolicyScope, Option<WorkspaceRole>)>,
     token: CancellationToken,
 }
 
@@ -21,13 +43,14 @@ type RegistryMap = HashMap<(WorkspaceId, UserId), Vec<StreamEntry>>;
 type HostPtyMap = HashMap<(WorkspaceId, NodeId), Vec<(Uuid, CancellationToken)>>;
 
 /// Non-sensitive metadata snapshot of an active WebSocket stream for lagged PG reconciliation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveWsEntrySnapshot {
     pub workspace_id: WorkspaceId,
     pub user_id: UserId,
     pub session_id: Option<Uuid>,
     pub node_id: Option<NodeId>,
     pub stream_id: Uuid,
+    pub policy_scope: Option<(WsPolicyScope, Option<WorkspaceRole>)>,
 }
 
 /// Tracks active Logs, Host PTY, and Container/Pod Exec WebSocket streams per `(workspace_id, user_id)`.
@@ -80,7 +103,27 @@ impl ActiveWsRegistry {
         session_id: Option<Uuid>,
         token: CancellationToken,
     ) -> (Uuid, ActiveWsGuard) {
-        self.register_inner(workspace_id, user_id, session_id, None, token)
+        self.register_inner(workspace_id, user_id, session_id, None, None, token)
+    }
+
+    /// Registers an active WebSocket stream bound to `session_id` and live IAM `policy_scope`.
+    pub fn register_scoped(
+        self: &Arc<Self>,
+        workspace_id: WorkspaceId,
+        user_id: UserId,
+        session_id: Option<Uuid>,
+        policy_scope: WsPolicyScope,
+        api_key_max_role: Option<WorkspaceRole>,
+        token: CancellationToken,
+    ) -> (Uuid, ActiveWsGuard) {
+        self.register_inner(
+            workspace_id,
+            user_id,
+            session_id,
+            None,
+            Some((policy_scope, api_key_max_role)),
+            token,
+        )
     }
 
     /// Registers an active Host PTY stream indexed by both `(workspace_id, user_id)` and `(workspace_id, node_id)`.
@@ -103,7 +146,34 @@ impl ActiveWsRegistry {
         node_id: NodeId,
         token: CancellationToken,
     ) -> (Uuid, ActiveWsGuard) {
-        self.register_inner(workspace_id, user_id, session_id, Some(node_id), token)
+        self.register_inner(
+            workspace_id,
+            user_id,
+            session_id,
+            Some(node_id),
+            None,
+            token,
+        )
+    }
+
+    /// Registers an active Host PTY stream with live IAM `policy_scope` enforcement.
+    pub fn register_host_pty_scoped(
+        self: &Arc<Self>,
+        workspace_id: WorkspaceId,
+        user_id: UserId,
+        session_id: Option<Uuid>,
+        node_id: NodeId,
+        api_key_max_role: Option<WorkspaceRole>,
+        token: CancellationToken,
+    ) -> (Uuid, ActiveWsGuard) {
+        self.register_inner(
+            workspace_id,
+            user_id,
+            session_id,
+            Some(node_id),
+            Some((WsPolicyScope::HostPty { node_id }, api_key_max_role)),
+            token,
+        )
     }
 
     fn register_inner(
@@ -112,6 +182,7 @@ impl ActiveWsRegistry {
         user_id: UserId,
         session_id: Option<Uuid>,
         node_id: Option<NodeId>,
+        policy_scope: Option<(WsPolicyScope, Option<WorkspaceRole>)>,
         token: CancellationToken,
     ) -> (Uuid, ActiveWsGuard) {
         let stream_id = Uuid::new_v4();
@@ -126,6 +197,7 @@ impl ActiveWsRegistry {
                 stream_id,
                 session_id,
                 node_id,
+                policy_scope,
                 token: token.clone(),
             });
         drop(guard);
@@ -366,6 +438,19 @@ impl ActiveWsRegistry {
         }
     }
 
+    /// Unconditionally cancels one live stream matching `(workspace_id, stream_id)` during reconciliation.
+    pub fn cancel_stream_force(&self, workspace_id: WorkspaceId, stream_id: Uuid) -> bool {
+        self.cancel_stream(
+            workspace_id,
+            stream_id,
+            UserId::from_uuid(Uuid::nil()),
+            true,
+        )
+        .ok()
+        .flatten()
+        .is_some()
+    }
+
     /// Returns a point-in-time snapshot of all active streams (for lagged PG reconciliation).
     pub fn active_entries_snapshot(&self) -> Vec<ActiveWsEntrySnapshot> {
         let guard = self
@@ -381,6 +466,7 @@ impl ActiveWsRegistry {
                     session_id: entry.session_id,
                     node_id: entry.node_id,
                     stream_id: entry.stream_id,
+                    policy_scope: entry.policy_scope.clone(),
                 });
             }
         }
@@ -414,10 +500,101 @@ pub struct WsFencingTarget {
     pub user_id: UserId,
     pub session_id: Option<Uuid>,
     pub host_pty_node_id: Option<NodeId>,
+    pub policy_check: Option<(WsPolicyScope, Option<WorkspaceRole>)>,
+}
+
+/// Evaluates live `PolicyEngine` capability + target scope for an active WS stream against PG16.
+pub async fn check_ws_policy_scope(
+    pool: &sqlx::PgPool,
+    workspace_id: WorkspaceId,
+    user_id: UserId,
+    is_superadmin: bool,
+    scope: &WsPolicyScope,
+    api_key_max_role: Option<WorkspaceRole>,
+) -> Result<bool, sqlx::Error> {
+    let auth = AuthUser {
+        user_id,
+        is_superadmin,
+        session_id: None,
+        token_session_id: None,
+    };
+    let policy = match PolicyEngine::load_from_pool(pool, workspace_id, &auth, api_key_max_role)
+        .await
+    {
+        Ok(p) => p,
+        Err(err) if err.code() == ErrorCode::Forbidden => return Ok(false),
+        Err(err) => {
+            tracing::warn!(error = ?err, %workspace_id, %user_id, "WS live policy load failed; fencing closed");
+            return Ok(false);
+        }
+    };
+    let res = match scope {
+        WsPolicyScope::HostPty { node_id } => {
+            policy
+                .require_node_lookup_pool(
+                    pool,
+                    Capability::HostShellPty,
+                    *node_id,
+                    WorkspaceRole::Admin,
+                )
+                .await
+        }
+        WsPolicyScope::DockerExec {
+            node_id,
+            require_admin,
+        } => {
+            let legacy = if *require_admin {
+                WorkspaceRole::Admin
+            } else {
+                WorkspaceRole::Operator
+            };
+            let cap_ok = policy
+                .require_node_lookup_pool(pool, Capability::DockerExec, *node_id, legacy)
+                .await;
+            if cap_ok.is_ok() && *require_admin {
+                policy.require_workspace_admin()
+            } else {
+                cap_ok
+            }
+        }
+        WsPolicyScope::K8sExec {
+            cluster_id,
+            namespace,
+        } => {
+            let is_kube_system = namespace.eq_ignore_ascii_case("kube-system");
+            let legacy = if is_kube_system {
+                WorkspaceRole::Admin
+            } else {
+                WorkspaceRole::Operator
+            };
+            let cap_ok = policy.require_cluster(
+                Capability::K8sExec,
+                *cluster_id,
+                Some(namespace.as_str()),
+                legacy,
+            );
+            if cap_ok.is_ok() && is_kube_system {
+                policy.require_workspace_admin()
+            } else {
+                cap_ok
+            }
+        }
+        WsPolicyScope::Logs { node_id } => {
+            policy
+                .require_node_lookup_pool(
+                    pool,
+                    Capability::LogsRead,
+                    *node_id,
+                    WorkspaceRole::Viewer,
+                )
+                .await
+        }
+    };
+    Ok(res.is_ok())
 }
 
 /// Verifies against PG16 that the WebSocket's auth session, workspace membership/superadmin flag,
-/// and optional host-PTY approval remain valid. Returns `Ok(false)` immediately upon revocation.
+/// live IAM `PolicyEngine` capability, and optional host-PTY approval remain valid.
 pub async fn check_ws_session_active(target: &WsFencingTarget) -> Result<bool, sqlx::Error> {
     if let Some(sid) = target.session_id {
         let sess_ok: bool = sqlx::query_scalar(
@@ -435,23 +612,43 @@ pub async fn check_ws_session_active(target: &WsFencingTarget) -> Result<bool, s
         }
     }
 
-    let member_or_superadmin: bool = sqlx::query_scalar(
-        "SELECT ( \
-            EXISTS(SELECT 1 FROM users WHERE id = $1 AND is_active = true AND is_superadmin = true) \
-            OR EXISTS( \
+    let is_superadmin: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM users WHERE id = $1 AND is_active = true AND is_superadmin = true)",
+    )
+    .bind(target.user_id.as_uuid())
+    .fetch_one(&target.pool)
+    .await?;
+
+    if !is_superadmin {
+        let is_member: bool = sqlx::query_scalar(
+            "SELECT EXISTS( \
                 SELECT 1 FROM workspace_members \
                 JOIN users u ON u.id = workspace_members.user_id \
                 WHERE workspace_members.workspace_id = $2 \
                   AND workspace_members.user_id = $1 \
                   AND u.is_active = true \
-            ) \
-         )",
-    )
-    .bind(target.user_id.as_uuid())
-    .bind(target.workspace_id.as_uuid())
-    .fetch_one(&target.pool)
-    .await?;
-    if !member_or_superadmin {
+             )",
+        )
+        .bind(target.user_id.as_uuid())
+        .bind(target.workspace_id.as_uuid())
+        .fetch_one(&target.pool)
+        .await?;
+        if !is_member {
+            return Ok(false);
+        }
+    }
+
+    if let Some((ref scope, api_key_max_role)) = target.policy_check
+        && !check_ws_policy_scope(
+            &target.pool,
+            target.workspace_id,
+            target.user_id,
+            is_superadmin,
+            scope,
+            api_key_max_role,
+        )
+        .await?
+    {
         return Ok(false);
     }
 

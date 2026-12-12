@@ -48,6 +48,44 @@ export default defineConfig({
   ],
   build: {
     assetsInlineLimit: 0,
+    rollupOptions: {
+      output: {
+        manualChunks(id: string): string | undefined {
+          const normalized = id.replaceAll('\\', '/');
+          if (!normalized.includes('/node_modules/')) {
+            return undefined;
+          }
+          if (normalized.includes('/node_modules/@xterm/')) {
+            return 'vendor-xterm';
+          }
+          if (normalized.includes('/node_modules/uplot/')) {
+            return 'vendor-uplot';
+          }
+          if (normalized.includes('/node_modules/@tanstack/')) {
+            return 'vendor-table';
+          }
+          if (normalized.includes('/node_modules/@iconify')) {
+            return 'vendor-icons';
+          }
+          if (
+            normalized.includes('/node_modules/@nuxt/ui/') ||
+            normalized.includes('/node_modules/reka-ui/') ||
+            normalized.includes('/node_modules/tailwind-variants/')
+          ) {
+            return 'vendor-ui';
+          }
+          if (
+            normalized.includes('/node_modules/vue/') ||
+            normalized.includes('/node_modules/@vue/') ||
+            normalized.includes('/node_modules/vue-router/') ||
+            normalized.includes('/node_modules/pinia/')
+          ) {
+            return 'vendor-vue';
+          }
+          return undefined;
+        },
+      },
+    },
   },
   resolve: {
     alias: {

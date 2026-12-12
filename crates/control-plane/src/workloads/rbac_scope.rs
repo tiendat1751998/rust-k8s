@@ -1,14 +1,12 @@
-//! Workspace member namespace/cluster RBAC scoping, `kube-system` 4-Eyes, and Exec audit helpers.
+//! Workload cluster resolution, single-node PolicyEngine resolution, `kube-system` 4-Eyes, and Exec audit helpers.
 
-use std::collections::HashSet;
 use std::net::IpAddr;
 
 use axum::extract::FromRequestParts;
 use axum::http::HeaderMap;
 use axum::http::request::Parts;
-use common::{ClusterId, ErrorCode, NodeId, UserId, WorkspaceId};
+use common::{ClusterId, NodeId, UserId, WorkspaceId};
 use serde_json::Value;
-use sqlx::Row;
 use uuid::Uuid;
 
 use crate::AppState;
@@ -18,266 +16,57 @@ use crate::approvals::{
     consume_four_eyes_if_enabled_with_governance,
 };
 use crate::auth::profile::ClientIp;
-use crate::auth::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
+use crate::auth::{AuthUser, PolicyEngine, StepUpVerified, WorkspaceContext, WorkspaceRole};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
 use crate::http::middleware::RequestId;
 
-/// Resolved per-member `allowed_namespaces` & `allowed_cluster_ids` constraints (`None` = unrestricted).
-#[derive(Debug, Clone, Default)]
-pub struct MemberRbacScope {
-    pub allowed_namespaces: Option<Vec<String>>,
-    pub allowed_cluster_ids: Option<Vec<Uuid>>,
-}
-
-impl MemberRbacScope {
-    pub fn check_namespace(&self, namespace: &str) -> Result<(), AppError> {
-        if let Some(ref allowed) = self.allowed_namespaces
-            && !allowed.iter().any(|ns| ns == namespace)
-        {
-            return Err(AppError::new(
-                ErrorCode::Forbidden,
-                format!("namespace '{namespace}' is outside member allowed_namespaces scope"),
-            ));
-        }
-        Ok(())
-    }
-
-    pub fn check_explicit_cluster(&self, cluster_id: Option<ClusterId>) -> Result<(), AppError> {
-        if let Some(cid) = cluster_id {
-            self.check_cluster(cid)?;
-        }
-        Ok(())
-    }
-
-    pub fn check_cluster(&self, cluster_id: ClusterId) -> Result<(), AppError> {
-        if let Some(ref allowed) = self.allowed_cluster_ids
-            && !allowed.contains(&cluster_id.as_uuid())
-        {
-            return Err(AppError::new(
-                ErrorCode::Forbidden,
-                "cluster is outside member allowed_cluster_ids scope",
-            ));
-        }
-        Ok(())
-    }
-}
-
-/// Loads `workspace_members.{allowed_namespaces, allowed_cluster_ids}` for non-superadmin users in PG.
-pub async fn load_member_rbac_scope(
+/// Resolves effective Kubernetes `ClusterId` (matching `resolve_workspace_k8s_client_pg` ordering);
+/// callers enforce `PolicyEngine` afterward.
+pub async fn resolve_effective_k8s_cluster_id(
     state: &AppState,
     workspace_id: WorkspaceId,
-    auth: &AuthUser,
-) -> Result<MemberRbacScope, AppError> {
-    if auth.is_superadmin {
-        return Ok(MemberRbacScope::default());
+    requested_cluster_id: Option<ClusterId>,
+) -> Result<Option<ClusterId>, AppError> {
+    if let Some(cid) = requested_cluster_id {
+        return Ok(Some(cid));
     }
-
     let mut tx = begin_workspace_tx(&state.pool, workspace_id).await?;
-    let row = sqlx::query(
-        "SELECT allowed_namespaces, allowed_cluster_ids \
-         FROM workspace_members WHERE workspace_id = $1 AND user_id = $2",
+    let id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM clusters WHERE workspace_id = $1 AND kind = 'kubernetes' \
+         ORDER BY (status = 'healthy') DESC, created_at ASC LIMIT 1",
     )
     .bind(workspace_id.as_uuid())
-    .bind(auth.user_id.as_uuid())
     .fetch_optional(&mut *tx)
     .await?;
     tx.commit().await?;
-
-    let Some(row) = row else {
-        return Err(AppError::new(
-            ErrorCode::Forbidden,
-            "user is not a member of the requested workspace",
-        ));
-    };
-    let allowed_namespaces: Option<Vec<String>> = row.try_get("allowed_namespaces")?;
-    let allowed_cluster_ids: Option<Vec<Uuid>> = row.try_get("allowed_cluster_ids")?;
-    Ok(MemberRbacScope {
-        allowed_namespaces,
-        allowed_cluster_ids,
-    })
+    Ok(id.map(ClusterId::from_uuid))
 }
 
-/// Resolves effective Kubernetes `ClusterId` (matching `resolve_workspace_k8s_client_pg` ordering) for scope enforcement.
-pub async fn check_k8s_cluster_scope(
-    state: &AppState,
-    workspace_id: WorkspaceId,
-    scope: &MemberRbacScope,
-    requested_cluster_id: Option<ClusterId>,
-) -> Result<Option<ClusterId>, AppError> {
-    scope.check_explicit_cluster(requested_cluster_id)?;
-
-    let effective: Option<Uuid> = match requested_cluster_id {
-        Some(cid) => {
-            scope.check_cluster(cid)?;
-            return Ok(Some(cid));
-        }
-        None => {
-            let mut tx = begin_workspace_tx(&state.pool, workspace_id).await?;
-            let id = sqlx::query_scalar(
-                "SELECT id FROM clusters WHERE workspace_id = $1 AND kind = 'kubernetes' \
-                 ORDER BY (status = 'healthy') DESC, created_at ASC LIMIT 1",
-            )
-            .bind(workspace_id.as_uuid())
-            .fetch_optional(&mut *tx)
-            .await?;
-            tx.commit().await?;
-            id
-        }
-    };
-    if let Some(cid_uuid) = effective {
-        let cid = ClusterId::from_uuid(cid_uuid);
-        scope.check_cluster(cid)?;
-        return Ok(Some(cid));
-    }
-    Ok(None)
-}
-
-/// Enforces `allowed_cluster_ids` on Docker/Swarm standalone or clustered node mutations.
-pub async fn check_docker_node_scope(
-    state: &AppState,
-    workspace_id: WorkspaceId,
-    auth: &AuthUser,
-    node_id: NodeId,
-) -> Result<(), AppError> {
-    let scope = load_member_rbac_scope(state, workspace_id, auth).await?;
-    let Some(ref allowed) = scope.allowed_cluster_ids else {
-        return Ok(());
-    };
-
-    let mut tx = begin_workspace_tx(&state.pool, workspace_id).await?;
-    let node_cid: Option<Option<Uuid>> =
-        sqlx::query_scalar("SELECT cluster_id FROM nodes WHERE id = $1 AND workspace_id = $2")
-            .bind(node_id.as_uuid())
-            .bind(workspace_id.as_uuid())
-            .fetch_optional(&mut *tx)
-            .await?;
-    tx.commit().await?;
-
-    let cid_ok = node_cid.flatten().is_some_and(|cid| allowed.contains(&cid));
-    if !cid_ok {
-        return Err(AppError::new(
-            ErrorCode::Forbidden,
-            "node is outside member allowed_cluster_ids scope",
-        ));
-    }
-    Ok(())
-}
-
-/// Batched `MemberRbacScope` (`allowed_cluster_ids`) check across multiple `NodeId`s (`<= 2` PG queries total).
-pub async fn check_docker_nodes_scope(
-    state: &AppState,
-    workspace_id: WorkspaceId,
-    auth: &AuthUser,
-    node_ids: &[NodeId],
-) -> Result<(), AppError> {
-    let scope = load_member_rbac_scope(state, workspace_id, auth).await?;
-    verify_nodes_against_scope(state, workspace_id, &scope, node_ids, false).await
-}
-
-/// Batched `MemberRbacScope` check for historical target rows whose `node_id` may be `NULL` (`ON DELETE SET NULL`).
-/// Cluster-scoped members fail closed (`403 FORBIDDEN`) if any target has a deleted (`None`) node or zero targets.
-pub async fn check_docker_target_nodes_scope(
-    state: &AppState,
-    workspace_id: WorkspaceId,
-    auth: &AuthUser,
-    target_nodes: &[Option<NodeId>],
-) -> Result<(), AppError> {
-    let scope = load_member_rbac_scope(state, workspace_id, auth).await?;
-    if scope.allowed_cluster_ids.is_none() {
-        return Ok(());
-    }
-    let has_deleted = target_nodes.is_empty() || target_nodes.iter().any(Option::is_none);
-    let node_ids: Vec<NodeId> = target_nodes.iter().flatten().copied().collect();
-    verify_nodes_against_scope(state, workspace_id, &scope, &node_ids, has_deleted).await
-}
-
-async fn verify_nodes_against_scope(
-    state: &AppState,
-    workspace_id: WorkspaceId,
-    scope: &MemberRbacScope,
-    node_ids: &[NodeId],
-    has_deleted_nodes: bool,
-) -> Result<(), AppError> {
-    if scope.allowed_cluster_ids.is_none() {
-        return Ok(());
-    }
-    if has_deleted_nodes {
-        return Err(AppError::new(
-            ErrorCode::Forbidden,
-            "target includes deleted node outside member allowed_cluster_ids scope",
-        ));
-    }
-    if node_ids.is_empty() {
-        return Ok(());
-    }
-    let Some(allowed_nodes) = load_allowed_node_ids(state, workspace_id, scope).await? else {
-        return Ok(());
-    };
-    if node_ids.iter().any(|nid| !allowed_nodes.contains(nid)) {
-        return Err(AppError::new(
-            ErrorCode::Forbidden,
-            "node is outside member allowed_cluster_ids scope",
-        ));
-    }
-    Ok(())
-}
-
-/// Resolves optional allowed `NodeId` filter for Docker/Swarm reads and checks any explicit `node_id`.
-pub async fn resolve_allowed_docker_read_nodes(
-    state: &AppState,
-    workspace_id: WorkspaceId,
-    auth: &AuthUser,
-    explicit_node_id: Option<NodeId>,
-) -> Result<Option<HashSet<NodeId>>, AppError> {
-    let scope = load_member_rbac_scope(state, workspace_id, auth).await?;
-    if let Some(nid) = explicit_node_id {
-        check_docker_node_scope(state, workspace_id, auth, nid).await?;
-    }
-    load_allowed_node_ids(state, workspace_id, &scope).await
-}
-
-/// Resolves and authorizes a single Docker/Swarm target node against `allowed_cluster_ids`.
-pub async fn resolve_scoped_single_docker_node(
+/// Resolves and authorizes a single Docker/Swarm target node strictly via `PolicyEngine`.
+pub async fn resolve_scoped_single_docker_node_with_policy(
     adapter: &crate::workloads::docker::DockerWorkloadsAdapter,
     state: &AppState,
-    workspace_id: WorkspaceId,
-    auth: &AuthUser,
+    policy: &PolicyEngine,
+    cap: common::Capability,
+    min_role: WorkspaceRole,
     explicit_node_id: Option<NodeId>,
 ) -> Result<NodeId, AppError> {
     if let Some(nid) = explicit_node_id {
-        check_docker_node_scope(state, workspace_id, auth, nid).await?;
-        return adapter.resolve_single_target(workspace_id, Some(nid)).await;
-    }
-    let scope = load_member_rbac_scope(state, workspace_id, auth).await?;
-    let nid = adapter.resolve_single_target(workspace_id, None).await?;
-    if scope.allowed_cluster_ids.is_some() {
-        check_docker_node_scope(state, workspace_id, auth, nid).await?;
-    }
-    Ok(nid)
-}
-
-/// Loads `NodeId` allowlist matching `scope.allowed_cluster_ids` (`None` when member is cluster-unrestricted).
-pub async fn load_allowed_node_ids(
-    state: &AppState,
-    workspace_id: WorkspaceId,
-    scope: &MemberRbacScope,
-) -> Result<Option<HashSet<NodeId>>, AppError> {
-    let Some(ref allowed) = scope.allowed_cluster_ids else {
-        return Ok(None);
-    };
-
-    let mut tx = begin_workspace_tx(&state.pool, workspace_id).await?;
-    let node_uuids: Vec<Uuid> =
-        sqlx::query_scalar("SELECT id FROM nodes WHERE workspace_id = $1 AND cluster_id = ANY($2)")
-            .bind(workspace_id.as_uuid())
-            .bind(allowed.as_slice())
-            .fetch_all(&mut *tx)
+        policy
+            .require_node_lookup(state, cap, nid, min_role)
             .await?;
-    tx.commit().await?;
-    Ok(Some(
-        node_uuids.into_iter().map(NodeId::from_uuid).collect(),
-    ))
+        return adapter
+            .resolve_single_target(policy.workspace_id(), Some(nid))
+            .await;
+    }
+    let nid = adapter
+        .resolve_single_target(policy.workspace_id(), None)
+        .await?;
+    policy
+        .require_node_lookup(state, cap, nid, min_role)
+        .await?;
+    Ok(nid)
 }
 
 /// Enforces `kube-system` 4-Eyes approval when workspace 4-Eyes is enabled, binding `cluster_id`.
@@ -369,12 +158,13 @@ pub async fn record_exec_ws_audit(
     Ok(())
 }
 
-/// Bundled request identity, workspace RBAC context, headers, request ID, and IP.
+/// Bundled request identity, workspace RBAC context, live IAM policy, headers, request ID, and IP.
 pub struct RequestAuditCtx {
     pub req_id: RequestId,
     pub ip_addr: Option<IpAddr>,
     pub auth: AuthUser,
     pub ws: WorkspaceContext,
+    pub policy: PolicyEngine,
     pub headers: HeaderMap,
 }
 
@@ -389,11 +179,13 @@ impl FromRequestParts<AppState> for RequestAuditCtx {
         let ClientIp(ip_addr) = ClientIp::from_request_parts(parts, state).await?;
         let auth = AuthUser::from_request_parts(parts, state).await?;
         let ws = WorkspaceContext::from_request_parts(parts, state).await?;
+        let policy = PolicyEngine::from_request_parts(parts, state).await?;
         Ok(Self {
             req_id,
             ip_addr,
             auth,
             ws,
+            policy,
             headers: parts.headers.clone(),
         })
     }

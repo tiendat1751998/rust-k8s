@@ -40,10 +40,11 @@ use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use common::NodeId;
+use common::{Capability, NodeId};
 use serde::Deserialize;
 
 use crate::AppState;
+use crate::auth::policy::PolicyEngine;
 use crate::auth::{AuthUser, WorkspaceContext, WorkspaceRole};
 use crate::error::AppError;
 use crate::http::{middleware::RequestId, ok_json};
@@ -78,18 +79,26 @@ pub struct ScaleSwarmRequest {
 async fn list_docker_containers(
     State(state): State<AppState>,
     req_id: RequestId,
-    auth: AuthUser,
+    _auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Query(query): Query<NodeFilterQuery>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
-    let allowed = rbac_scope::resolve_allowed_docker_read_nodes(
-        &state,
-        ws.workspace_id,
-        &auth,
-        query.node_id,
-    )
-    .await?;
+    if let Some(nid) = query.node_id {
+        policy
+            .require_node_lookup(&state, Capability::DockerRead, nid, WorkspaceRole::Viewer)
+            .await?;
+    } else {
+        policy.require_any_scope(Capability::DockerRead, WorkspaceRole::Viewer)?;
+    }
+    let allowed = policy
+        .resolve_allowed_nodes(
+            &state,
+            Capability::DockerRead,
+            WorkspaceRole::Viewer,
+            query.node_id,
+        )
+        .await?;
     let adapter = DockerWorkloadsAdapter::new(state);
     let data = adapter
         .list_containers(
@@ -105,18 +114,20 @@ async fn list_docker_containers(
 async fn inspect_docker_container(
     State(state): State<AppState>,
     req_id: RequestId,
-    auth: AuthUser,
+    _auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Path(container_id): Path<String>,
     Query(query): Query<NodeTargetQuery>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
+    policy.require_any_scope(Capability::DockerRead, WorkspaceRole::Viewer)?;
     let adapter = DockerWorkloadsAdapter::new(state.clone());
-    let target_node = rbac_scope::resolve_scoped_single_docker_node(
+    let target_node = rbac_scope::resolve_scoped_single_docker_node_with_policy(
         &adapter,
         &state,
-        ws.workspace_id,
-        &auth,
+        &policy,
+        Capability::DockerRead,
+        WorkspaceRole::Viewer,
         query.node_id,
     )
     .await?;
@@ -129,18 +140,20 @@ async fn inspect_docker_container(
 async fn restart_docker_container(
     State(state): State<AppState>,
     req_id: RequestId,
-    auth: AuthUser,
+    _auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Path(container_id): Path<String>,
     Query(query): Query<NodeTargetQuery>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Operator)?;
+    policy.require_any_scope(Capability::DockerWrite, WorkspaceRole::Operator)?;
     let adapter = DockerWorkloadsAdapter::new(state.clone());
-    let target_node = rbac_scope::resolve_scoped_single_docker_node(
+    let target_node = rbac_scope::resolve_scoped_single_docker_node_with_policy(
         &adapter,
         &state,
-        ws.workspace_id,
-        &auth,
+        &policy,
+        Capability::DockerWrite,
+        WorkspaceRole::Operator,
         query.node_id,
     )
     .await?;
@@ -153,18 +166,26 @@ async fn restart_docker_container(
 async fn list_swarm_services(
     State(state): State<AppState>,
     req_id: RequestId,
-    auth: AuthUser,
+    _auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Query(query): Query<NodeTargetQuery>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
-    let allowed = rbac_scope::resolve_allowed_docker_read_nodes(
-        &state,
-        ws.workspace_id,
-        &auth,
-        query.node_id,
-    )
-    .await?;
+    if let Some(nid) = query.node_id {
+        policy
+            .require_node_lookup(&state, Capability::DockerRead, nid, WorkspaceRole::Viewer)
+            .await?;
+    } else {
+        policy.require_any_scope(Capability::DockerRead, WorkspaceRole::Viewer)?;
+    }
+    let allowed = policy
+        .resolve_allowed_nodes(
+            &state,
+            Capability::DockerRead,
+            WorkspaceRole::Viewer,
+            query.node_id,
+        )
+        .await?;
     let adapter = DockerWorkloadsAdapter::new(state);
     let data = adapter
         .list_swarm_services(ws.workspace_id, query.node_id, allowed.as_ref())
@@ -175,18 +196,20 @@ async fn list_swarm_services(
 async fn inspect_swarm_service(
     State(state): State<AppState>,
     req_id: RequestId,
-    auth: AuthUser,
+    _auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Path(service_id): Path<String>,
     Query(query): Query<NodeTargetQuery>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
+    policy.require_any_scope(Capability::DockerRead, WorkspaceRole::Viewer)?;
     let adapter = DockerWorkloadsAdapter::new(state.clone());
-    let target_node = rbac_scope::resolve_scoped_single_docker_node(
+    let target_node = rbac_scope::resolve_scoped_single_docker_node_with_policy(
         &adapter,
         &state,
-        ws.workspace_id,
-        &auth,
+        &policy,
+        Capability::DockerRead,
+        WorkspaceRole::Viewer,
         query.node_id,
     )
     .await?;
@@ -199,12 +222,13 @@ async fn inspect_swarm_service(
 async fn scale_swarm_service(
     State(state): State<AppState>,
     req_id: RequestId,
-    auth: AuthUser,
+    _auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Path(service_id): Path<String>,
     Json(body): Json<ScaleSwarmRequest>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Operator)?;
+    policy.require_any_scope(Capability::DockerWrite, WorkspaceRole::Operator)?;
     if !(0..=500).contains(&body.replicas) {
         return Err(AppError::new(
             common::ErrorCode::InvalidInput,
@@ -212,11 +236,12 @@ async fn scale_swarm_service(
         ));
     }
     let adapter = DockerWorkloadsAdapter::new(state.clone());
-    let target_node = rbac_scope::resolve_scoped_single_docker_node(
+    let target_node = rbac_scope::resolve_scoped_single_docker_node_with_policy(
         &adapter,
         &state,
-        ws.workspace_id,
-        &auth,
+        &policy,
+        Capability::DockerWrite,
+        WorkspaceRole::Operator,
         body.node_id,
     )
     .await?;
@@ -234,18 +259,26 @@ async fn scale_swarm_service(
 async fn list_swarm_nodes(
     State(state): State<AppState>,
     req_id: RequestId,
-    auth: AuthUser,
+    _auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Query(query): Query<NodeTargetQuery>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
-    let allowed = rbac_scope::resolve_allowed_docker_read_nodes(
-        &state,
-        ws.workspace_id,
-        &auth,
-        query.node_id,
-    )
-    .await?;
+    if let Some(nid) = query.node_id {
+        policy
+            .require_node_lookup(&state, Capability::DockerRead, nid, WorkspaceRole::Viewer)
+            .await?;
+    } else {
+        policy.require_any_scope(Capability::DockerRead, WorkspaceRole::Viewer)?;
+    }
+    let allowed = policy
+        .resolve_allowed_nodes(
+            &state,
+            Capability::DockerRead,
+            WorkspaceRole::Viewer,
+            query.node_id,
+        )
+        .await?;
     let adapter = DockerWorkloadsAdapter::new(state);
     let data = adapter
         .list_swarm_nodes(ws.workspace_id, query.node_id, allowed.as_ref())

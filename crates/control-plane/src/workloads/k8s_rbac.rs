@@ -4,20 +4,21 @@ use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Query, State};
 use axum::response::IntoResponse;
-use common::{ClusterId, ErrorCode};
+use common::{Capability, ClusterId, ErrorCode};
 use http::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::AppState;
 use crate::alerts::rules::map_json_rejection;
+use crate::auth::policy::{PolicyEngine, PolicyResource};
 use crate::auth::{AuthUser, WorkspaceContext, WorkspaceRole};
 use crate::error::AppError;
 use crate::http::middleware::RequestId;
 use crate::http::ok_json;
 use crate::workloads::k8s::{resolve_workspace_k8s_client_pg, validate_k8s_ident};
 use crate::workloads::k8s_ops::map_k8s_http_status;
-use crate::workloads::rbac_scope::{check_k8s_cluster_scope, load_member_rbac_scope};
+use crate::workloads::rbac_scope::resolve_effective_k8s_cluster_id;
 
 #[derive(Debug, Deserialize)]
 pub struct K8sRbacQuery {
@@ -162,25 +163,27 @@ pub async fn get_k8s_rbac(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Query(query): Query<K8sRbacQuery>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
-    let scope = load_member_rbac_scope(&state, ws.workspace_id, &auth).await?;
+    policy.require_any_scope(Capability::K8sRead, WorkspaceRole::Viewer)?;
     let safe_ns = match query
         .namespace
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        Some(ns) => {
-            let valid = validate_k8s_ident(ns, "namespace")?;
-            scope.check_namespace(&valid)?;
-            Some(valid)
-        }
+        Some(ns) => Some(validate_k8s_ident(ns, "namespace")?),
         None => None,
     };
     let resolved_cid =
-        check_k8s_cluster_scope(&state, ws.workspace_id, &scope, query.cluster_id).await?;
+        resolve_effective_k8s_cluster_id(&state, ws.workspace_id, query.cluster_id).await?;
+    policy.require_cluster(
+        Capability::K8sRead,
+        resolved_cid,
+        safe_ns.as_deref(),
+        WorkspaceRole::Viewer,
+    )?;
     let Some(client) =
         resolve_workspace_k8s_client_pg(&state, ws.workspace_id, resolved_cid).await?
     else {
@@ -204,7 +207,14 @@ pub async fn get_k8s_rbac(
     let rbs_p = format!("/apis/rbac.authorization.k8s.io/v1{ns_seg}/rolebindings?limit=200");
     let sas_p = format!("/api/v1{ns_seg}/serviceaccounts?limit=200");
 
-    let (roles_raw, rbs_raw, sas_raw, crs_raw, crbs_raw) = if scope.allowed_namespaces.is_some() {
+    let allow_cluster_scoped = policy.allows(
+        Capability::K8sRead,
+        PolicyResource::K8sClusterScoped {
+            cluster_id: resolved_cid,
+        },
+        WorkspaceRole::Viewer,
+    );
+    let (roles_raw, rbs_raw, sas_raw, crs_raw, crbs_raw) = if !allow_cluster_scoped {
         let (roles_raw, rbs_raw, sas_raw) = tokio::try_join!(
             fetch_rbac_items(&client, &roles_p, "list roles"),
             fetch_rbac_items(&client, &rbs_p, "list rolebindings"),
@@ -230,12 +240,18 @@ pub async fn get_k8s_rbac(
     };
 
     let in_scope_ns = |v: &Value| -> bool {
-        let Some(ref allowed) = scope.allowed_namespaces else {
-            return true;
-        };
         v.pointer("/metadata/namespace")
             .and_then(Value::as_str)
-            .is_some_and(|ns| allowed.iter().any(|a| a == ns))
+            .is_some_and(|ns| {
+                policy.allows(
+                    Capability::K8sRead,
+                    PolicyResource::Cluster {
+                        cluster_id: resolved_cid,
+                        namespace: Some(ns),
+                    },
+                    WorkspaceRole::Viewer,
+                )
+            })
     };
 
     let service_accounts = sas_raw
@@ -264,7 +280,7 @@ pub async fn get_k8s_rbac(
         .filter(|v| in_scope_ns(v))
         .map(|v| summarize_binding("RoleBinding", v))
         .collect();
-    let (cluster_roles, cluster_role_bindings) = if scope.allowed_namespaces.is_some() {
+    let (cluster_roles, cluster_role_bindings) = if !allow_cluster_scoped {
         (Vec::new(), Vec::new())
     } else {
         (
@@ -315,9 +331,10 @@ pub async fn check_k8s_rbac_sar(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     payload: Result<Json<K8sRbacCheckRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
+    policy.require_any_scope(Capability::K8sRead, WorkspaceRole::Viewer)?;
     let req = map_json_rejection(payload)?;
 
     let verb = req.verb.trim().to_ascii_lowercase();
@@ -343,30 +360,37 @@ pub async fn check_k8s_rbac_sar(
         validate_k8s_ident(&resource, "resource")?;
     }
 
-    let scope = load_member_rbac_scope(&state, ws.workspace_id, &auth).await?;
     let safe_ns = match req
         .namespace
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        Some(ns) => {
-            let valid = validate_k8s_ident(ns, "namespace")?;
-            scope.check_namespace(&valid)?;
-            Some(valid)
-        }
-        None => {
-            if scope.allowed_namespaces.is_some() {
-                return Err(AppError::new(
-                    ErrorCode::Forbidden,
-                    "namespace-scoped members must specify an allowed namespace",
-                ));
-            }
-            None
-        }
+        Some(ns) => Some(validate_k8s_ident(ns, "namespace")?),
+        None => None,
     };
     let resolved_cid =
-        check_k8s_cluster_scope(&state, ws.workspace_id, &scope, req.cluster_id).await?;
+        resolve_effective_k8s_cluster_id(&state, ws.workspace_id, req.cluster_id).await?;
+    let allow_cluster_scoped = policy.allows(
+        Capability::K8sRead,
+        PolicyResource::K8sClusterScoped {
+            cluster_id: resolved_cid,
+        },
+        WorkspaceRole::Viewer,
+    );
+    match safe_ns.as_deref() {
+        Some(ns) => policy.require_cluster(
+            Capability::K8sRead,
+            resolved_cid,
+            Some(ns),
+            WorkspaceRole::Viewer,
+        )?,
+        None => policy.require_k8s_cluster_scoped(
+            Capability::K8sRead,
+            resolved_cid,
+            WorkspaceRole::Viewer,
+        )?,
+    }
     let client = resolve_workspace_k8s_client_pg(&state, ws.workspace_id, resolved_cid)
         .await?
         .ok_or_else(|| {
@@ -395,7 +419,7 @@ pub async fn check_k8s_rbac_sar(
                     "user subject must be printable and <= 256 characters",
                 ));
             }
-            if scope.allowed_namespaces.is_some() {
+            if !allow_cluster_scoped {
                 let Some((sa_ns, sa_name)) = u
                     .strip_prefix("system:serviceaccount:")
                     .and_then(|rest| rest.split_once(':'))
@@ -406,7 +430,12 @@ pub async fn check_k8s_rbac_sar(
                     ));
                 };
                 let valid_ns = validate_k8s_ident(sa_ns, "serviceaccount namespace")?;
-                scope.check_namespace(&valid_ns)?;
+                policy.require_cluster(
+                    Capability::K8sRead,
+                    resolved_cid,
+                    Some(&valid_ns),
+                    WorkspaceRole::Viewer,
+                )?;
                 let _ = validate_k8s_ident(sa_name, "serviceaccount name")?;
             }
             u.to_owned()
@@ -465,11 +494,20 @@ pub async fn check_k8s_rbac_sar(
         let mut clean_groups = Vec::with_capacity(groups.len());
         for raw_g in groups {
             let g = validate_sar_token(&raw_g, "group entry", false)?;
-            if scope.allowed_namespaces.is_some() {
+            if !allow_cluster_scoped {
                 let allowed_group = g == "system:serviceaccounts"
                     || g.strip_prefix("system:serviceaccounts:")
                         .and_then(|ns| validate_k8s_ident(ns, "group namespace").ok())
-                        .is_some_and(|ns| scope.check_namespace(&ns).is_ok());
+                        .is_some_and(|ns| {
+                            policy.allows(
+                                Capability::K8sRead,
+                                PolicyResource::Cluster {
+                                    cluster_id: resolved_cid,
+                                    namespace: Some(&ns),
+                                },
+                                WorkspaceRole::Viewer,
+                            )
+                        });
                 if !allowed_group {
                     return Err(AppError::new(
                         ErrorCode::Forbidden,

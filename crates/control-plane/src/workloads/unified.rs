@@ -8,8 +8,8 @@ use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use common::{
-    ClusterId, ContainerShellPreset, DomainError, ErrorCode, NodeId, PageCursor, WorkspaceId,
-    clamp_limit,
+    Capability, ClusterId, ContainerShellPreset, DomainError, ErrorCode, NodeId, PageCursor,
+    WorkspaceId, clamp_limit,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -22,7 +22,8 @@ use crate::approvals::{
     consume_four_eyes_defer_audit_in_tx_with_governance,
     consume_four_eyes_if_enabled_with_governance,
 };
-use crate::auth::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
+use crate::auth::policy::PolicyResource;
+use crate::auth::{AuthUser, PolicyEngine, StepUpVerified, WorkspaceContext, WorkspaceRole};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
 use crate::http::middleware::RequestId;
@@ -46,8 +47,8 @@ use crate::workloads::k8s_ops::{
 };
 use crate::workloads::k8s_streams::{K8sExecWsQuery, exec_k8s_ws};
 use crate::workloads::rbac_scope::{
-    MemberRbacScope, check_docker_node_scope, check_k8s_cluster_scope, check_kube_system_four_eyes,
-    load_member_rbac_scope, resolve_allowed_docker_read_nodes, resolve_scoped_single_docker_node,
+    check_kube_system_four_eyes, resolve_effective_k8s_cluster_id,
+    resolve_scoped_single_docker_node_with_policy,
 };
 
 const K8S_UNIFIED_FETCH_CAP: u16 = 500;
@@ -102,64 +103,99 @@ pub(crate) async fn audit_if_pg(
     Ok(())
 }
 
-/// `GET /api/v1/workloads` (`viewer+`) — Merges K8s `:6443` workloads with Docker/Swarm items.
-#[tracing::instrument(skip(state), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id))]
+/// `GET /api/v1/workloads` (`k8s:read` or `docker:read`) — Merges K8s `:6443` workloads with Docker/Swarm items.
+#[tracing::instrument(skip(state, policy), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id))]
 pub async fn list_unified_workloads(
     State(state): State<AppState>,
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Query(query): Query<UnifiedWorkloadsQuery>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
-    let (scope, runtime_norm) = prepare_list_scope(&state, ws.workspace_id, &auth, &query).await?;
-    let k8s_client = if runtime_norm.0 {
+    policy.require_any_of_scopes(&[
+        (Capability::K8sRead, WorkspaceRole::Viewer),
+        (Capability::DockerRead, WorkspaceRole::Viewer),
+    ])?;
+    let runtime_norm = prepare_list_scope(&policy, &query)?;
+    let (k8s_client, resolved_cluster_id) = if runtime_norm.0 {
         let resolved_cluster_id =
-            check_k8s_cluster_scope(&state, ws.workspace_id, &scope, query.cluster_id).await?;
-        resolve_workspace_k8s_client_pg(&state, ws.workspace_id, resolved_cluster_id).await?
+            resolve_effective_k8s_cluster_id(&state, ws.workspace_id, query.cluster_id).await?;
+        let query_ns = query
+            .namespace
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        policy.require_cluster(
+            Capability::K8sRead,
+            resolved_cluster_id,
+            query_ns,
+            WorkspaceRole::Viewer,
+        )?;
+        let client =
+            resolve_workspace_k8s_client_pg(&state, ws.workspace_id, resolved_cluster_id).await?;
+        (client, resolved_cluster_id)
     } else {
-        None
+        (None, None)
     };
     list_unified_workloads_with_client(
         state,
         req_id,
         auth,
         ws,
-        scope,
+        policy,
         k8s_client,
+        resolved_cluster_id,
         query,
         runtime_norm,
     )
     .await
 }
 
-async fn prepare_list_scope(
-    state: &AppState,
-    workspace_id: WorkspaceId,
-    auth: &AuthUser,
+fn prepare_list_scope(
+    policy: &PolicyEngine,
     query: &UnifiedWorkloadsQuery,
-) -> Result<(MemberRbacScope, (bool, bool, bool)), AppError> {
-    let scope = load_member_rbac_scope(state, workspace_id, auth).await?;
-    if let Some(ns) = query
-        .namespace
+) -> Result<(bool, bool, bool), AppError> {
+    let (mut want_k8s, mut want_docker, mut want_swarm) =
+        parse_runtime_filter(query.runtime.as_deref())?;
+    let explicit_runtime = query
+        .runtime
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        scope.check_namespace(ns)?;
+        .is_some_and(|r| !r.eq_ignore_ascii_case("all"));
+    let can_k8s = policy.allows_any_scope(Capability::K8sRead, WorkspaceRole::Viewer);
+    let can_docker = policy.allows_any_scope(Capability::DockerRead, WorkspaceRole::Viewer);
+    if explicit_runtime {
+        if want_k8s && !can_k8s {
+            return Err(AppError::new(
+                ErrorCode::Forbidden,
+                "missing required IAM capability 'k8s:read'",
+            ));
+        }
+        if (want_docker || want_swarm) && !can_docker {
+            return Err(AppError::new(
+                ErrorCode::Forbidden,
+                "missing required IAM capability 'docker:read'",
+            ));
+        }
+    } else {
+        want_k8s &= can_k8s;
+        want_docker &= can_docker;
+        want_swarm &= can_docker;
     }
-    scope.check_explicit_cluster(query.cluster_id)?;
-    Ok((scope, parse_runtime_filter(query.runtime.as_deref())?))
+    Ok((want_k8s, want_docker, want_swarm))
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn list_unified_workloads_with_client(
     state: AppState,
     req_id: RequestId,
-    auth: AuthUser,
+    _auth: AuthUser,
     ws: WorkspaceContext,
-    scope: MemberRbacScope,
+    policy: PolicyEngine,
     k8s_client: Option<K8sClient>,
+    resolved_cluster_id: Option<ClusterId>,
     query: UnifiedWorkloadsQuery,
     (want_k8s, want_docker, want_swarm): (bool, bool, bool),
 ) -> Result<impl IntoResponse, AppError> {
@@ -175,23 +211,40 @@ async fn list_unified_workloads_with_client(
             K8S_UNIFIED_FETCH_CAP,
         )
         .await?;
-        if let Some(ref allowed_ns) = scope.allowed_namespaces {
-            k8s_items.retain(|w| {
-                w.namespace
-                    .as_deref()
-                    .is_some_and(|ns| allowed_ns.iter().any(|a| a == ns))
-            });
-        }
+        k8s_items.retain(|w| {
+            let target = match w.namespace.as_deref() {
+                Some(ns) => PolicyResource::Cluster {
+                    cluster_id: resolved_cluster_id,
+                    namespace: Some(ns),
+                },
+                None => PolicyResource::K8sClusterScoped {
+                    cluster_id: resolved_cluster_id,
+                },
+            };
+            policy.allows(Capability::K8sRead, target, WorkspaceRole::Viewer)
+        });
         items.append(&mut k8s_items);
     }
 
     let allowed_nodes = if want_docker || want_swarm {
-        resolve_allowed_docker_read_nodes(&state, ws.workspace_id, &auth, query.node_id).await?
+        if let Some(nid) = query.node_id {
+            policy
+                .require_node_lookup(&state, Capability::DockerRead, nid, WorkspaceRole::Viewer)
+                .await?;
+        }
+        policy
+            .resolve_allowed_nodes(
+                &state,
+                Capability::DockerRead,
+                WorkspaceRole::Viewer,
+                query.node_id,
+            )
+            .await?
     } else {
         None
     };
 
-    let adapter = DockerWorkloadsAdapter::new(state);
+    let adapter = DockerWorkloadsAdapter::new(state.clone());
     if want_docker {
         let docker_res = adapter
             .list_containers(
@@ -270,32 +323,44 @@ async fn list_unified_workloads_with_client(
     )
 }
 
-/// `GET /api/v1/workloads/{runtime}/{id}` (`viewer+`) — Inspects workload with Secret/env masking.
-#[tracing::instrument(skip(state), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id, runtime = %runtime, workload_id = %id))]
+/// `GET /api/v1/workloads/{runtime}/{id}` (`k8s:read` or `docker:read`) — Inspects workload with Secret/env masking.
+#[tracing::instrument(skip(state, policy), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id, runtime = %runtime, workload_id = %id))]
 pub async fn inspect_unified_workload(
     State(state): State<AppState>,
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Path((runtime, id)): Path<(String, String)>,
     Query(query): Query<WorkloadTargetQuery>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
-    let scope = load_member_rbac_scope(&state, ws.workspace_id, &auth).await?;
     let k8s_client = if runtime.trim().eq_ignore_ascii_case("k8s") {
         let resolved_cluster_id =
-            check_k8s_inspect_scope(&state, ws.workspace_id, &scope, &id, &query).await?;
+            check_k8s_inspect_scope(&state, ws.workspace_id, &policy, &id, &query).await?;
         Some(require_k8s_client(&state, ws.workspace_id, resolved_cluster_id).await?)
+    } else if matches!(
+        runtime.trim().to_ascii_lowercase().as_str(),
+        "docker" | "swarm"
+    ) {
+        policy.require_any_scope(Capability::DockerRead, WorkspaceRole::Viewer)?;
+        None
     } else {
+        policy.require_any_of_scopes(&[
+            (Capability::K8sRead, WorkspaceRole::Viewer),
+            (Capability::DockerRead, WorkspaceRole::Viewer),
+        ])?;
         None
     };
-    inspect_unified_workload_inner(state, req_id, auth, ws, k8s_client, runtime, id, query).await
+    inspect_unified_workload_inner(
+        state, req_id, auth, ws, policy, k8s_client, runtime, id, query,
+    )
+    .await
 }
 
 async fn check_k8s_inspect_scope(
     state: &AppState,
     workspace_id: WorkspaceId,
-    scope: &MemberRbacScope,
+    policy: &PolicyEngine,
     id: &str,
     query: &WorkloadTargetQuery,
 ) -> Result<Option<ClusterId>, AppError> {
@@ -305,16 +370,24 @@ async fn check_k8s_inspect_scope(
         query.kind.as_deref(),
         K8sResourceKind::Deployment,
     )?;
-    scope.check_namespace(&target.namespace)?;
-    check_k8s_cluster_scope(state, workspace_id, scope, query.cluster_id).await
+    let resolved_cluster_id =
+        resolve_effective_k8s_cluster_id(state, workspace_id, query.cluster_id).await?;
+    policy.require_cluster(
+        Capability::K8sRead,
+        resolved_cluster_id,
+        Some(&target.namespace),
+        WorkspaceRole::Viewer,
+    )?;
+    Ok(resolved_cluster_id)
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn inspect_unified_workload_inner(
     state: AppState,
     req_id: RequestId,
-    auth: AuthUser,
+    _auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     k8s_client: Option<K8sClient>,
     runtime: String,
     id: String,
@@ -338,11 +411,12 @@ async fn inspect_unified_workload_inner(
         }
         "docker" | "swarm" => {
             let adapter = DockerWorkloadsAdapter::new(state.clone());
-            let target_node = resolve_scoped_single_docker_node(
+            let target_node = resolve_scoped_single_docker_node_with_policy(
                 &adapter,
                 &state,
-                ws.workspace_id,
-                &auth,
+                &policy,
+                Capability::DockerRead,
+                WorkspaceRole::Viewer,
                 query.node_id,
             )
             .await?;
@@ -555,10 +629,22 @@ async fn authorize_k8s_mutation(
     name: &str,
     payload: serde_json::Value,
 ) -> Result<Option<ClusterId>, AppError> {
-    let scope = load_member_rbac_scope(state, ctx.ws.workspace_id, &ctx.auth).await?;
-    scope.check_namespace(namespace)?;
     let resolved_cluster_id =
-        check_k8s_cluster_scope(state, ctx.ws.workspace_id, &scope, cluster_id).await?;
+        resolve_effective_k8s_cluster_id(state, ctx.ws.workspace_id, cluster_id).await?;
+    let min_role = if namespace.eq_ignore_ascii_case("kube-system") {
+        WorkspaceRole::Admin
+    } else {
+        WorkspaceRole::Operator
+    };
+    ctx.policy.require_cluster(
+        Capability::K8sWrite,
+        resolved_cluster_id,
+        Some(namespace),
+        min_role,
+    )?;
+    if namespace.eq_ignore_ascii_case("kube-system") {
+        ctx.policy.require_workspace_admin()?;
+    }
     check_kube_system_four_eyes(
         state,
         ctx.ws.workspace_id,
@@ -606,7 +692,7 @@ fn parse_legacy_k8s_lifecycle_target(
     ))
 }
 
-/// `POST /api/v1/workloads/{runtime}/{id}/scale` (`operator+`, `0..=500` replicas; Deployment + StatefulSet).
+/// `POST /api/v1/workloads/{runtime}/{id}/scale` (`k8s:write` or `docker:write`, `0..=500` replicas; Deployment + StatefulSet).
 #[tracing::instrument(skip(state, ctx), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id, runtime = %runtime, workload_id = %id))]
 pub async fn scale_unified_workload(
     State(state): State<AppState>,
@@ -614,7 +700,10 @@ pub async fn scale_unified_workload(
     Path((runtime, id)): Path<(String, String)>,
     Json(body): Json<ScaleWorkloadRequest>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Operator)?;
+    ctx.policy.require_any_of_scopes(&[
+        (Capability::K8sWrite, WorkspaceRole::Operator),
+        (Capability::DockerWrite, WorkspaceRole::Operator),
+    ])?;
     if !(0..=500).contains(&body.replicas) {
         return Err(AppError::new(
             ErrorCode::InvalidInput,
@@ -623,6 +712,8 @@ pub async fn scale_unified_workload(
     }
     let outcome = match runtime.trim().to_ascii_lowercase().as_str() {
         "k8s" => {
+            ctx.policy
+                .require_any_scope(Capability::K8sWrite, WorkspaceRole::Operator)?;
             let (kind, ns, name) =
                 parse_legacy_k8s_lifecycle_target(&id, body.namespace.as_deref())?;
             if !kind.supports_scale() {
@@ -646,11 +737,20 @@ pub async fn scale_unified_workload(
             scale_k8s_workload_exec(&client, kind, &ns, &name, body.replicas).await?
         }
         "swarm" => {
+            ctx.policy
+                .require_any_scope(Capability::DockerWrite, WorkspaceRole::Operator)?;
             let adapter = DockerWorkloadsAdapter::new(state.clone());
             let target_node = adapter
                 .resolve_single_target(ctx.ws.workspace_id, body.node_id)
                 .await?;
-            check_docker_node_scope(&state, ctx.ws.workspace_id, &ctx.auth, target_node).await?;
+            ctx.policy
+                .require_node_lookup(
+                    &state,
+                    Capability::DockerWrite,
+                    target_node,
+                    WorkspaceRole::Operator,
+                )
+                .await?;
             let res = adapter
                 .scale_swarm_service(ctx.ws.workspace_id, Some(target_node), &id, body.replicas)
                 .await?;
@@ -675,7 +775,7 @@ pub async fn scale_unified_workload(
     Ok(ok_json(&ctx.req_id, outcome))
 }
 
-/// `POST /api/v1/workloads/{runtime}/{id}/restart` (`operator+`; Deployment, StatefulSet, DaemonSet).
+/// `POST /api/v1/workloads/{runtime}/{id}/restart` (`k8s:write` or `docker:write`; Deployment, StatefulSet, DaemonSet).
 #[tracing::instrument(skip(state, ctx), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id, runtime = %runtime, workload_id = %id))]
 pub async fn restart_unified_workload(
     State(state): State<AppState>,
@@ -683,9 +783,14 @@ pub async fn restart_unified_workload(
     Path((runtime, id)): Path<(String, String)>,
     Query(query): Query<WorkloadTargetQuery>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Operator)?;
+    ctx.policy.require_any_of_scopes(&[
+        (Capability::K8sWrite, WorkspaceRole::Operator),
+        (Capability::DockerWrite, WorkspaceRole::Operator),
+    ])?;
     let outcome = match runtime.trim().to_ascii_lowercase().as_str() {
         "k8s" => {
+            ctx.policy
+                .require_any_scope(Capability::K8sWrite, WorkspaceRole::Operator)?;
             let (kind, ns, name) =
                 parse_legacy_k8s_lifecycle_target(&id, query.namespace.as_deref())?;
             let resolved_cluster_id = authorize_k8s_mutation(
@@ -703,11 +808,20 @@ pub async fn restart_unified_workload(
             restart_k8s_workload_exec(&client, kind, &ns, &name).await?
         }
         "docker" => {
+            ctx.policy
+                .require_any_scope(Capability::DockerWrite, WorkspaceRole::Operator)?;
             let adapter = DockerWorkloadsAdapter::new(state.clone());
             let target_node = adapter
                 .resolve_single_target(ctx.ws.workspace_id, query.node_id)
                 .await?;
-            check_docker_node_scope(&state, ctx.ws.workspace_id, &ctx.auth, target_node).await?;
+            ctx.policy
+                .require_node_lookup(
+                    &state,
+                    Capability::DockerWrite,
+                    target_node,
+                    WorkspaceRole::Operator,
+                )
+                .await?;
             let res = adapter
                 .restart_container(ctx.ws.workspace_id, Some(target_node), &id)
                 .await?;
@@ -732,7 +846,7 @@ pub async fn restart_unified_workload(
     Ok(ok_json(&ctx.req_id, outcome))
 }
 
-/// `POST /api/v1/workloads/k8s/{id}/rollback` (`operator+`) — Rolls back Deployment, StatefulSet, or DaemonSet.
+/// `POST /api/v1/workloads/k8s/{id}/rollback` (`k8s:write`) — Rolls back Deployment, StatefulSet, or DaemonSet.
 #[tracing::instrument(skip(state, ctx, raw_body), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id, workload_id = %id))]
 pub async fn rollback_k8s_workload(
     State(state): State<AppState>,
@@ -740,7 +854,8 @@ pub async fn rollback_k8s_workload(
     Path(id): Path<String>,
     raw_body: Bytes,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Operator)?;
+    ctx.policy
+        .require_any_scope(Capability::K8sWrite, WorkspaceRole::Operator)?;
     let req: RollbackWorkloadRequest = if raw_body.is_empty() {
         RollbackWorkloadRequest::default()
     } else {
@@ -772,34 +887,36 @@ pub async fn rollback_k8s_workload(
     Ok(ok_json(&ctx.req_id, outcome))
 }
 
-/// `POST /api/v1/workloads/k8s/diff` (`operator+`) — Dry-runs `1..=16` YAML/JSON documents and masks any `Secret`.
+/// `POST /api/v1/workloads/k8s/diff` (`k8s:write`) — Dry-runs `1..=16` YAML/JSON documents and masks any `Secret`.
 #[tracing::instrument(skip(state, ctx, body), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id))]
 pub async fn diff_k8s_workload(
     State(state): State<AppState>,
     ctx: RequestAuditCtx,
     Json(body): Json<ApplyManifestRequest>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Operator)?;
+    ctx.policy
+        .require_any_scope(Capability::K8sWrite, WorkspaceRole::Operator)?;
     let default_ns_raw = body.namespace.as_deref().unwrap_or("default");
     let default_ns = validate_k8s_ident(default_ns_raw, "namespace")?;
     let docs = validate_k8s_multi_manifests(&body.manifest, &default_ns, true)?;
 
-    let scope = load_member_rbac_scope(&state, ctx.ws.workspace_id, &ctx.auth).await?;
+    let resolved_cluster_id =
+        resolve_effective_k8s_cluster_id(&state, ctx.ws.workspace_id, body.cluster_id).await?;
     for doc in &docs {
         match doc.namespace.as_deref() {
-            Some(ns) => scope.check_namespace(ns)?,
-            None => {
-                if scope.allowed_namespaces.is_some() {
-                    return Err(AppError::new(
-                        ErrorCode::Forbidden,
-                        "namespace-scoped members cannot diff cluster-scoped resources",
-                    ));
-                }
-            }
+            Some(ns) => ctx.policy.require_cluster(
+                Capability::K8sWrite,
+                resolved_cluster_id,
+                Some(ns),
+                WorkspaceRole::Operator,
+            )?,
+            None => ctx.policy.require_k8s_cluster_scoped(
+                Capability::K8sWrite,
+                resolved_cluster_id,
+                WorkspaceRole::Operator,
+            )?,
         }
     }
-    let resolved_cluster_id =
-        check_k8s_cluster_scope(&state, ctx.ws.workspace_id, &scope, body.cluster_id).await?;
     let client = require_k8s_client(&state, ctx.ws.workspace_id, resolved_cluster_id).await?;
     let has_privileged = docs.iter().any(|d| d.is_privileged_scope);
     let documents = diff_k8s_manifests(&client, &docs).await?;
@@ -812,14 +929,15 @@ pub async fn diff_k8s_workload(
     ))
 }
 
-/// `POST /api/v1/workloads/k8s/apply` (`long_ops_router()`, `operator+`; `admin + StepUp + 4-Eyes` for `kube-system` or cluster-scoped RBAC/CRD/Namespace).
+/// `POST /api/v1/workloads/k8s/apply` (`long_ops_router()`, `k8s:write`; `admin + StepUp + 4-Eyes` for `kube-system` or cluster-scoped RBAC/CRD/Namespace).
 #[tracing::instrument(skip(state, ctx, body), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id))]
 pub async fn apply_k8s_workload(
     State(state): State<AppState>,
     ctx: RequestAuditCtx,
     Json(body): Json<ApplyManifestRequest>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Operator)?;
+    ctx.policy
+        .require_any_scope(Capability::K8sWrite, WorkspaceRole::Operator)?;
     let explicit_ns = body
         .namespace
         .as_deref()
@@ -830,22 +948,23 @@ pub async fn apply_k8s_workload(
     let default_ns = explicit_ns.as_deref().unwrap_or("default");
     let mut docs = validate_k8s_multi_manifests(&body.manifest, default_ns, false)?;
 
-    let scope = load_member_rbac_scope(&state, ctx.ws.workspace_id, &ctx.auth).await?;
+    let resolved_cluster_id =
+        resolve_effective_k8s_cluster_id(&state, ctx.ws.workspace_id, body.cluster_id).await?;
     for doc in &docs {
         match doc.namespace.as_deref() {
-            Some(ns) => scope.check_namespace(ns)?,
-            None => {
-                if scope.allowed_namespaces.is_some() {
-                    return Err(AppError::new(
-                        ErrorCode::Forbidden,
-                        "namespace-scoped members cannot apply cluster-scoped resources",
-                    ));
-                }
-            }
+            Some(ns) => ctx.policy.require_cluster(
+                Capability::K8sWrite,
+                resolved_cluster_id,
+                Some(ns),
+                WorkspaceRole::Operator,
+            )?,
+            None => ctx.policy.require_k8s_cluster_scoped(
+                Capability::K8sWrite,
+                resolved_cluster_id,
+                WorkspaceRole::Operator,
+            )?,
         }
     }
-    let resolved_cluster_id =
-        check_k8s_cluster_scope(&state, ctx.ws.workspace_id, &scope, body.cluster_id).await?;
     let static_privileged = docs.iter().any(|d| d.is_privileged_scope);
     let target_cid = resolved_cluster_id
         .unwrap_or_else(|| ClusterId::from_uuid(Uuid::nil()))
@@ -853,7 +972,7 @@ pub async fn apply_k8s_workload(
 
     let mut used_totp_step_up = false;
     if static_privileged {
-        ctx.ws.require(WorkspaceRole::Admin)?;
+        ctx.policy.require_workspace_admin()?;
         let peek = StepUpVerified::peek_with_governance(
             &state,
             &ctx.headers,
@@ -874,7 +993,7 @@ pub async fn apply_k8s_workload(
     }
     let has_privileged = docs.iter().any(|d| d.is_privileged_scope);
     if has_privileged && !static_privileged {
-        ctx.ws.require(WorkspaceRole::Admin)?;
+        ctx.policy.require_workspace_admin()?;
         let peek = StepUpVerified::peek_with_governance(
             &state,
             &ctx.headers,
@@ -987,7 +1106,7 @@ pub async fn apply_k8s_workload(
     ))
 }
 
-/// `POST /api/v1/hosts/{id}/drain` (`operator+` + `StepUpVerified` + optional 4-Eyes) — K8s/Swarm drain.
+/// `POST /api/v1/hosts/{id}/drain` (`k8s:write` or `docker:write` + `StepUpVerified` + optional 4-Eyes) — K8s/Swarm drain.
 #[tracing::instrument(skip(state, ctx, headers), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id, node_id = %raw_id))]
 pub async fn drain_host(
     State(state): State<AppState>,
@@ -995,7 +1114,10 @@ pub async fn drain_host(
     headers: HeaderMap,
     Path(raw_id): Path<String>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Operator)?;
+    ctx.policy.require_any_of_scopes(&[
+        (Capability::K8sWrite, WorkspaceRole::Operator),
+        (Capability::DockerWrite, WorkspaceRole::Operator),
+    ])?;
     let node_id: NodeId = raw_id.parse()?;
     let target_binding = node_id.to_string();
     StepUpVerified::peek_with_governance(
@@ -1007,26 +1129,77 @@ pub async fn drain_host(
     )
     .await?;
 
-    let scope = load_member_rbac_scope(&state, ctx.ws.workspace_id, &ctx.auth).await?;
-    if scope.allowed_namespaces.is_some() {
-        return Err(AppError::new(
-            ErrorCode::Forbidden,
-            "namespace-scoped members cannot drain cluster nodes",
-        ));
-    }
-
     let (runtime_kind, hostname, cluster_id) =
-        lookup_drain_node_pg(&state, ctx.ws.workspace_id, node_id).await?;
+        match lookup_drain_node_pg(&state, ctx.ws.workspace_id, node_id).await {
+            Ok(info) => info,
+            Err(err) if err.code() == ErrorCode::NotFound => {
+                if !ctx.policy.allows(
+                    Capability::K8sWrite,
+                    PolicyResource::Workspace,
+                    WorkspaceRole::Operator,
+                ) && !ctx.policy.allows(
+                    Capability::DockerWrite,
+                    PolicyResource::Workspace,
+                    WorkspaceRole::Operator,
+                ) {
+                    return Err(AppError::new(
+                        ErrorCode::Forbidden,
+                        "insufficient permissions to drain host",
+                    ));
+                }
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        };
 
-    check_docker_node_scope(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
-    if !matches!(
-        runtime_kind,
-        RuntimeKind::Kubernetes | RuntimeKind::DockerSwarm
-    ) {
-        return Err(AppError::new(
-            ErrorCode::InvalidInput,
-            "host drain is only supported for kubernetes and docker_swarm hosts",
-        ));
+    let mut resolved_k8s_cid = None;
+    match runtime_kind {
+        RuntimeKind::Kubernetes => {
+            ctx.policy.require_node(
+                Capability::K8sWrite,
+                node_id,
+                cluster_id,
+                WorkspaceRole::Operator,
+            )?;
+            let resolved_cid =
+                resolve_effective_k8s_cluster_id(&state, ctx.ws.workspace_id, cluster_id).await?;
+            ctx.policy.require_k8s_cluster_scoped(
+                Capability::K8sWrite,
+                resolved_cid,
+                WorkspaceRole::Operator,
+            )?;
+            resolved_k8s_cid = resolved_cid;
+        }
+        RuntimeKind::DockerSwarm => {
+            ctx.policy.require_node(
+                Capability::DockerWrite,
+                node_id,
+                cluster_id,
+                WorkspaceRole::Operator,
+            )?;
+        }
+        RuntimeKind::Docker | RuntimeKind::BareMetal => {
+            let target = PolicyResource::Node {
+                node_id,
+                cluster_id,
+            };
+            if !ctx
+                .policy
+                .allows(Capability::K8sWrite, target, WorkspaceRole::Operator)
+                && !ctx
+                    .policy
+                    .allows(Capability::DockerWrite, target, WorkspaceRole::Operator)
+            {
+                return Err(AppError::new(
+                    ErrorCode::Forbidden,
+                    "insufficient permissions to drain host",
+                ));
+            }
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "host drain is only supported for kubernetes and docker_swarm hosts",
+            ));
+        }
     }
 
     let step_up = StepUpVerified::consume_with_governance(
@@ -1056,8 +1229,7 @@ pub async fn drain_host(
 
     let outcome = match runtime_kind {
         RuntimeKind::Kubernetes => {
-            let resolved_cid =
-                check_k8s_cluster_scope(&state, ctx.ws.workspace_id, &scope, cluster_id).await?;
+            let resolved_cid = resolved_k8s_cid;
             let client = require_k8s_client(&state, ctx.ws.workspace_id, resolved_cid)
                 .await?
                 .with_mutation_timeout();

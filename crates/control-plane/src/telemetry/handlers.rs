@@ -3,11 +3,13 @@
 use axum::extract::{Path, Query, State};
 use axum::response::IntoResponse;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use common::{ErrorCode, NodeId};
+use common::{Capability, ClusterId, ErrorCode, NodeId};
 use serde::Deserialize;
 use sqlx::Row;
+use uuid::Uuid;
 
 use crate::AppState;
+use crate::auth::policy::{PolicyEngine, PolicyResource};
 use crate::auth::rbac::{AuthUser, WorkspaceContext, WorkspaceRole};
 use crate::db::begin_workspace_tx;
 use crate::error::AppError;
@@ -32,14 +34,15 @@ pub async fn get_overview(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
+    policy.require_any_scope(Capability::HostsRead, WorkspaceRole::Viewer)?;
     let fresh_cutoff = Utc::now() - ChronoDuration::seconds(FRESH_METRIC_WINDOW_SECS);
 
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     let rows = sqlx::query(
         "SELECT \
-             n.id, n.hostname, n.runtime_kind, n.status, n.checked_at AS node_checked_at, \
+             n.id, n.cluster_id, n.hostname, n.runtime_kind, n.status, n.checked_at AS node_checked_at, \
              m.checked_at AS sample_checked_at, m.cpu_pct, m.mem_used_bytes, m.mem_total_bytes, \
              m.disk_used_bytes, m.disk_total_bytes, m.net_rx_bytes_sec, m.net_tx_bytes_sec, m.load_1m \
          FROM nodes n \
@@ -74,6 +77,19 @@ pub async fn get_overview(
     let mut nodes = Vec::with_capacity(rows.len());
     for row in rows {
         let node_id = NodeId::from_uuid(row.try_get("id")?);
+        let cluster_id = row
+            .try_get::<Option<Uuid>, _>("cluster_id")?
+            .map(ClusterId::from_uuid);
+        if !policy.allows(
+            Capability::HostsRead,
+            PolicyResource::Node {
+                node_id,
+                cluster_id,
+            },
+            WorkspaceRole::Viewer,
+        ) {
+            continue;
+        }
         let status: String = row.try_get("status")?;
         let node_checked_at: Option<DateTime<Utc>> = row.try_get("node_checked_at")?;
         let is_offline = status == "offline";
@@ -143,12 +159,20 @@ pub async fn get_node_metrics(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Path(raw_id): Path<String>,
     Query(query): Query<NodeMetricsQuery>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
     let range = MetricsRange::parse(query.range.as_deref().unwrap_or("1h"))?;
     let node_id: NodeId = raw_id.parse()?;
+    policy
+        .require_node_lookup(
+            &state,
+            Capability::HostsRead,
+            node_id,
+            WorkspaceRole::Viewer,
+        )
+        .await?;
 
     let now = Utc::now();
     let start = now - range.duration();
@@ -280,10 +304,31 @@ pub async fn get_fleet_metrics(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Query(query): Query<NodeMetricsQuery>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
+    policy.require_any_scope(Capability::HostsRead, WorkspaceRole::Viewer)?;
     let range = MetricsRange::parse(query.range.as_deref().unwrap_or("1h"))?;
+    let allowed_nodes = policy
+        .resolve_allowed_nodes(&state, Capability::HostsRead, WorkspaceRole::Viewer, None)
+        .await?;
+    if allowed_nodes
+        .as_ref()
+        .is_some_and(std::collections::HashSet::is_empty)
+    {
+        return Ok(ok_json(
+            &req_id,
+            FleetMetricsSeriesResponse {
+                range: range.as_str().to_owned(),
+                source_table: range.source_table(),
+                tier: range.tier(),
+                node_count: 0,
+                points: Vec::new(),
+            },
+        ));
+    }
+    let allowed_uuids: Option<Vec<uuid::Uuid>> =
+        allowed_nodes.map(|set| set.iter().map(NodeId::as_uuid).collect());
 
     let now = Utc::now();
     let start = now - range.duration();
@@ -315,6 +360,7 @@ pub async fn get_fleet_metrics(
                      WHERE r.workspace_id = $1 \
                        AND n.workspace_id = $1 \
                        AND n.status <> 'offline' \
+                       AND ($6::uuid[] IS NULL OR n.id = ANY($6::uuid[])) \
                        AND r.recorded_at >= $2 \
                        AND r.recorded_at <= $3 \
                      GROUP BY 1, r.node_id \
@@ -351,6 +397,7 @@ pub async fn get_fleet_metrics(
             .bind(now)
             .bind(step_secs)
             .bind(MAX_SERIES_POINTS)
+            .bind(allowed_uuids.as_deref())
             .fetch_all(&mut *tx)
             .await?;
 
@@ -400,6 +447,7 @@ pub async fn get_fleet_metrics(
                      WHERE m.workspace_id = $1 \
                        AND n.workspace_id = $1 \
                        AND n.status <> 'offline' \
+                       AND ($6::uuid[] IS NULL OR n.id = ANY($6::uuid[])) \
                        AND m.bucket_at >= $2 \
                        AND m.bucket_at <= $3 \
                      GROUP BY 1, m.node_id \
@@ -430,6 +478,7 @@ pub async fn get_fleet_metrics(
             .bind(now)
             .bind(step_secs)
             .bind(MAX_SERIES_POINTS)
+            .bind(allowed_uuids.as_deref())
             .fetch_all(&mut *tx)
             .await?;
 

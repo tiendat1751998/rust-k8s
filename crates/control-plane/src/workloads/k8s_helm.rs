@@ -14,7 +14,7 @@ use axum::response::IntoResponse;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use chrono::Utc;
-use common::{ClusterId, ErrorCode, InStreamRedactor, aws_pct_encode};
+use common::{Capability, ClusterId, ErrorCode, InStreamRedactor, aws_pct_encode};
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
@@ -29,6 +29,7 @@ use crate::approvals::{
     ACTION_HELM_ROLLBACK, ACTION_HELM_UNINSTALL, canonical_payload_sha256,
     consume_four_eyes_defer_audit_in_tx_with_governance,
 };
+use crate::auth::policy::{PolicyEngine, PolicyResource};
 use crate::auth::{StepUpVerified, WorkspaceRole};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
@@ -42,9 +43,7 @@ use crate::workloads::k8s_ops::{
     ValidatedMultiManifestDoc, delete_k8s_manifest_doc_ignore_not_found, map_k8s_http_status,
     resolve_k8s_manifest_doc, ssa_apply_or_fallback,
 };
-use crate::workloads::rbac_scope::{
-    MemberRbacScope, RequestAuditCtx, check_k8s_cluster_scope, load_member_rbac_scope,
-};
+use crate::workloads::rbac_scope::{RequestAuditCtx, resolve_effective_k8s_cluster_id};
 use crate::workloads::yaml_subset::{
     MAX_YAML_DEPTH, json_to_yaml as yaml_subset_json_to_yaml, parse_yaml_documents_with_limit,
 };
@@ -541,23 +540,25 @@ pub async fn list_helm_releases(
     ctx: RequestAuditCtx,
     Query(query): Query<HelmListQuery>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Viewer)?;
-    let scope = load_member_rbac_scope(&state, ctx.ws.workspace_id, &ctx.auth).await?;
+    ctx.policy
+        .require_any_scope(Capability::K8sRead, WorkspaceRole::Viewer)?;
     let safe_ns = match query
         .namespace
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        Some(ns) => {
-            let valid = validate_k8s_ident(ns, "namespace")?;
-            scope.check_namespace(&valid)?;
-            Some(valid)
-        }
+        Some(ns) => Some(validate_k8s_ident(ns, "namespace")?),
         None => None,
     };
     let resolved_cid =
-        check_k8s_cluster_scope(&state, ctx.ws.workspace_id, &scope, query.cluster_id).await?;
+        resolve_effective_k8s_cluster_id(&state, ctx.ws.workspace_id, query.cluster_id).await?;
+    ctx.policy.require_cluster(
+        Capability::K8sRead,
+        resolved_cid,
+        safe_ns.as_deref(),
+        WorkspaceRole::Viewer,
+    )?;
     let Some(client) =
         resolve_workspace_k8s_client_pg(&state, ctx.ws.workspace_id, resolved_cid).await?
     else {
@@ -566,7 +567,11 @@ pub async fn list_helm_releases(
 
     let decoded = match safe_ns.as_deref() {
         Some(ns) => fetch_helm_release_secrets(&client, Some(ns), None, false).await?,
-        None => match scope.allowed_namespaces.as_deref() {
+        None => match ctx
+            .policy
+            .allowed_namespaces()
+            .filter(|_| !ctx.policy.is_custom_policy_only())
+        {
             Some(allowed) => {
                 let unique: BTreeSet<&str> = allowed.iter().map(String::as_str).collect();
                 let mut combined = Vec::new();
@@ -583,9 +588,14 @@ pub async fn list_helm_releases(
     };
     let mut latest_by_rel: BTreeMap<(String, String), HelmReleaseCodec> = BTreeMap::new();
     for rel in decoded {
-        if let Some(ref allowed) = scope.allowed_namespaces
-            && !allowed.iter().any(|n| n == &rel.namespace)
-        {
+        if !ctx.policy.allows(
+            Capability::K8sRead,
+            PolicyResource::Cluster {
+                cluster_id: resolved_cid,
+                namespace: Some(&rel.namespace),
+            },
+            WorkspaceRole::Viewer,
+        ) {
             continue;
         }
         let key = (rel.namespace.clone(), rel.name.clone());
@@ -616,13 +626,18 @@ pub async fn inspect_helm_release(
     Path((raw_ns, raw_name)): Path<(String, String)>,
     Query(query): Query<HelmClusterQuery>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Viewer)?;
+    ctx.policy
+        .require_any_scope(Capability::K8sRead, WorkspaceRole::Viewer)?;
     let safe_ns = validate_k8s_ident(&raw_ns, "namespace")?;
     let safe_name = validate_k8s_ident(&raw_name, "release name")?;
-    let scope = load_member_rbac_scope(&state, ctx.ws.workspace_id, &ctx.auth).await?;
-    scope.check_namespace(&safe_ns)?;
     let resolved_cid =
-        check_k8s_cluster_scope(&state, ctx.ws.workspace_id, &scope, query.cluster_id).await?;
+        resolve_effective_k8s_cluster_id(&state, ctx.ws.workspace_id, query.cluster_id).await?;
+    ctx.policy.require_cluster(
+        Capability::K8sRead,
+        resolved_cid,
+        Some(&safe_ns),
+        WorkspaceRole::Viewer,
+    )?;
     let client = resolve_workspace_k8s_client_pg(&state, ctx.ws.workspace_id, resolved_cid)
         .await?
         .ok_or_else(|| {
@@ -668,7 +683,8 @@ pub async fn diff_helm_release(
     Path((raw_ns, raw_name)): Path<(String, String)>,
     payload: Result<Json<HelmRevisionTargetRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Operator)?;
+    ctx.policy
+        .require_any_scope(Capability::K8sWrite, WorkspaceRole::Operator)?;
     let req = map_json_rejection(payload)?;
     let target_rev = req
         .revision
@@ -679,10 +695,14 @@ pub async fn diff_helm_release(
         })?;
     let safe_ns = validate_k8s_ident(&raw_ns, "namespace")?;
     let safe_name = validate_k8s_ident(&raw_name, "release name")?;
-    let scope = load_member_rbac_scope(&state, ctx.ws.workspace_id, &ctx.auth).await?;
-    scope.check_namespace(&safe_ns)?;
     let resolved_cid =
-        check_k8s_cluster_scope(&state, ctx.ws.workspace_id, &scope, req.cluster_id).await?;
+        resolve_effective_k8s_cluster_id(&state, ctx.ws.workspace_id, req.cluster_id).await?;
+    ctx.policy.require_cluster(
+        Capability::K8sWrite,
+        resolved_cid,
+        Some(&safe_ns),
+        WorkspaceRole::Operator,
+    )?;
     let client = resolve_workspace_k8s_client_pg(&state, ctx.ws.workspace_id, resolved_cid)
         .await?
         .ok_or_else(|| {
@@ -728,23 +748,32 @@ pub async fn diff_helm_release(
     ))
 }
 
-pub(crate) fn check_helm_docs_scope(
-    scope: &MemberRbacScope,
+pub(crate) fn check_helm_docs_policy(
+    policy: &PolicyEngine,
+    resolved_cid: Option<ClusterId>,
     docs: &[ValidatedMultiManifestDoc],
-    action: &str,
 ) -> Result<(), AppError> {
     for doc in docs {
         match doc.namespace.as_deref() {
-            Some(ns) => scope.check_namespace(ns)?,
-            None if scope.allowed_namespaces.is_some() => {
-                return Err(AppError::new(
-                    ErrorCode::Forbidden,
-                    format!(
-                        "namespace-scoped members cannot {action} releases containing cluster-scoped resources"
-                    ),
-                ));
+            Some(ns) => {
+                policy.require_cluster(
+                    Capability::K8sWrite,
+                    resolved_cid,
+                    Some(ns),
+                    WorkspaceRole::Operator,
+                )?;
+                if ns.eq_ignore_ascii_case("kube-system") || doc.is_privileged_scope {
+                    policy.require_workspace_admin()?;
+                }
             }
-            None => {}
+            None => {
+                policy.require_k8s_cluster_scoped(
+                    Capability::K8sWrite,
+                    resolved_cid,
+                    WorkspaceRole::Admin,
+                )?;
+                policy.require_workspace_admin()?;
+            }
         }
     }
     Ok(())
@@ -778,7 +807,8 @@ pub async fn rollback_helm_release(
     Path((raw_ns, raw_name)): Path<(String, String)>,
     payload: Result<Json<HelmRevisionTargetRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_any_scope(Capability::K8sWrite, WorkspaceRole::Admin)?;
     let req = map_json_rejection(payload)?;
     let target_rev = req
         .revision
@@ -790,10 +820,17 @@ pub async fn rollback_helm_release(
     let safe_ns = validate_k8s_ident(&raw_ns, "namespace")?;
     let safe_name = validate_k8s_ident(&raw_name, "release name")?;
 
-    let scope = load_member_rbac_scope(&state, ctx.ws.workspace_id, &ctx.auth).await?;
-    scope.check_namespace(&safe_ns)?;
     let resolved_cid =
-        check_k8s_cluster_scope(&state, ctx.ws.workspace_id, &scope, req.cluster_id).await?;
+        resolve_effective_k8s_cluster_id(&state, ctx.ws.workspace_id, req.cluster_id).await?;
+    ctx.policy.require_cluster(
+        Capability::K8sWrite,
+        resolved_cid,
+        Some(&safe_ns),
+        WorkspaceRole::Admin,
+    )?;
+    if safe_ns.eq_ignore_ascii_case("kube-system") {
+        ctx.policy.require_workspace_admin()?;
+    }
     let cid_for_bind = resolved_cid.unwrap_or_else(|| ClusterId::from_uuid(Uuid::nil()));
     let helm_target = format!("{cid_for_bind}:{safe_ns}:{safe_name}");
 
@@ -835,7 +872,7 @@ pub async fn rollback_helm_release(
         })?;
 
     let docs = validate_helm_manifest_docs(&target.raw_manifest, &safe_ns)?;
-    check_helm_docs_scope(&scope, &docs, "rollback")?;
+    check_helm_docs_policy(&ctx.policy, resolved_cid, &docs)?;
 
     let approval_sha = canonical_payload_sha256(&json!({
         "cluster_id": resolved_cid,
@@ -1042,15 +1079,23 @@ pub async fn uninstall_helm_release(
     Path((raw_ns, raw_name)): Path<(String, String)>,
     Query(query): Query<HelmUninstallQuery>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_any_scope(Capability::K8sWrite, WorkspaceRole::Admin)?;
     let safe_ns = validate_k8s_ident(&raw_ns, "namespace")?;
     let safe_name = validate_k8s_ident(&raw_name, "release name")?;
     let keep_history = query.keep_history.unwrap_or(false);
 
-    let scope = load_member_rbac_scope(&state, ctx.ws.workspace_id, &ctx.auth).await?;
-    scope.check_namespace(&safe_ns)?;
     let resolved_cid =
-        check_k8s_cluster_scope(&state, ctx.ws.workspace_id, &scope, query.cluster_id).await?;
+        resolve_effective_k8s_cluster_id(&state, ctx.ws.workspace_id, query.cluster_id).await?;
+    ctx.policy.require_cluster(
+        Capability::K8sWrite,
+        resolved_cid,
+        Some(&safe_ns),
+        WorkspaceRole::Admin,
+    )?;
+    if safe_ns.eq_ignore_ascii_case("kube-system") {
+        ctx.policy.require_workspace_admin()?;
+    }
     let cid_for_bind = resolved_cid.unwrap_or_else(|| ClusterId::from_uuid(Uuid::nil()));
     let helm_target = format!("{cid_for_bind}:{safe_ns}:{safe_name}");
 
@@ -1082,7 +1127,7 @@ pub async fn uninstall_helm_release(
         )
     })?;
     let docs = validate_helm_manifest_docs(&latest.raw_manifest, &safe_ns)?;
-    check_helm_docs_scope(&scope, &docs, "uninstall")?;
+    check_helm_docs_policy(&ctx.policy, resolved_cid, &docs)?;
 
     let approval_sha = canonical_payload_sha256(&json!({
         "cluster_id": resolved_cid,

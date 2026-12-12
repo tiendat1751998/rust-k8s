@@ -1,20 +1,34 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import { useRoute } from 'vue-router';
+import { ROUTE_CAPABILITY_MAP, type Capability } from '@/api/iam';
 import { useAppStore } from '@/stores/appStore';
+import { useAuthStore } from '@/stores/authStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 
-const PINNED_TABS = [
-  { to: '/', label: 'Overview', icon: 'overview' },
-  { to: '/hosts', label: 'Hosts', icon: 'hosts' },
-  { to: '/workloads', label: 'Workloads', icon: 'workloads' },
-  { to: '/alerts', label: 'Alerts', icon: 'alerts' },
+interface PinnedTab {
+  to: string;
+  label: string;
+  icon: string;
+  requiredAnyCapabilities: readonly Capability[];
+}
+
+const PINNED_TABS: readonly PinnedTab[] = [
+  { to: '/', label: 'Overview', icon: 'overview', requiredAnyCapabilities: ROUTE_CAPABILITY_MAP['/'] },
+  { to: '/hosts', label: 'Hosts', icon: 'hosts', requiredAnyCapabilities: ROUTE_CAPABILITY_MAP['/hosts'] },
+  { to: '/workloads', label: 'Workloads', icon: 'workloads', requiredAnyCapabilities: ROUTE_CAPABILITY_MAP['/workloads'] },
+  { to: '/alerts', label: 'Alerts', icon: 'alerts', requiredAnyCapabilities: ROUTE_CAPABILITY_MAP['/alerts'] },
 ];
 
 const MORE_ROUTES = ['/logs', '/backups', '/automation', '/settings'];
 
 const route = useRoute();
 const app = useAppStore();
+const auth = useAuthStore();
+
+const visiblePinnedTabs = computed(() =>
+  PINNED_TABS.filter((tab) => auth.canAny(tab.requiredAnyCapabilities)),
+);
 
 const isMoreActive = computed(() =>
   MORE_ROUTES.some((p) => route.path === p || route.path.startsWith(`${p}/`)),
@@ -29,7 +43,7 @@ function isActive(path: string): boolean {
 <template>
   <nav class="mobile-bottom-bar" aria-label="Mobile Primary Navigation">
     <router-link
-      v-for="tab in PINNED_TABS"
+      v-for="tab in visiblePinnedTabs"
       :key="tab.to"
       :to="tab.to"
       class="mobile-bottom-link"

@@ -6,7 +6,7 @@ use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::response::IntoResponse;
 use chrono::{DateTime, Utc};
-use common::{ClusterId, ErrorCode, InStreamRedactor};
+use common::{Capability, ClusterId, ErrorCode, InStreamRedactor};
 use http::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -21,8 +21,8 @@ use crate::workloads::k8s_client::K8sClient;
 use crate::workloads::k8s_explorer::K8sClusterScopeQuery;
 use crate::workloads::k8s_ops::map_k8s_http_status;
 use crate::workloads::rbac_scope::{
-    RequestAuditCtx, check_k8s_cluster_scope, check_kube_system_four_eyes, load_member_rbac_scope,
-    record_workload_audit,
+    RequestAuditCtx, check_kube_system_four_eyes, record_workload_audit,
+    resolve_effective_k8s_cluster_id,
 };
 
 const MAX_REPLICAS: i64 = 500;
@@ -530,21 +530,30 @@ async fn authorize_lifecycle_mutation(
     name: &str,
     payload: Value,
 ) -> Result<(ClusterId, K8sClient), AppError> {
-    if ns.eq_ignore_ascii_case("kube-system") {
-        ctx.ws.require(WorkspaceRole::Admin)?;
+    let min_role = if ns.eq_ignore_ascii_case("kube-system") {
+        WorkspaceRole::Admin
     } else {
-        ctx.ws.require(WorkspaceRole::Operator)?;
+        WorkspaceRole::Operator
+    };
+    ctx.policy
+        .require_any_scope(Capability::K8sWrite, min_role)?;
+    if ns.eq_ignore_ascii_case("kube-system") {
+        ctx.policy.require_workspace_admin()?;
     }
-    let scope = load_member_rbac_scope(state, ctx.ws.workspace_id, &ctx.auth).await?;
-    scope.check_namespace(ns)?;
-    let resolved_cid = check_k8s_cluster_scope(state, ctx.ws.workspace_id, &scope, cluster_id)
-        .await?
-        .ok_or_else(|| {
-            AppError::new(
-                ErrorCode::NotFound,
-                "no Kubernetes cluster configured in workspace",
-            )
-        })?;
+    let resolved_cid = crate::workloads::rbac_scope::resolve_effective_k8s_cluster_id(
+        state,
+        ctx.ws.workspace_id,
+        cluster_id,
+    )
+    .await?
+    .ok_or_else(|| {
+        AppError::new(
+            ErrorCode::NotFound,
+            "no Kubernetes cluster configured in workspace",
+        )
+    })?;
+    ctx.policy
+        .require_cluster(Capability::K8sWrite, Some(resolved_cid), Some(ns), min_role)?;
     check_kube_system_four_eyes(
         state,
         ctx.ws.workspace_id,
@@ -683,21 +692,27 @@ pub async fn list_k8s_workload_revisions_handler(
     Path((raw_kind, raw_ns, raw_name)): Path<(String, String, String)>,
     query_res: Result<Query<K8sClusterScopeQuery>, QueryRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Viewer)?;
+    ctx.policy
+        .require_any_scope(Capability::K8sRead, WorkspaceRole::Viewer)?;
     let kind = K8sWorkloadKind::parse(&raw_kind)?;
     let ns = validate_k8s_ident(&raw_ns, "namespace")?;
     let name = validate_k8s_ident(&raw_name, "name")?;
     let Query(query) = query_res.map_err(map_lifecycle_query_err)?;
-    let scope = load_member_rbac_scope(&state, ctx.ws.workspace_id, &ctx.auth).await?;
-    scope.check_namespace(&ns)?;
-    let cluster_id = check_k8s_cluster_scope(&state, ctx.ws.workspace_id, &scope, query.cluster_id)
-        .await?
-        .ok_or_else(|| {
-            AppError::new(
-                ErrorCode::NotFound,
-                "no Kubernetes cluster configured in workspace",
-            )
-        })?;
+    let cluster_id =
+        resolve_effective_k8s_cluster_id(&state, ctx.ws.workspace_id, query.cluster_id)
+            .await?
+            .ok_or_else(|| {
+                AppError::new(
+                    ErrorCode::NotFound,
+                    "no Kubernetes cluster configured in workspace",
+                )
+            })?;
+    ctx.policy.require_cluster(
+        Capability::K8sRead,
+        Some(cluster_id),
+        Some(&ns),
+        WorkspaceRole::Viewer,
+    )?;
     let client = resolve_workspace_k8s_client_pg(&state, ctx.ws.workspace_id, Some(cluster_id))
         .await?
         .ok_or_else(|| {

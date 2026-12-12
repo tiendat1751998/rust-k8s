@@ -4,7 +4,7 @@ use axum::extract::rejection::QueryRejection;
 use axum::extract::{Path, Query, State};
 use axum::response::IntoResponse;
 use chrono::{DateTime, Utc};
-use common::{ClusterId, ErrorCode, InStreamRedactor};
+use common::{Capability, ClusterId, ErrorCode, InStreamRedactor};
 use http::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -14,6 +14,7 @@ use crate::approvals::{
     ACTION_HOST_DRAIN, ACTION_K8S_KUBE_SYSTEM_MUTATE, ACTION_K8S_SECRET_MUTATE,
     canonical_payload_sha256,
 };
+use crate::auth::policy::{PolicyEngine, PolicyResource};
 use crate::auth::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
@@ -26,8 +27,7 @@ use crate::workloads::k8s_secrets::{
     HELM_RELEASE_SECRET_TYPE, SA_TOKEN_SECRET_TYPE, STEP_UP_K8S_SECRET_MUTATE,
 };
 use crate::workloads::rbac_scope::{
-    RequestAuditCtx, check_k8s_cluster_scope, consume_governance_gates_in_tx,
-    load_member_rbac_scope,
+    RequestAuditCtx, consume_governance_gates_in_tx, resolve_effective_k8s_cluster_id,
 };
 
 const DEFAULT_EXPLORER_LIMIT: u16 = 100;
@@ -606,9 +606,10 @@ pub async fn list_k8s_explorer_resources(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     query_res: Result<Query<K8sExplorerResourcesQuery>, QueryRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
+    policy.require_any_scope(Capability::K8sRead, WorkspaceRole::Viewer)?;
     let Query(query) = query_res.map_err(|rej| {
         AppError::new(
             ErrorCode::InvalidInput,
@@ -635,24 +636,28 @@ pub async fn list_k8s_explorer_resources(
         _ => None,
     };
 
-    let scope = load_member_rbac_scope(&state, ws.workspace_id, &auth).await?;
-    if scope.allowed_namespaces.is_some() && kind == K8sExplorerKind::Node {
-        return Err(AppError::new(
-            ErrorCode::Forbidden,
-            "namespace-scoped members cannot list cluster-scoped Node resources",
-        ));
-    }
-    if let Some(ref ns) = ns_filter {
-        scope.check_namespace(ns)?;
-    }
     let resolved_cid =
-        check_k8s_cluster_scope(&state, ws.workspace_id, &scope, query.cluster_id).await?;
+        resolve_effective_k8s_cluster_id(&state, ws.workspace_id, query.cluster_id).await?;
     let cluster_id = resolved_cid.ok_or_else(|| {
         AppError::new(
             ErrorCode::NotFound,
             "no Kubernetes cluster configured in workspace",
         )
     })?;
+    if kind == K8sExplorerKind::Node {
+        policy.require_k8s_cluster_scoped(
+            Capability::K8sRead,
+            Some(cluster_id),
+            WorkspaceRole::Viewer,
+        )?;
+    } else {
+        policy.require_cluster(
+            Capability::K8sRead,
+            Some(cluster_id),
+            ns_filter.as_deref(),
+            WorkspaceRole::Viewer,
+        )?;
+    }
     let client = resolve_workspace_k8s_client_pg(&state, ws.workspace_id, Some(cluster_id))
         .await?
         .ok_or_else(|| {
@@ -672,26 +677,38 @@ pub async fn list_k8s_explorer_resources(
     if let Some(arr) = val.get("items").and_then(Value::as_array) {
         for raw in arr.iter().take(usize::from(limit)) {
             let dto = normalize_k8s_explorer_item(cluster_id, kind, raw);
-            if let Some(ref allowed) = scope.allowed_namespaces {
-                match kind {
-                    K8sExplorerKind::Namespace => {
-                        if !allowed.iter().any(|a| a == &dto.name) {
-                            continue;
-                        }
-                    }
-                    K8sExplorerKind::Node => continue,
-                    _ => {
-                        if !dto
-                            .namespace
-                            .as_deref()
-                            .is_some_and(|ns| allowed.iter().any(|a| a == ns))
-                        {
-                            continue;
-                        }
-                    }
+            let allowed = match kind {
+                K8sExplorerKind::Namespace => policy.allows(
+                    Capability::K8sRead,
+                    PolicyResource::Cluster {
+                        cluster_id: Some(cluster_id),
+                        namespace: Some(&dto.name),
+                    },
+                    WorkspaceRole::Viewer,
+                ),
+                K8sExplorerKind::Node => policy.allows(
+                    Capability::K8sRead,
+                    PolicyResource::K8sClusterScoped {
+                        cluster_id: Some(cluster_id),
+                    },
+                    WorkspaceRole::Viewer,
+                ),
+                _ => {
+                    let target = match dto.namespace.as_deref() {
+                        Some(ns) => PolicyResource::Cluster {
+                            cluster_id: Some(cluster_id),
+                            namespace: Some(ns),
+                        },
+                        None => PolicyResource::K8sClusterScoped {
+                            cluster_id: Some(cluster_id),
+                        },
+                    };
+                    policy.allows(Capability::K8sRead, target, WorkspaceRole::Viewer)
                 }
+            };
+            if allowed {
+                items.push(dto);
             }
-            items.push(dto);
         }
     }
 
@@ -712,9 +729,10 @@ pub async fn list_k8s_explorer_events(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     query_res: Result<Query<K8sExplorerEventsQuery>, QueryRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
+    policy.require_any_scope(Capability::K8sRead, WorkspaceRole::Viewer)?;
     let Query(query) = query_res.map_err(|rej| {
         AppError::new(
             ErrorCode::InvalidInput,
@@ -732,18 +750,20 @@ pub async fn list_k8s_explorer_events(
         None => None,
     };
 
-    let scope = load_member_rbac_scope(&state, ws.workspace_id, &auth).await?;
-    if let Some(ref ns) = ns_filter {
-        scope.check_namespace(ns)?;
-    }
     let resolved_cid =
-        check_k8s_cluster_scope(&state, ws.workspace_id, &scope, query.cluster_id).await?;
+        resolve_effective_k8s_cluster_id(&state, ws.workspace_id, query.cluster_id).await?;
     let cluster_id = resolved_cid.ok_or_else(|| {
         AppError::new(
             ErrorCode::NotFound,
             "no Kubernetes cluster configured in workspace",
         )
     })?;
+    policy.require_cluster(
+        Capability::K8sRead,
+        Some(cluster_id),
+        ns_filter.as_deref(),
+        WorkspaceRole::Viewer,
+    )?;
     let client = resolve_workspace_k8s_client_pg(&state, ws.workspace_id, Some(cluster_id))
         .await?
         .ok_or_else(|| {
@@ -763,12 +783,16 @@ pub async fn list_k8s_explorer_events(
     if let Some(arr) = val.get("items").and_then(Value::as_array) {
         for raw in arr {
             let dto = normalize_k8s_explorer_item(cluster_id, K8sExplorerKind::Event, raw);
-            if let Some(ref allowed) = scope.allowed_namespaces
-                && !dto
-                    .namespace
-                    .as_deref()
-                    .is_some_and(|ns| allowed.iter().any(|a| a == ns))
-            {
+            let target = match dto.namespace.as_deref() {
+                Some(ns) => PolicyResource::Cluster {
+                    cluster_id: Some(cluster_id),
+                    namespace: Some(ns),
+                },
+                None => PolicyResource::K8sClusterScoped {
+                    cluster_id: Some(cluster_id),
+                },
+            };
+            if !policy.allows(Capability::K8sRead, target, WorkspaceRole::Viewer) {
                 continue;
             }
             items.push(dto);
@@ -833,32 +857,40 @@ pub async fn delete_k8s_explorer_resource(
         (Some(ns.clone()), ns, is_kube_system)
     };
 
-    if elevated {
-        ctx.ws.require(WorkspaceRole::Admin)?;
+    let delete_cap = if kind == K8sExplorerKind::Secret {
+        Capability::K8sSecretsManage
     } else {
-        ctx.ws.require(WorkspaceRole::Operator)?;
-    }
-
-    let scope = load_member_rbac_scope(&state, ctx.ws.workspace_id, &ctx.auth).await?;
-    if kind.is_cluster_scoped() {
-        if scope.allowed_namespaces.is_some() {
-            return Err(AppError::new(
-                ErrorCode::Forbidden,
-                "namespace-scoped members cannot delete cluster-scoped resources",
-            ));
-        }
-    } else if let Some(ref ns) = ns_opt {
-        scope.check_namespace(ns)?;
+        Capability::K8sWrite
+    };
+    let delete_min_role = if elevated {
+        WorkspaceRole::Admin
+    } else {
+        WorkspaceRole::Operator
+    };
+    ctx.policy.require_any_scope(delete_cap, delete_min_role)?;
+    if elevated {
+        ctx.policy.require_workspace_admin()?;
     }
 
     let resolved_cid =
-        check_k8s_cluster_scope(&state, ctx.ws.workspace_id, &scope, query.cluster_id).await?;
+        resolve_effective_k8s_cluster_id(&state, ctx.ws.workspace_id, query.cluster_id).await?;
     let cluster_id = resolved_cid.ok_or_else(|| {
         AppError::new(
             ErrorCode::NotFound,
             "no Kubernetes cluster configured in workspace",
         )
     })?;
+    if kind.is_cluster_scoped() {
+        ctx.policy
+            .require_k8s_cluster_scoped(delete_cap, Some(cluster_id), delete_min_role)?;
+    } else {
+        ctx.policy.require_cluster(
+            delete_cap,
+            Some(cluster_id),
+            ns_opt.as_deref(),
+            delete_min_role,
+        )?;
+    }
     let client = resolve_workspace_k8s_client_pg(&state, ctx.ws.workspace_id, Some(cluster_id))
         .await?
         .ok_or_else(|| {
@@ -895,7 +927,13 @@ pub async fn delete_k8s_explorer_resource(
         }
         let elevated_secret = elevated || secret_type == SA_TOKEN_SECRET_TYPE;
         if elevated_secret {
-            ctx.ws.require(WorkspaceRole::Admin)?;
+            ctx.policy.require_cluster(
+                Capability::K8sSecretsManage,
+                Some(cluster_id),
+                ns_opt.as_deref(),
+                WorkspaceRole::Admin,
+            )?;
+            ctx.policy.require_workspace_admin()?;
         }
         let (step_up_act, four_eyes_act) = if elevated_secret {
             (STEP_UP_K8S_RESOURCE_DELETE, ACTION_K8S_KUBE_SYSTEM_MUTATE)
@@ -1010,7 +1048,9 @@ async fn set_k8s_node_unschedulable(
     query_res: Result<Query<K8sClusterScopeQuery>, QueryRejection>,
     unschedulable: bool,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_any_scope(Capability::K8sWrite, WorkspaceRole::Admin)?;
+    ctx.policy.require_workspace_admin()?;
     let Query(query) = query_res.map_err(|rej| {
         AppError::new(
             ErrorCode::InvalidInput,
@@ -1019,22 +1059,19 @@ async fn set_k8s_node_unschedulable(
     })?;
     let node_name = validate_k8s_ident(&raw_name, "node name")?;
 
-    let scope = load_member_rbac_scope(&state, ctx.ws.workspace_id, &ctx.auth).await?;
-    if scope.allowed_namespaces.is_some() {
-        return Err(AppError::new(
-            ErrorCode::Forbidden,
-            "namespace-scoped members cannot cordon or uncordon cluster nodes",
-        ));
-    }
-
     let resolved_cid =
-        check_k8s_cluster_scope(&state, ctx.ws.workspace_id, &scope, query.cluster_id).await?;
+        resolve_effective_k8s_cluster_id(&state, ctx.ws.workspace_id, query.cluster_id).await?;
     let cluster_id = resolved_cid.ok_or_else(|| {
         AppError::new(
             ErrorCode::NotFound,
             "no Kubernetes cluster configured in workspace",
         )
     })?;
+    ctx.policy.require_k8s_cluster_scoped(
+        Capability::K8sWrite,
+        Some(cluster_id),
+        WorkspaceRole::Admin,
+    )?;
     let client = resolve_workspace_k8s_client_pg(&state, ctx.ws.workspace_id, Some(cluster_id))
         .await?
         .ok_or_else(|| {

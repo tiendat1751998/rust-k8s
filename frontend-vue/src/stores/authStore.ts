@@ -9,6 +9,16 @@ import {
   normalizeGovernanceMode,
   type GovernanceMode,
 } from '@/api/governance';
+import {
+  evaluateAnyCapability,
+  evaluateCapability,
+  fetchMyPermissions,
+  isValidEffectivePermissionsDto,
+  type Capability,
+  type EffectivePermissionsDto,
+  type PermissionTarget,
+} from '@/api/iam';
+import { clearAllSwrCache } from '@/composables/useSwrQuery';
 
 export type WorkspaceRole = 'admin' | 'operator' | 'viewer';
 
@@ -57,6 +67,8 @@ export const useAuthStore = defineStore('auth', () => {
   const user = ref<AuthUserProfile | null>(null);
   const workspaceId = ref<string>(loadSavedWorkspaceId());
   const bootstrapped = ref<boolean>(false);
+  const permissions = ref<EffectivePermissionsDto | null>(null);
+  let permissionsController: AbortController | null = null;
 
   const isAuthenticated = computed(() => Boolean(accessToken.value));
   const activeWorkspaceSummary = computed<WorkspaceSummary | null>(() => {
@@ -73,6 +85,26 @@ export const useAuthStore = defineStore('auth', () => {
   const isOperatorOrHigher = computed(
     () => isAdmin.value || role.value === WORKSPACE_ROLE_KIND.OPERATOR,
   );
+  const isCustomPolicyOnly = computed<boolean>(() => Boolean(permissions.value?.custom_policy_only));
+  const effectivePermissions = computed<EffectivePermissionsDto>(() => {
+    const active = permissions.value;
+    if (active && (!workspaceId.value || !active.workspace_id || active.workspace_id === workspaceId.value)) {
+      return active;
+    }
+    return {
+      workspace_id: workspaceId.value,
+      user_id: user.value?.id ?? '',
+      base_role: role.value,
+      is_superadmin: Boolean(user.value?.is_superadmin),
+      custom_policy_only: false,
+      api_key_max_role: null,
+      allowed_cluster_ids: null,
+      allowed_namespaces: null,
+      assigned_roles: [],
+      grants: [],
+      effective_capabilities: [],
+    };
+  });
   const governanceMode = computed<GovernanceMode>(() => {
     if (activeWorkspaceSummary.value?.governance_mode !== undefined) {
       return normalizeGovernanceMode(activeWorkspaceSummary.value.governance_mode);
@@ -148,7 +180,13 @@ export const useAuthStore = defineStore('auth', () => {
 
   function setWorkspaceId(id: string): void {
     const normalized = id.trim();
+    const changed = normalized !== workspaceId.value;
     workspaceId.value = normalized;
+    if (changed) {
+      permissionsController?.abort();
+      permissionsController = null;
+      permissions.value = null;
+    }
     try {
       if (normalized) {
         localStorage.setItem(WORKSPACE_STORAGE_KEY, normalized);
@@ -157,6 +195,50 @@ export const useAuthStore = defineStore('auth', () => {
       }
     } catch {
       // Ignore storage persistence errors when quota/privacy blocks localStorage.
+    }
+  }
+
+  function setPermissions(next: EffectivePermissionsDto | null): void {
+    permissions.value = next;
+  }
+
+  function can(capability: Capability, target?: PermissionTarget): boolean {
+    return evaluateCapability(effectivePermissions.value, capability, target);
+  }
+
+  function canAny(capabilities: readonly Capability[], target?: PermissionTarget): boolean {
+    return evaluateAnyCapability(effectivePermissions.value, capabilities, target);
+  }
+
+  async function fetchPermissions(signal?: AbortSignal): Promise<EffectivePermissionsDto | null> {
+    if (!accessToken.value || !workspaceId.value.trim()) {
+      permissions.value = null;
+      return null;
+    }
+    const targetWorkspace = workspaceId.value.trim();
+    permissionsController?.abort();
+    const ctrl = new AbortController();
+    permissionsController = ctrl;
+    const onExternalAbort = (): void => ctrl.abort();
+    signal?.addEventListener('abort', onExternalAbort, { once: true });
+    try {
+      const res = await fetchMyPermissions(ctrl.signal);
+      if (ctrl.signal.aborted || workspaceId.value.trim() !== targetWorkspace) {
+        return null;
+      }
+      if (isValidEffectivePermissionsDto(res.data)) {
+        permissions.value = res.data;
+        return res.data;
+      }
+      return null;
+    } catch {
+      // Degrade gracefully to legacy role defaults when permissions endpoint is unavailable.
+      return null;
+    } finally {
+      signal?.removeEventListener('abort', onExternalAbort);
+      if (permissionsController === ctrl) {
+        permissionsController = null;
+      }
     }
   }
 
@@ -222,6 +304,7 @@ export const useAuthStore = defineStore('auth', () => {
       const profile = await apiClient.fetchMe();
       if (profile && typeof profile.id === 'string' && profile.id.trim().length > 0) {
         setUser(profile);
+        await fetchPermissions();
         return profile;
       }
       return null;
@@ -231,9 +314,13 @@ export const useAuthStore = defineStore('auth', () => {
   }
 
   function clearSession(): void {
+    permissionsController?.abort();
+    permissionsController = null;
     accessToken.value = null;
     user.value = null;
+    permissions.value = null;
     setWorkspaceId('');
+    clearAllSwrCache();
     bootstrapped.value = true;
   }
 
@@ -255,6 +342,7 @@ export const useAuthStore = defineStore('auth', () => {
         setAccessToken(refreshed);
         const profile = await apiClient.fetchMe();
         setUser(profile);
+        await fetchPermissions();
         bootstrapped.value = true;
         return true;
       } catch {
@@ -285,6 +373,9 @@ export const useAuthStore = defineStore('auth', () => {
     user,
     workspaceId,
     bootstrapped,
+    permissions,
+    effectivePermissions,
+    isCustomPolicyOnly,
     isAuthenticated,
     role,
     isAdmin,
@@ -300,6 +391,10 @@ export const useAuthStore = defineStore('auth', () => {
     setUser,
     setSession,
     setWorkspaceId,
+    setPermissions,
+    can,
+    canAny,
+    fetchPermissions,
     syncWorkspaceName,
     syncWorkspaceGovernance,
     refreshMe,

@@ -8,9 +8,9 @@ use axum::extract::{Path, Query, State};
 use axum::response::IntoResponse;
 use chrono::{DateTime, Utc};
 use common::{
-    AgentCommand, AgentResponse, DomainError, ErrorCode, InStreamRedactor, LogArchiveCodec,
-    LogArchiveManifestFrame, MAX_ARCHIVE_INFLATE_BYTES, NodeId, PageCursor, WorkspaceId,
-    clamp_limit, decompress_log_archive_bounded, parse_s3_uri_parts, sha256_hex,
+    AgentCommand, AgentResponse, Capability, ClusterId, DomainError, ErrorCode, InStreamRedactor,
+    LogArchiveCodec, LogArchiveManifestFrame, MAX_ARCHIVE_INFLATE_BYTES, NodeId, PageCursor,
+    WorkspaceId, clamp_limit, decompress_log_archive_bounded, parse_s3_uri_parts, sha256_hex,
     validate_archive_object_key_for_node_with_prefix,
 };
 use serde::{Deserialize, Serialize};
@@ -19,6 +19,7 @@ use sqlx::{Postgres, QueryBuilder, Row, Transaction};
 use uuid::Uuid;
 
 use crate::AppState;
+use crate::auth::policy::{PolicyEngine, PolicyResource};
 use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{AuthUser, WorkspaceContext, WorkspaceRole};
 use crate::backups::s3_auditor::verify_sha256_ct;
@@ -28,7 +29,6 @@ use crate::error::AppError;
 use crate::http::middleware::RequestId;
 use crate::http::{ok_json, paginated_json};
 use crate::logs::query::validate_time_window;
-use crate::workloads::rbac_scope::{check_docker_node_scope, resolve_allowed_docker_read_nodes};
 
 const SHIP_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_ARCHIVE_QUERY_LIMIT: u16 = 100;
@@ -134,9 +134,10 @@ pub async fn list_archives(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     query_res: Result<Query<ListLogArchivesParams>, QueryRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
+    policy.require_any_scope(Capability::LogsRead, WorkspaceRole::Viewer)?;
     let Query(params) = query_res
         .map_err(|_| AppError::new(ErrorCode::InvalidInput, "invalid log archives query params"))?;
     validate_time_window(params.since, params.until)?;
@@ -149,6 +150,11 @@ pub async fn list_archives(
         .filter(|s| !s.is_empty())
         .map(str::parse::<NodeId>)
         .transpose()?;
+    if let Some(nid) = explicit_node_id {
+        policy
+            .require_node_lookup(&state, Capability::LogsRead, nid, WorkspaceRole::Viewer)
+            .await?;
+    }
 
     let cursor = match params
         .cursor
@@ -173,11 +179,19 @@ pub async fn list_archives(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
-    let allowed_nodes =
-        resolve_allowed_docker_read_nodes(&state, ws.workspace_id, &auth, explicit_node_id).await?;
+    let allowed_nodes = policy
+        .resolve_allowed_nodes(
+            &state,
+            Capability::LogsRead,
+            WorkspaceRole::Viewer,
+            explicit_node_id,
+        )
+        .await?;
 
     let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(format!(
-        "SELECT {ARCHIVE_COLS} FROM log_archives WHERE workspace_id = "
+        "SELECT {ARCHIVE_COLS}, \
+                (SELECT n.cluster_id FROM nodes n WHERE n.id = log_archives.node_id AND n.workspace_id = log_archives.workspace_id) AS node_cluster_id \
+         FROM log_archives WHERE workspace_id = "
     ));
     qb.push_bind(ws.workspace_id.as_uuid());
 
@@ -219,17 +233,31 @@ pub async fn list_archives(
 
     let has_more = rows.len() > usize::from(limit);
     let mut items = Vec::with_capacity(rows.len().min(usize::from(limit)));
+    let mut last_cursor_row: Option<(DateTime<Utc>, Uuid)> = None;
     for row in rows.into_iter().take(usize::from(limit)) {
-        items.push(row_to_archive_dto(&row)?);
+        let dto = row_to_archive_dto(&row)?;
+        last_cursor_row = Some((dto.max_ts, dto.id));
+        let cluster_id = row
+            .try_get::<Option<Uuid>, _>("node_cluster_id")?
+            .map(ClusterId::from_uuid);
+        if policy.allows(
+            Capability::LogsRead,
+            PolicyResource::Node {
+                node_id: dto.node_id,
+                cluster_id,
+            },
+            WorkspaceRole::Viewer,
+        ) {
+            items.push(dto);
+        }
     }
     let next_cursor = if has_more {
-        items
-            .last()
-            .map(|a| {
+        last_cursor_row
+            .map(|(ts, id)| {
                 PageCursor {
-                    ts: Some(a.max_ts),
+                    ts: Some(ts),
                     sort_key: None,
-                    id: a.id,
+                    id,
                 }
                 .encode()
             })
@@ -248,13 +276,21 @@ pub async fn ship_archives(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     ClientIp(ip_addr): ClientIp,
     body_res: Result<Json<ShipLogArchivesRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Operator)?;
+    policy.require_any_scope(Capability::SysopsWrite, WorkspaceRole::Operator)?;
     let Json(req) = body_res
         .map_err(|err| AppError::new(ErrorCode::InvalidInput, format!("invalid request: {err}")))?;
-    check_docker_node_scope(&state, ws.workspace_id, &auth, req.node_id).await?;
+    policy
+        .require_node_lookup(
+            &state,
+            Capability::SysopsWrite,
+            req.node_id,
+            WorkspaceRole::Operator,
+        )
+        .await?;
     let (s3_uri, configured_bucket, configured_prefix) = resolve_log_archive_s3_pin(&state)?;
 
     let resp = state
@@ -325,10 +361,11 @@ pub async fn query_archive(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     path_res: Result<Path<Uuid>, PathRejection>,
     query_res: Result<Query<ArchiveQueryParams>, QueryRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
+    policy.require_any_scope(Capability::LogsRead, WorkspaceRole::Viewer)?;
     let Path(archive_id) =
         path_res.map_err(|_| AppError::new(ErrorCode::InvalidInput, "invalid archive id"))?;
     let Query(params) = query_res
@@ -365,12 +402,31 @@ pub async fn query_archive(
     .bind(ws.workspace_id.as_uuid())
     .bind(archive_id)
     .fetch_optional(&mut *tx)
-    .await?
-    .ok_or_else(|| AppError::new(ErrorCode::NotFound, "log archive not found"))?;
+    .await?;
     tx.commit().await?;
+    let Some(row) = row else {
+        if !policy.allows(
+            Capability::LogsRead,
+            PolicyResource::Workspace,
+            WorkspaceRole::Viewer,
+        ) {
+            return Err(AppError::new(
+                ErrorCode::Forbidden,
+                "insufficient permissions for log archive",
+            ));
+        }
+        return Err(AppError::new(ErrorCode::NotFound, "log archive not found"));
+    };
 
     let archive = row_to_archive_dto(&row)?;
-    check_docker_node_scope(&state, ws.workspace_id, &auth, archive.node_id).await?;
+    policy
+        .require_node_lookup(
+            &state,
+            Capability::LogsRead,
+            archive.node_id,
+            WorkspaceRole::Viewer,
+        )
+        .await?;
     let (_s3_uri, configured_bucket, configured_prefix) = resolve_log_archive_s3_pin(&state)?;
     if archive.bucket != configured_bucket {
         return Err(AppError::new(

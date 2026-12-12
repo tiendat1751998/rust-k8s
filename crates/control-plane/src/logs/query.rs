@@ -6,10 +6,11 @@ use axum::extract::rejection::QueryRejection;
 use axum::extract::{Query, State};
 use axum::response::IntoResponse;
 use chrono::{DateTime, Utc};
-use common::{AgentCommand, AgentResponse, ErrorCode, NodeId, clamp_limit};
+use common::{AgentCommand, AgentResponse, Capability, ErrorCode, NodeId, clamp_limit};
 use serde::Deserialize;
 
 use crate::AppState;
+use crate::auth::policy::PolicyEngine;
 use crate::auth::rbac::{AuthUser, WorkspaceContext, WorkspaceRole};
 use crate::error::AppError;
 use crate::http::middleware::RequestId;
@@ -98,15 +99,17 @@ pub async fn query_logs(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     query_res: Result<Query<LogsQueryParams>, QueryRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
+    policy.require_any_scope(Capability::LogsRead, WorkspaceRole::Viewer)?;
     let Query(params) = query_res
         .map_err(|_| AppError::new(ErrorCode::InvalidInput, "invalid log query params"))?;
     let node_id = parse_required_node_id(params.node_id.as_deref())?;
     validate_time_window(params.since, params.until)?;
     let limit = clamp_limit(params.limit)?;
-    crate::workloads::rbac_scope::check_docker_node_scope(&state, ws.workspace_id, &auth, node_id)
+    policy
+        .require_node_lookup(&state, Capability::LogsRead, node_id, WorkspaceRole::Viewer)
         .await?;
     let cmd = AgentCommand::QueryLogs {
         source: normalize_opt(params.source),
@@ -141,9 +144,10 @@ pub async fn log_histogram(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     query_res: Result<Query<LogsHistogramParams>, QueryRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
+    policy.require_any_scope(Capability::LogsRead, WorkspaceRole::Viewer)?;
     let Query(params) = query_res.map_err(|_| {
         AppError::new(
             ErrorCode::InvalidInput,
@@ -163,7 +167,8 @@ pub async fn log_histogram(
             "window_secs and bucket_secs must produce 1..=240 buckets",
         ));
     }
-    crate::workloads::rbac_scope::check_docker_node_scope(&state, ws.workspace_id, &auth, node_id)
+    policy
+        .require_node_lookup(&state, Capability::LogsRead, node_id, WorkspaceRole::Viewer)
         .await?;
 
     let cmd = AgentCommand::QueryLogHistogram {
@@ -198,13 +203,15 @@ pub async fn get_log_sources(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     query_res: Result<Query<LogsSourcesParams>, QueryRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
+    policy.require_any_scope(Capability::LogsRead, WorkspaceRole::Viewer)?;
     let Query(params) = query_res
         .map_err(|_| AppError::new(ErrorCode::InvalidInput, "invalid log sources query params"))?;
     let node_id = parse_required_node_id(params.node_id.as_deref())?;
-    crate::workloads::rbac_scope::check_docker_node_scope(&state, ws.workspace_id, &auth, node_id)
+    policy
+        .require_node_lookup(&state, Capability::LogsRead, node_id, WorkspaceRole::Viewer)
         .await?;
 
     let resp = state

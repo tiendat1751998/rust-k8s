@@ -6,8 +6,8 @@ use axum::extract::{Path, Query, State};
 use axum::response::IntoResponse;
 use chrono::{DateTime, Utc};
 use common::{
-    DomainError, ErrorCode, InStreamRedactor, PageCursor, WorkspaceId, clamp_limit, sha256_hex,
-    validate_public_ca_pem_only,
+    Capability, DomainError, ErrorCode, InStreamRedactor, PageCursor, WorkspaceId, clamp_limit,
+    sha256_hex, validate_public_ca_pem_only,
 };
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -400,7 +400,8 @@ pub async fn list_helm_repos(
     ctx: RequestAuditCtx,
     query: Result<Query<ListHelmReposQuery>, QueryRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Viewer)?;
+    ctx.policy
+        .require_workspace(Capability::K8sRead, WorkspaceRole::Viewer)?;
     let Query(q) = query.map_err(map_query_err)?;
     let limit = clamp_limit(q.limit)?;
     let cursor = match q.cursor.as_deref() {
@@ -466,7 +467,8 @@ pub async fn create_helm_repo(
     ctx: RequestAuditCtx,
     payload: Result<Json<CreateHelmRepoRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_workspace(Capability::K8sWrite, WorkspaceRole::Admin)?;
     let req = map_json_rejection(payload)?;
     let name = validate_repo_name(&req.name)?;
     let validated_url = validate_helm_repo_url(&state, &req.url)?;
@@ -541,7 +543,8 @@ pub async fn update_helm_repo(
     Path(repo_id): Path<Uuid>,
     payload: Result<Json<UpdateHelmRepoRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_workspace(Capability::K8sWrite, WorkspaceRole::Admin)?;
     let req = map_json_rejection(payload)?;
     let target_id = repo_id.to_string();
 
@@ -733,7 +736,8 @@ pub async fn delete_helm_repo(
     ctx: RequestAuditCtx,
     Path(repo_id): Path<Uuid>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_workspace(Capability::K8sWrite, WorkspaceRole::Admin)?;
     let target_id = repo_id.to_string();
     let peek = StepUpVerified::peek_with_governance(
         &state,
@@ -808,7 +812,8 @@ pub async fn sync_helm_repo(
     ctx: RequestAuditCtx,
     Path(repo_id): Path<Uuid>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Operator)?;
+    ctx.policy
+        .require_workspace(Capability::K8sWrite, WorkspaceRole::Operator)?;
     let repo = load_decrypted_helm_repo(&state, ctx.ws.workspace_id, repo_id).await?;
     match fetch_and_parse_helm_index(&state, &repo.url, &repo.auth, repo.ca_cert_pem.as_deref())
         .await
@@ -892,7 +897,8 @@ pub async fn list_helm_repo_charts(
     Path(repo_id): Path<Uuid>,
     query: Result<Query<SearchHelmChartsQuery>, QueryRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Viewer)?;
+    ctx.policy
+        .require_workspace(Capability::K8sRead, WorkspaceRole::Viewer)?;
     let Query(q) = query.map_err(map_query_err)?;
     let limit = q
         .limit
@@ -942,7 +948,8 @@ pub async fn inspect_helm_repo_chart(
     ctx: RequestAuditCtx,
     Path((repo_id, raw_chart, raw_version)): Path<(Uuid, String, String)>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Viewer)?;
+    ctx.policy
+        .require_workspace(Capability::K8sRead, WorkspaceRole::Viewer)?;
     let chart_name = validate_chart_or_version_ident(&raw_chart, "chart name")?;
     let chart_version = validate_chart_or_version_ident(&raw_version, "chart version")?;
 

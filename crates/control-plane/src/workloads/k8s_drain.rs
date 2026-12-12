@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::response::IntoResponse;
-use common::{ClusterId, ErrorCode, InStreamRedactor, UserId, WorkspaceId};
+use common::{Capability, ClusterId, ErrorCode, InStreamRedactor, UserId, WorkspaceId};
 use http::{Method, StatusCode};
 use rand::Rng as _;
 use serde::{Deserialize, Serialize};
@@ -25,8 +25,7 @@ use crate::workloads::k8s::{resolve_workspace_k8s_client_pg, validate_k8s_ident}
 use crate::workloads::k8s_client::K8sClient;
 use crate::workloads::k8s_ops::map_k8s_http_status;
 use crate::workloads::rbac_scope::{
-    RequestAuditCtx, check_k8s_cluster_scope, consume_governance_gates_in_tx,
-    load_member_rbac_scope,
+    RequestAuditCtx, consume_governance_gates_in_tx, resolve_effective_k8s_cluster_id,
 };
 
 pub const MAX_K8S_DRAIN_PODS: usize = 500;
@@ -640,7 +639,9 @@ pub async fn drain_k8s_node_handler(
     Path(raw_name): Path<String>,
     raw_body: Bytes,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_any_scope(Capability::K8sWrite, WorkspaceRole::Admin)?;
+    ctx.policy.require_workspace_admin()?;
     let node_name = validate_k8s_ident(&raw_name, "node name")?;
     let req: K8sDrainNodeRequest = if raw_body.iter().all(|b| b.is_ascii_whitespace()) {
         K8sDrainNodeRequest::default()
@@ -677,14 +678,7 @@ pub async fn drain_k8s_node_handler(
         ));
     }
 
-    let scope = load_member_rbac_scope(&state, ctx.ws.workspace_id, &ctx.auth).await?;
-    if scope.allowed_namespaces.is_some() {
-        return Err(AppError::new(
-            ErrorCode::Forbidden,
-            "namespace-scoped members cannot drain cluster nodes",
-        ));
-    }
-    let cluster_id = check_k8s_cluster_scope(&state, ctx.ws.workspace_id, &scope, req.cluster_id)
+    let cluster_id = resolve_effective_k8s_cluster_id(&state, ctx.ws.workspace_id, req.cluster_id)
         .await?
         .ok_or_else(|| {
             AppError::new(
@@ -692,6 +686,11 @@ pub async fn drain_k8s_node_handler(
                 "no Kubernetes cluster configured in workspace",
             )
         })?;
+    ctx.policy.require_k8s_cluster_scoped(
+        Capability::K8sWrite,
+        Some(cluster_id),
+        WorkspaceRole::Admin,
+    )?;
     let client = resolve_workspace_k8s_client_pg(&state, ctx.ws.workspace_id, Some(cluster_id))
         .await?
         .ok_or_else(|| {

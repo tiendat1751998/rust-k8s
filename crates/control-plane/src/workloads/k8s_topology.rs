@@ -4,19 +4,20 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use axum::extract::{Query, State};
 use axum::response::IntoResponse;
-use common::ClusterId;
+use common::{Capability, ClusterId};
 use http::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::AppState;
+use crate::auth::policy::{PolicyEngine, PolicyResource};
 use crate::auth::{AuthUser, WorkspaceContext, WorkspaceRole};
 use crate::error::AppError;
 use crate::http::middleware::RequestId;
 use crate::http::ok_json;
 use crate::workloads::k8s::{resolve_workspace_k8s_client_pg, validate_k8s_ident};
 use crate::workloads::k8s_ops::map_k8s_http_status;
-use crate::workloads::rbac_scope::{check_k8s_cluster_scope, load_member_rbac_scope};
+use crate::workloads::rbac_scope::resolve_effective_k8s_cluster_id;
 
 #[derive(Debug, Deserialize)]
 pub struct K8sTopologyQuery {
@@ -424,25 +425,27 @@ pub async fn get_k8s_topology(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Query(query): Query<K8sTopologyQuery>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
-    let scope = load_member_rbac_scope(&state, ws.workspace_id, &auth).await?;
+    policy.require_any_scope(Capability::K8sRead, WorkspaceRole::Viewer)?;
     let safe_ns = match query
         .namespace
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        Some(ns) => {
-            let valid = validate_k8s_ident(ns, "namespace")?;
-            scope.check_namespace(&valid)?;
-            Some(valid)
-        }
+        Some(ns) => Some(validate_k8s_ident(ns, "namespace")?),
         None => None,
     };
     let resolved_cid =
-        check_k8s_cluster_scope(&state, ws.workspace_id, &scope, query.cluster_id).await?;
+        resolve_effective_k8s_cluster_id(&state, ws.workspace_id, query.cluster_id).await?;
+    policy.require_cluster(
+        Capability::K8sRead,
+        resolved_cid,
+        safe_ns.as_deref(),
+        WorkspaceRole::Viewer,
+    )?;
     let Some(client) =
         resolve_workspace_k8s_client_pg(&state, ws.workspace_id, resolved_cid).await?
     else {
@@ -474,15 +477,21 @@ pub async fn get_k8s_topology(
     )?;
 
     let filter_ns = |items: Vec<Value>| -> Vec<Value> {
-        let Some(ref allowed) = scope.allowed_namespaces else {
-            return items;
-        };
         items
             .into_iter()
             .filter(|v| {
                 v.pointer("/metadata/namespace")
                     .and_then(Value::as_str)
-                    .is_some_and(|ns| allowed.iter().any(|a| a == ns))
+                    .is_some_and(|ns| {
+                        policy.allows(
+                            Capability::K8sRead,
+                            PolicyResource::Cluster {
+                                cluster_id: resolved_cid,
+                                namespace: Some(ns),
+                            },
+                            WorkspaceRole::Viewer,
+                        )
+                    })
             })
             .collect()
     };

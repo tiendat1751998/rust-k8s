@@ -324,6 +324,9 @@ pub async fn teardown_lifo(pool: PgPool, ws_ids: Vec<WorkspaceId>, user_ids: Vec
         match begin_workspace_tx(&pool, *ws_id).await {
             Ok(mut tx) => {
                 for table in [
+                    "iam_resource_grants",
+                    "iam_member_roles",
+                    "iam_roles",
                     "db_connections",
                     "deploy_releases",
                     "deploy_env_vars",
@@ -516,6 +519,35 @@ pub async fn mint_bound_step_up_token(
     action: &str,
     target_id: &str,
 ) -> String {
+    let session_id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM auth_sessions \
+         WHERE user_id = $1 AND workspace_id = $2 AND token_kind = 'refresh' AND revoked_at IS NULL \
+         ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(user_id.as_uuid())
+    .bind(workspace_id.as_uuid())
+    .fetch_optional(&state.pool)
+    .await
+    .expect("lookup active session for bound step-up token");
+    mint_bound_step_up_token_for_session(
+        state,
+        user_id,
+        workspace_id,
+        session_id.unwrap_or_else(Uuid::new_v4),
+        action,
+        target_id,
+    )
+    .await
+}
+
+pub async fn mint_bound_step_up_token_for_session(
+    state: &AppState,
+    user_id: UserId,
+    workspace_id: WorkspaceId,
+    session_id: Uuid,
+    action: &str,
+    target_id: &str,
+) -> String {
     let raw = control_plane::auth::rbac::generate_opaque_token("stp_");
     let binding_sha =
         control_plane::auth::step_up_handlers::step_up_binding_sha256(action, target_id);
@@ -527,7 +559,7 @@ pub async fn mint_bound_step_up_token(
                 kind: control_plane::EphemeralTokenKind::StepUp,
                 user_id,
                 workspace_id,
-                session_id: Uuid::new_v4(),
+                session_id,
                 metadata: json!({ "binding_sha256": binding_sha }),
             },
             std::time::Duration::from_secs(60),

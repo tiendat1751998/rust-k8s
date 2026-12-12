@@ -4,7 +4,7 @@ use axum::extract::rejection::QueryRejection;
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use common::{
-    AgentCommand, AgentResponse, DEFAULT_CONTAINER_LOG_TAIL_LINES,
+    AgentCommand, AgentResponse, Capability, DEFAULT_CONTAINER_LOG_TAIL_LINES,
     DEFAULT_CONTAINER_STOP_TIMEOUT_SECS, ErrorCode, InStreamRedactor, NodeId,
 };
 use serde::{Deserialize, Serialize};
@@ -12,6 +12,7 @@ use serde_json::json;
 
 use crate::AppState;
 use crate::approvals::ACTION_DOCKER_CONTAINER_REMOVE;
+use crate::auth::policy::PolicyEngine;
 use crate::auth::{AuthUser, WorkspaceContext, WorkspaceRole};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
@@ -20,7 +21,9 @@ use crate::http::ok_json;
 use crate::workloads::docker::{DEFAULT_RPC_TIMEOUT, DockerWorkloadsAdapter};
 use crate::workloads::docker_exec::{map_agent_err, map_command_ok, unexpected_resp_err};
 use crate::workloads::docker_resources::authorize_and_consume_destructive_gates;
-use crate::workloads::rbac_scope::{RequestAuditCtx, resolve_scoped_single_docker_node};
+use crate::workloads::rbac_scope::{
+    RequestAuditCtx, resolve_scoped_single_docker_node_with_policy,
+};
 
 const STEP_UP_DOCKER_CONTAINER_REMOVE: &str = "docker.container.remove";
 
@@ -138,7 +141,8 @@ pub async fn start_docker_container(
     Path(raw_id): Path<String>,
     query_res: Result<Query<StartContainerQuery>, QueryRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Operator)?;
+    ctx.policy
+        .require_any_scope(Capability::DockerWrite, WorkspaceRole::Operator)?;
     let Query(query) = query_res.map_err(|rej| {
         AppError::new(
             ErrorCode::InvalidInput,
@@ -152,11 +156,12 @@ pub async fn start_docker_container(
     cmd.validate()?;
 
     let adapter = DockerWorkloadsAdapter::new(state.clone());
-    let node_id = resolve_scoped_single_docker_node(
+    let node_id = resolve_scoped_single_docker_node_with_policy(
         &adapter,
         &state,
-        ctx.ws.workspace_id,
-        &ctx.auth,
+        &ctx.policy,
+        Capability::DockerWrite,
+        WorkspaceRole::Operator,
         explicit_node,
     )
     .await?;
@@ -188,7 +193,8 @@ pub async fn pause_docker_container(
     Path(raw_id): Path<String>,
     query_res: Result<Query<StartContainerQuery>, QueryRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Operator)?;
+    ctx.policy
+        .require_any_scope(Capability::DockerWrite, WorkspaceRole::Operator)?;
     let Query(query) = query_res.map_err(|rej| {
         AppError::new(
             ErrorCode::InvalidInput,
@@ -202,11 +208,12 @@ pub async fn pause_docker_container(
     cmd.validate()?;
 
     let adapter = DockerWorkloadsAdapter::new(state.clone());
-    let node_id = resolve_scoped_single_docker_node(
+    let node_id = resolve_scoped_single_docker_node_with_policy(
         &adapter,
         &state,
-        ctx.ws.workspace_id,
-        &ctx.auth,
+        &ctx.policy,
+        Capability::DockerWrite,
+        WorkspaceRole::Operator,
         explicit_node,
     )
     .await?;
@@ -241,7 +248,8 @@ pub async fn unpause_docker_container(
     Path(raw_id): Path<String>,
     query_res: Result<Query<StartContainerQuery>, QueryRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Operator)?;
+    ctx.policy
+        .require_any_scope(Capability::DockerWrite, WorkspaceRole::Operator)?;
     let Query(query) = query_res.map_err(|rej| {
         AppError::new(
             ErrorCode::InvalidInput,
@@ -255,11 +263,12 @@ pub async fn unpause_docker_container(
     cmd.validate()?;
 
     let adapter = DockerWorkloadsAdapter::new(state.clone());
-    let node_id = resolve_scoped_single_docker_node(
+    let node_id = resolve_scoped_single_docker_node_with_policy(
         &adapter,
         &state,
-        ctx.ws.workspace_id,
-        &ctx.auth,
+        &ctx.policy,
+        Capability::DockerWrite,
+        WorkspaceRole::Operator,
         explicit_node,
     )
     .await?;
@@ -293,10 +302,11 @@ pub async fn get_docker_container_stats(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Path(raw_id): Path<String>,
     query_res: Result<Query<StartContainerQuery>, QueryRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
+    policy.require_any_scope(Capability::DockerRead, WorkspaceRole::Viewer)?;
     let Query(query) = query_res.map_err(|rej| {
         AppError::new(
             ErrorCode::InvalidInput,
@@ -310,9 +320,15 @@ pub async fn get_docker_container_stats(
     cmd.validate()?;
 
     let adapter = DockerWorkloadsAdapter::new(state.clone());
-    let node_id =
-        resolve_scoped_single_docker_node(&adapter, &state, ws.workspace_id, &auth, explicit_node)
-            .await?;
+    let node_id = resolve_scoped_single_docker_node_with_policy(
+        &adapter,
+        &state,
+        &policy,
+        Capability::DockerRead,
+        WorkspaceRole::Viewer,
+        explicit_node,
+    )
+    .await?;
     let resp = state
         .tunnel_hub
         .dispatch_rpc_in_workspace(ws.workspace_id, node_id, cmd, DEFAULT_RPC_TIMEOUT)
@@ -358,7 +374,8 @@ pub async fn stop_docker_container(
     Path(raw_id): Path<String>,
     query_res: Result<Query<StopContainerQuery>, QueryRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Operator)?;
+    ctx.policy
+        .require_any_scope(Capability::DockerWrite, WorkspaceRole::Operator)?;
     let Query(query) = query_res.map_err(|rej| {
         AppError::new(
             ErrorCode::InvalidInput,
@@ -376,11 +393,12 @@ pub async fn stop_docker_container(
     cmd.validate()?;
 
     let adapter = DockerWorkloadsAdapter::new(state.clone());
-    let node_id = resolve_scoped_single_docker_node(
+    let node_id = resolve_scoped_single_docker_node_with_policy(
         &adapter,
         &state,
-        ctx.ws.workspace_id,
-        &ctx.auth,
+        &ctx.policy,
+        Capability::DockerWrite,
+        WorkspaceRole::Operator,
         explicit_node,
     )
     .await?;
@@ -419,7 +437,9 @@ pub async fn remove_docker_container(
     Path(raw_id): Path<String>,
     query_res: Result<Query<RemoveContainerQuery>, QueryRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_any_scope(Capability::DockerWrite, WorkspaceRole::Admin)?;
+    ctx.policy.require_workspace_admin()?;
     let Query(query) = query_res.map_err(|rej| {
         AppError::new(
             ErrorCode::InvalidInput,
@@ -434,11 +454,12 @@ pub async fn remove_docker_container(
     cmd.validate()?;
 
     let adapter = DockerWorkloadsAdapter::new(state.clone());
-    let node_id = resolve_scoped_single_docker_node(
+    let node_id = crate::workloads::rbac_scope::resolve_scoped_single_docker_node_with_policy(
         &adapter,
         &state,
-        ctx.ws.workspace_id,
-        &ctx.auth,
+        &ctx.policy,
+        Capability::DockerWrite,
+        WorkspaceRole::Admin,
         explicit_node,
     )
     .await?;
@@ -487,10 +508,11 @@ pub async fn get_docker_container_logs(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Path(raw_id): Path<String>,
     query_res: Result<Query<ContainerLogsQuery>, QueryRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
+    policy.require_any_scope(Capability::DockerRead, WorkspaceRole::Viewer)?;
     let Query(query) = query_res.map_err(|rej| {
         AppError::new(
             ErrorCode::InvalidInput,
@@ -506,9 +528,15 @@ pub async fn get_docker_container_logs(
     cmd.validate()?;
 
     let adapter = DockerWorkloadsAdapter::new(state.clone());
-    let node_id =
-        resolve_scoped_single_docker_node(&adapter, &state, ws.workspace_id, &auth, explicit_node)
-            .await?;
+    let node_id = resolve_scoped_single_docker_node_with_policy(
+        &adapter,
+        &state,
+        &policy,
+        Capability::DockerRead,
+        WorkspaceRole::Viewer,
+        explicit_node,
+    )
+    .await?;
     let resp = state
         .tunnel_hub
         .dispatch_rpc_in_workspace(ws.workspace_id, node_id, cmd, DEFAULT_RPC_TIMEOUT)
@@ -548,10 +576,11 @@ pub async fn stream_docker_container_logs(
     State(state): State<AppState>,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Path(raw_id): Path<String>,
     query_res: Result<Query<StreamContainerLogsQuery>, QueryRejection>,
 ) -> Result<Response, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
+    policy.require_any_scope(Capability::DockerRead, WorkspaceRole::Viewer)?;
     let Query(query) = query_res.map_err(|rej| {
         AppError::new(
             ErrorCode::InvalidInput,
@@ -568,9 +597,15 @@ pub async fn stream_docker_container_logs(
     cmd.validate()?;
 
     let adapter = DockerWorkloadsAdapter::new(state.clone());
-    let node_id =
-        resolve_scoped_single_docker_node(&adapter, &state, ws.workspace_id, &auth, explicit_node)
-            .await?;
+    let node_id = resolve_scoped_single_docker_node_with_policy(
+        &adapter,
+        &state,
+        &policy,
+        Capability::DockerRead,
+        WorkspaceRole::Viewer,
+        explicit_node,
+    )
+    .await?;
 
     crate::inventory::stream_bridge::bridge_ephemeral_command_sse(
         &state,

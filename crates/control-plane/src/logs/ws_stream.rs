@@ -9,23 +9,22 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
-use common::{AgentCommand, ErrorCode, LogBatchItem, LogStreamChunk, NodeId, WorkspaceId};
+use common::{
+    AgentCommand, Capability, ErrorCode, LogBatchItem, LogStreamChunk, NodeId, WorkspaceId,
+};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::AppState;
+use crate::auth::policy::PolicyEngine;
 use crate::auth::rbac::parse_optional_workspace_header;
 use crate::auth::{WorkspaceRole, WsScope};
 use crate::error::AppError;
 use crate::http::ws_keepalive::{WsKeepalive, WsKeepaliveAction};
 use crate::inventory::{AgentStreamHandle, StreamChunk};
-use crate::terminal_relay::{
-    WS_SUBPROTOCOL_V1, authenticate_ws_ticket_and_role_pg, extract_ws_protocol_ticket,
-    validate_ws_origin,
-};
-use crate::workloads::rbac_scope::check_docker_node_scope;
+use crate::terminal_relay::{WS_SUBPROTOCOL_V1, extract_ws_protocol_ticket, validate_ws_origin};
 
 const SUBSCRIBER_CHANNEL_CAPACITY: usize = 256;
 const WS_BATCH_INTERVAL: Duration = Duration::from_millis(100);
@@ -113,15 +112,19 @@ pub async fn logs_stream_ws(
     let ticket = extract_ws_protocol_ticket(&headers, params.ticket.as_deref())?;
 
     let workspace_id = resolve_ws_workspace(&headers, params.workspace_id.as_deref())?;
-    let (auth_user, role, _step_up, ticket_target) =
-        authenticate_ws_ticket_and_role_pg(&state, Some(ticket), WsScope::Logs, workspace_id)
-            .await?;
-    if !role.satisfies(WorkspaceRole::Viewer) {
-        return Err(AppError::new(
-            ErrorCode::Forbidden,
-            "viewer workspace role is required for log streaming",
-        ));
-    }
+    let crate::terminal_relay::AuthenticatedWsTicket {
+        auth_user,
+        target_id: ticket_target,
+        api_key_max_role,
+        ..
+    } = crate::terminal_relay::authenticate_ws_ticket_detailed_pg(
+        &state,
+        Some(ticket),
+        WsScope::Logs,
+        workspace_id,
+    )
+    .await?;
+    let policy = PolicyEngine::load(&state, workspace_id, &auth_user, api_key_max_role).await?;
 
     let node_raw = params
         .node_id
@@ -138,7 +141,9 @@ pub async fn logs_stream_ws(
             "WebSocket logs ticket is bound to a different node",
         ));
     }
-    check_docker_node_scope(&state, workspace_id, &auth_user, node_id).await?;
+    policy
+        .require_node_lookup(&state, Capability::LogsRead, node_id, WorkspaceRole::Viewer)
+        .await?;
 
     let tail_lines = params.tail_lines.unwrap_or(DEFAULT_TAIL_LINES);
     if tail_lines > MAX_TAIL_LINES {
@@ -166,10 +171,13 @@ pub async fn logs_stream_ws(
 
     let session_id = auth_user.ws_session_id();
     let shutdown = state.shutdown.child_token();
-    let (_stream_id, ws_guard) = state.active_ws.register_with_session(
+    let ws_policy_scope = crate::ws_registry::WsPolicyScope::Logs { node_id };
+    let (_stream_id, ws_guard) = state.active_ws.register_scoped(
         workspace_id,
         auth_user.user_id,
         session_id,
+        ws_policy_scope.clone(),
+        api_key_max_role,
         shutdown.clone(),
     );
     Ok(ws
@@ -184,6 +192,7 @@ pub async fn logs_stream_ws(
                 user_id: auth_user.user_id,
                 session_id,
                 host_pty_node_id: None,
+                policy_check: Some((ws_policy_scope, api_key_max_role)),
             };
             run_logs_ws(socket, stream_handle, shutdown, Some(fencing)).await;
         }))

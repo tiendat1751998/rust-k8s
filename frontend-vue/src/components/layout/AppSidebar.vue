@@ -1,33 +1,48 @@
 <script setup lang="ts">
 import { computed, nextTick, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
+import { ROUTE_CAPABILITY_MAP, type Capability } from '@/api/iam';
 import { useAuthStore } from '@/stores/authStore';
 import { useAppStore } from '@/stores/appStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import { PAGE_SELECT_UI } from '@/utils/selectUi';
 
+interface NavItem {
+  to: string;
+  label: string;
+  icon: string;
+  adminOnly?: boolean;
+  requiredAnyCapabilities?: readonly Capability[];
+}
+
 interface NavGroup {
   label: string;
-  items: { to: string; label: string; icon: string; adminOnly?: boolean }[];
+  items: NavItem[];
 }
 
 const NAV_GROUPS: NavGroup[] = [
   {
     label: 'Operations',
     items: [
-      { to: '/', label: 'Overview', icon: 'overview' },
-      { to: '/hosts', label: 'Nodes & Clusters', icon: 'hosts' },
-      { to: '/workloads', label: 'Workloads', icon: 'workloads' },
-      { to: '/logs', label: 'Log Stream', icon: 'logs' },
+      { to: '/', label: 'Overview', icon: 'overview', requiredAnyCapabilities: ROUTE_CAPABILITY_MAP['/'] },
+      { to: '/hosts', label: 'Nodes & Clusters', icon: 'hosts', requiredAnyCapabilities: ROUTE_CAPABILITY_MAP['/hosts'] },
+      { to: '/workloads', label: 'Workloads', icon: 'workloads', requiredAnyCapabilities: ROUTE_CAPABILITY_MAP['/workloads'] },
+      { to: '/logs', label: 'Log Stream', icon: 'logs', requiredAnyCapabilities: ROUTE_CAPABILITY_MAP['/logs'] },
     ],
   },
   {
     label: 'Governance & Admin',
     items: [
-      { to: '/alerts', label: 'Alerts & SLOs', icon: 'alerts' },
-      { to: '/backups', label: 'Backups', icon: 'backups' },
-      { to: '/automation', label: 'Automation', icon: 'automation' },
-      { to: '/settings', label: 'Settings', icon: 'settings', adminOnly: true },
+      { to: '/alerts', label: 'Alerts & SLOs', icon: 'alerts', requiredAnyCapabilities: ROUTE_CAPABILITY_MAP['/alerts'] },
+      { to: '/backups', label: 'Backups', icon: 'backups', requiredAnyCapabilities: ROUTE_CAPABILITY_MAP['/backups'] },
+      { to: '/automation', label: 'Automation', icon: 'automation', requiredAnyCapabilities: ROUTE_CAPABILITY_MAP['/automation'] },
+      {
+        to: '/settings',
+        label: 'Settings',
+        icon: 'settings',
+        adminOnly: true,
+        requiredAnyCapabilities: ROUTE_CAPABILITY_MAP['/settings'],
+      },
     ],
   },
 ];
@@ -53,8 +68,32 @@ const workspaceOptions = computed(() => {
   return auth.workspaceId ? [{ id: auth.workspaceId, name: auth.workspaceId }] : [];
 });
 
-function resolveLinkTarget(item: { to: string; adminOnly?: boolean }): string {
-  if (item.adminOnly && !auth.isAdmin) {
+function isItemVisible(item: NavItem): boolean {
+  if (item.to === '/settings' && !auth.isCustomPolicyOnly) {
+    // Preserve personal security settings link (?tab=security) for legacy non-admin members.
+    return true;
+  }
+  if (!item.requiredAnyCapabilities || item.requiredAnyCapabilities.length === 0) {
+    return true;
+  }
+  return auth.canAny(item.requiredAnyCapabilities);
+}
+
+const visibleNavGroups = computed<NavGroup[]>(() =>
+  NAV_GROUPS.map((group) => ({
+    label: group.label,
+    items: group.items.filter(isItemVisible),
+  })).filter((group) => group.items.length > 0),
+);
+
+const brandHomeTarget = computed<string>(() => {
+  const firstVisible = visibleNavGroups.value[0]?.items[0];
+  if (firstVisible) return resolveLinkTarget(firstVisible);
+  return auth.isCustomPolicyOnly ? '/settings?tab=security' : '/';
+});
+
+function resolveLinkTarget(item: NavItem): string {
+  if (item.adminOnly && !auth.isAdmin && !auth.canAny(item.requiredAnyCapabilities ?? [])) {
     return '/settings?tab=security';
   }
   return item.to;
@@ -110,7 +149,7 @@ async function handleLogout(): Promise<void> {
   >
     <div class="sidebar-top">
       <div class="sidebar-brand">
-        <router-link to="/" class="brand-wordmark" @click="app.closeMobileSidebar()">
+        <router-link :to="brandHomeTarget" class="brand-wordmark" @click="app.closeMobileSidebar()">
           <span
             class="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[var(--color-border-strong)] bg-[var(--surface-2)] text-[var(--color-primary)] shadow-[var(--shadow-nav-active)]"
             aria-hidden="true"
@@ -133,7 +172,7 @@ async function handleLogout(): Promise<void> {
       </div>
 
       <nav class="sidebar-nav" aria-label="Primary Navigation">
-        <div v-for="group in NAV_GROUPS" :key="group.label" class="sidebar-group">
+        <div v-for="group in visibleNavGroups" :key="group.label" class="sidebar-group">
           <div v-if="!isCollapsedView" class="sidebar-group-label">
             {{ group.label }}
           </div>

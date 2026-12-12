@@ -9,8 +9,9 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use common::{
-    AgentCommand, AgentResponse, ErrorCode, InStreamRedactor, NodeId, is_reserved_network_name,
-    is_valid_docker_name, validate_network_driver, validate_volume_driver,
+    AgentCommand, AgentResponse, Capability, ErrorCode, InStreamRedactor, NodeId,
+    is_reserved_network_name, is_valid_docker_name, validate_network_driver,
+    validate_volume_driver,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -18,7 +19,7 @@ use uuid::Uuid;
 
 use super::docker::{CreateDockerNetworkOpts, DEFAULT_RPC_TIMEOUT, DockerWorkloadsAdapter};
 use super::docker_exec::{map_agent_err, unexpected_resp_err};
-use super::rbac_scope::{RequestAuditCtx, resolve_scoped_single_docker_node};
+use super::rbac_scope::{RequestAuditCtx, resolve_scoped_single_docker_node_with_policy};
 use super::registries::decrypt_registries_outside_tx;
 use crate::AppState;
 use crate::alerts::rules::map_json_rejection;
@@ -27,6 +28,7 @@ use crate::approvals::{
     ACTION_DOCKER_VOLUME_PRUNE, ACTION_DOCKER_VOLUME_REMOVE, canonical_payload_sha256,
     consume_four_eyes_defer_audit_in_tx_with_governance,
 };
+use crate::auth::policy::PolicyEngine;
 use crate::auth::rbac::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
@@ -221,13 +223,20 @@ pub async fn list_volumes(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Query(query): Query<NodeFilterQuery>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
+    policy.require_any_scope(Capability::DockerRead, WorkspaceRole::Viewer)?;
     let adapter = DockerWorkloadsAdapter::new(state.clone());
-    let node_id =
-        resolve_scoped_single_docker_node(&adapter, &state, ws.workspace_id, &auth, query.node_id)
-            .await?;
+    let node_id = resolve_scoped_single_docker_node_with_policy(
+        &adapter,
+        &state,
+        &policy,
+        Capability::DockerRead,
+        WorkspaceRole::Viewer,
+        query.node_id,
+    )
+    .await?;
     let page = adapter.list_volumes(ws.workspace_id, node_id).await?;
     Ok(ok_json(
         &req_id,
@@ -247,7 +256,8 @@ pub async fn create_volume(
     ctx: RequestAuditCtx,
     payload: Result<Json<CreateVolumeRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Operator)?;
+    ctx.policy
+        .require_any_scope(Capability::DockerWrite, WorkspaceRole::Operator)?;
     let req = map_json_rejection(payload)?;
     let vol_name = req.name.trim().to_owned();
     if !is_valid_docker_name(&vol_name) {
@@ -261,11 +271,12 @@ pub async fn create_volume(
         .map_err(|e| AppError::new(ErrorCode::InvalidInput, e))?;
 
     let adapter = DockerWorkloadsAdapter::new(state.clone());
-    let node_id = resolve_scoped_single_docker_node(
+    let node_id = resolve_scoped_single_docker_node_with_policy(
         &adapter,
         &state,
-        ctx.ws.workspace_id,
-        &ctx.auth,
+        &ctx.policy,
+        Capability::DockerWrite,
+        WorkspaceRole::Operator,
         req.node_id,
     )
     .await?;
@@ -300,7 +311,9 @@ pub async fn remove_volume(
     Path(name): Path<String>,
     Query(query): Query<RemoveForceQuery>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_any_scope(Capability::DockerWrite, WorkspaceRole::Admin)?;
+    ctx.policy.require_workspace_admin()?;
     let vol_name = name.trim().to_owned();
     if !is_valid_docker_name(&vol_name) {
         return Err(AppError::new(
@@ -310,11 +323,12 @@ pub async fn remove_volume(
     }
 
     let adapter = DockerWorkloadsAdapter::new(state.clone());
-    let node_id = resolve_scoped_single_docker_node(
+    let node_id = crate::workloads::rbac_scope::resolve_scoped_single_docker_node_with_policy(
         &adapter,
         &state,
-        ctx.ws.workspace_id,
-        &ctx.auth,
+        &ctx.policy,
+        Capability::DockerWrite,
+        WorkspaceRole::Admin,
         query.node_id,
     )
     .await?;
@@ -361,16 +375,19 @@ pub async fn prune_volumes(
     Query(query): Query<NodeFilterQuery>,
     body: Bytes,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_any_scope(Capability::DockerWrite, WorkspaceRole::Admin)?;
+    ctx.policy.require_workspace_admin()?;
     let body_req: NodeTargetBody = parse_optional_json_body(&body)?;
     let explicit_node = body_req.node_id.or(query.node_id);
 
     let adapter = DockerWorkloadsAdapter::new(state.clone());
-    let node_id = resolve_scoped_single_docker_node(
+    let node_id = crate::workloads::rbac_scope::resolve_scoped_single_docker_node_with_policy(
         &adapter,
         &state,
-        ctx.ws.workspace_id,
-        &ctx.auth,
+        &ctx.policy,
+        Capability::DockerWrite,
+        WorkspaceRole::Admin,
         explicit_node,
     )
     .await?;
@@ -406,13 +423,20 @@ pub async fn list_networks(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Query(query): Query<NodeFilterQuery>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
+    policy.require_any_scope(Capability::DockerRead, WorkspaceRole::Viewer)?;
     let adapter = DockerWorkloadsAdapter::new(state.clone());
-    let node_id =
-        resolve_scoped_single_docker_node(&adapter, &state, ws.workspace_id, &auth, query.node_id)
-            .await?;
+    let node_id = resolve_scoped_single_docker_node_with_policy(
+        &adapter,
+        &state,
+        &policy,
+        Capability::DockerRead,
+        WorkspaceRole::Viewer,
+        query.node_id,
+    )
+    .await?;
     let page = adapter.list_networks(ws.workspace_id, node_id).await?;
     Ok(ok_json(
         &req_id,
@@ -432,7 +456,8 @@ pub async fn create_network(
     ctx: RequestAuditCtx,
     payload: Result<Json<CreateNetworkRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Operator)?;
+    ctx.policy
+        .require_any_scope(Capability::DockerWrite, WorkspaceRole::Operator)?;
     let req = map_json_rejection(payload)?;
     let net_name = req.name.trim().to_owned();
     if !is_valid_docker_name(&net_name) || is_reserved_network_name(&net_name) {
@@ -446,11 +471,12 @@ pub async fn create_network(
         .map_err(|e| AppError::new(ErrorCode::InvalidInput, e))?;
 
     let adapter = DockerWorkloadsAdapter::new(state.clone());
-    let node_id = resolve_scoped_single_docker_node(
+    let node_id = resolve_scoped_single_docker_node_with_policy(
         &adapter,
         &state,
-        ctx.ws.workspace_id,
-        &ctx.auth,
+        &ctx.policy,
+        Capability::DockerWrite,
+        WorkspaceRole::Operator,
         req.node_id,
     )
     .await?;
@@ -489,7 +515,8 @@ pub async fn remove_network(
     Path(id): Path<String>,
     Query(query): Query<NodeFilterQuery>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Operator)?;
+    ctx.policy
+        .require_any_scope(Capability::DockerWrite, WorkspaceRole::Operator)?;
     let trimmed = id.trim().to_owned();
     if trimmed.is_empty() || trimmed.len() > 128 || is_reserved_network_name(&trimmed) {
         return Err(AppError::new(
@@ -499,11 +526,12 @@ pub async fn remove_network(
     }
 
     let adapter = DockerWorkloadsAdapter::new(state.clone());
-    let node_id = resolve_scoped_single_docker_node(
+    let node_id = resolve_scoped_single_docker_node_with_policy(
         &adapter,
         &state,
-        ctx.ws.workspace_id,
-        &ctx.auth,
+        &ctx.policy,
+        Capability::DockerWrite,
+        WorkspaceRole::Operator,
         query.node_id,
     )
     .await?;
@@ -535,16 +563,19 @@ pub async fn prune_networks(
     Query(query): Query<NodeFilterQuery>,
     body: Bytes,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_any_scope(Capability::DockerWrite, WorkspaceRole::Admin)?;
+    ctx.policy.require_workspace_admin()?;
     let body_req: NodeTargetBody = parse_optional_json_body(&body)?;
     let explicit_node = body_req.node_id.or(query.node_id);
 
     let adapter = DockerWorkloadsAdapter::new(state.clone());
-    let node_id = resolve_scoped_single_docker_node(
+    let node_id = crate::workloads::rbac_scope::resolve_scoped_single_docker_node_with_policy(
         &adapter,
         &state,
-        ctx.ws.workspace_id,
-        &ctx.auth,
+        &ctx.policy,
+        Capability::DockerWrite,
+        WorkspaceRole::Admin,
         explicit_node,
     )
     .await?;
@@ -580,13 +611,20 @@ pub async fn list_images(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Query(query): Query<NodeFilterQuery>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
+    policy.require_any_scope(Capability::DockerRead, WorkspaceRole::Viewer)?;
     let adapter = DockerWorkloadsAdapter::new(state.clone());
-    let node_id =
-        resolve_scoped_single_docker_node(&adapter, &state, ws.workspace_id, &auth, query.node_id)
-            .await?;
+    let node_id = resolve_scoped_single_docker_node_with_policy(
+        &adapter,
+        &state,
+        &policy,
+        Capability::DockerRead,
+        WorkspaceRole::Viewer,
+        query.node_id,
+    )
+    .await?;
     let page = adapter.list_images(ws.workspace_id, node_id).await?;
     Ok(ok_json(
         &req_id,
@@ -606,7 +644,8 @@ pub async fn pull_image(
     ctx: RequestAuditCtx,
     payload: Result<Json<PullImageRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Operator)?;
+    ctx.policy
+        .require_any_scope(Capability::DockerWrite, WorkspaceRole::Operator)?;
     let req = map_json_rejection(payload)?;
     let image = req.image.trim().to_owned();
     if image.is_empty() || image.len() > 512 || image.chars().any(char::is_control) {
@@ -617,11 +656,12 @@ pub async fn pull_image(
     }
 
     let adapter = DockerWorkloadsAdapter::new(state.clone());
-    let node_id = resolve_scoped_single_docker_node(
+    let node_id = resolve_scoped_single_docker_node_with_policy(
         &adapter,
         &state,
-        ctx.ws.workspace_id,
-        &ctx.auth,
+        &ctx.policy,
+        Capability::DockerWrite,
+        WorkspaceRole::Operator,
         req.node_id,
     )
     .await?;
@@ -659,7 +699,8 @@ pub async fn pull_image_stream(
     ctx: RequestAuditCtx,
     payload: Result<Json<PullImageRequest>, JsonRejection>,
 ) -> Result<axum::response::Response, AppError> {
-    ctx.ws.require(WorkspaceRole::Operator)?;
+    ctx.policy
+        .require_any_scope(Capability::DockerWrite, WorkspaceRole::Operator)?;
     let req = map_json_rejection(payload)?;
     let image = req.image.trim().to_owned();
     if image.is_empty() || image.len() > 512 || image.chars().any(char::is_control) {
@@ -670,11 +711,12 @@ pub async fn pull_image_stream(
     }
 
     let adapter = DockerWorkloadsAdapter::new(state.clone());
-    let node_id = resolve_scoped_single_docker_node(
+    let node_id = resolve_scoped_single_docker_node_with_policy(
         &adapter,
         &state,
-        ctx.ws.workspace_id,
-        &ctx.auth,
+        &ctx.policy,
+        Capability::DockerWrite,
+        WorkspaceRole::Operator,
         req.node_id,
     )
     .await?;
@@ -738,7 +780,9 @@ pub async fn remove_image(
     Path(image_id): Path<String>,
     Query(query): Query<RemoveForceQuery>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_any_scope(Capability::DockerWrite, WorkspaceRole::Admin)?;
+    ctx.policy.require_workspace_admin()?;
     let img_id = image_id.trim().to_owned();
     if img_id.is_empty() || img_id.len() > 256 || img_id.chars().any(char::is_control) {
         return Err(AppError::new(
@@ -748,11 +792,12 @@ pub async fn remove_image(
     }
 
     let adapter = DockerWorkloadsAdapter::new(state.clone());
-    let node_id = resolve_scoped_single_docker_node(
+    let node_id = crate::workloads::rbac_scope::resolve_scoped_single_docker_node_with_policy(
         &adapter,
         &state,
-        ctx.ws.workspace_id,
-        &ctx.auth,
+        &ctx.policy,
+        Capability::DockerWrite,
+        WorkspaceRole::Admin,
         query.node_id,
     )
     .await?;
@@ -799,16 +844,19 @@ pub async fn prune_images(
     Query(query): Query<NodeFilterQuery>,
     body: Bytes,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_any_scope(Capability::DockerWrite, WorkspaceRole::Admin)?;
+    ctx.policy.require_workspace_admin()?;
     let body_req: PruneImagesBody = parse_optional_json_body(&body)?;
     let explicit_node = body_req.node_id.or(query.node_id);
 
     let adapter = DockerWorkloadsAdapter::new(state.clone());
-    let node_id = resolve_scoped_single_docker_node(
+    let node_id = crate::workloads::rbac_scope::resolve_scoped_single_docker_node_with_policy(
         &adapter,
         &state,
-        ctx.ws.workspace_id,
-        &ctx.auth,
+        &ctx.policy,
+        Capability::DockerWrite,
+        WorkspaceRole::Admin,
         explicit_node,
     )
     .await?;
@@ -850,10 +898,11 @@ pub async fn get_volume_usage(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Path(name): Path<String>,
     Query(query): Query<NodeFilterQuery>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
+    policy.require_any_scope(Capability::DockerRead, WorkspaceRole::Viewer)?;
     let vol_name = name.trim();
     if !is_valid_docker_name(vol_name) {
         return Err(AppError::new(
@@ -863,9 +912,15 @@ pub async fn get_volume_usage(
     }
 
     let adapter = DockerWorkloadsAdapter::new(state.clone());
-    let node_id =
-        resolve_scoped_single_docker_node(&adapter, &state, ws.workspace_id, &auth, query.node_id)
-            .await?;
+    let node_id = resolve_scoped_single_docker_node_with_policy(
+        &adapter,
+        &state,
+        &policy,
+        Capability::DockerRead,
+        WorkspaceRole::Viewer,
+        query.node_id,
+    )
+    .await?;
     let resp = state
         .tunnel_hub
         .dispatch_rpc_in_workspace(
@@ -903,10 +958,11 @@ pub async fn get_network_detail(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Path(id_or_name): Path<String>,
     Query(query): Query<NodeFilterQuery>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
+    policy.require_any_scope(Capability::DockerRead, WorkspaceRole::Viewer)?;
     let trimmed = id_or_name.trim().to_owned();
     let cmd = AgentCommand::InspectDockerNetworkDetail {
         id_or_name: trimmed,
@@ -914,9 +970,15 @@ pub async fn get_network_detail(
     cmd.validate()?;
 
     let adapter = DockerWorkloadsAdapter::new(state.clone());
-    let node_id =
-        resolve_scoped_single_docker_node(&adapter, &state, ws.workspace_id, &auth, query.node_id)
-            .await?;
+    let node_id = resolve_scoped_single_docker_node_with_policy(
+        &adapter,
+        &state,
+        &policy,
+        Capability::DockerRead,
+        WorkspaceRole::Viewer,
+        query.node_id,
+    )
+    .await?;
     let resp = state
         .tunnel_hub
         .dispatch_rpc_in_workspace(ws.workspace_id, node_id, cmd, DEFAULT_RPC_TIMEOUT)

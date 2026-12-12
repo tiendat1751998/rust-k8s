@@ -5,9 +5,12 @@ import { createMemoryHistory } from 'vue-router';
 import { nextTick } from 'vue';
 import ui from '@nuxt/ui/vue-plugin';
 import type { IncidentDto } from '@/api/alerts';
+import { canonicalJsonStringify } from '@/api/approvals';
 import { ApiError } from '@/api/client';
 import {
+  ACTION_GITOPS_DELETE_WEBHOOK,
   bindTelegramMember,
+  buildGitOpsDeleteWebhookApprovalPayload,
   buildGitopsCurlSnippet,
   buildGitopsIngestPath,
   buildGitopsIngestUrl,
@@ -315,6 +318,56 @@ describe('Stage 3 M6-C Governance API Client (m6Gov.ts)', () => {
     const bindHeaders = fetchMock.mock.calls[7]?.[1]?.headers as Headers;
     expect(bindHeaders.get('X-Approval-Request-Id')).toBe(APPROVAL_1);
     expect(bindHeaders.get('X-Step-Up-Token')).toBe('stepup-tok-tg');
+  });
+
+  it('builds canonical gitops.delete_webhook 4-Eyes payload and enforces Step-Up + X-Approval-Request-Id on deleteGitOpsWebhook', async () => {
+    expect(ACTION_GITOPS_DELETE_WEBHOOK).toBe('gitops.delete_webhook');
+    const payload = buildGitOpsDeleteWebhookApprovalPayload({
+      targetId: `  ${TARGET_PB}  `,
+      targetKind: ' playbook ',
+      webhookId: `  ${WH_1}  `,
+    });
+    expect(Object.keys(payload)).toEqual(['target_id', 'target_kind', 'webhook_id']);
+    expect(canonicalJsonStringify(payload)).toBe(
+      JSON.stringify({
+        target_id: TARGET_PB,
+        target_kind: 'playbook',
+        webhook_id: WH_1,
+      }),
+    );
+
+    const appStore = useAppStore();
+    const stepUpSpy = vi.spyOn(appStore, 'requestStepUp').mockResolvedValueOnce('stepup-tok-del-wh');
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        jsonRes(
+          {
+            error: {
+              code: 'STEP_UP_REQUIRED',
+              message: 'Fresh MFA step-up required',
+              request_id: 'r-su-del',
+            },
+          },
+          403,
+        ),
+      )
+      .mockResolvedValueOnce(
+        jsonRes({ data: { deleted: true, id: WH_1 }, meta: { request_id: 'r-del-ok' } }),
+      );
+
+    const res = await deleteGitOpsWebhook(WH_1, APPROVAL_1);
+    expect(res.data).toEqual({ deleted: true, id: WH_1 });
+    expect(stepUpSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: ACTION_GITOPS_DELETE_WEBHOOK,
+        targetId: WH_1,
+        actionSummary: `Delete GitOps webhook "${WH_1}"`,
+      }),
+    );
+    const retryHeaders = fetchMock.mock.calls[1]?.[1]?.headers as Headers;
+    expect(retryHeaders.get('X-Step-Up-Token')).toBe('stepup-tok-del-wh');
+    expect(retryHeaders.get('X-Approval-Request-Id')).toBe(APPROVAL_1);
   });
 });
 
@@ -780,6 +833,117 @@ describe('Stage 3 M6-C GitOps Webhooks & AutomationView UI v3', () => {
       }),
     );
 
+    wrapper.unmount();
+  });
+
+  it('handles Step-Up + optional 4-Eyes approval modal when DELETE /gitops/webhooks/{id} returns APPROVAL_REQUIRED', async () => {
+    const webhooks: GitopsWebhookDto[] = [
+      {
+        id: WH_1,
+        workspace_id: WS_A,
+        name: 'guarded-gitops-hook',
+        target_kind: 'playbook',
+        target_id: TARGET_PB,
+        require_approval: true,
+        is_enabled: true,
+        created_by: USER_ADMIN,
+        last_delivery_at: null,
+        last_status: null,
+        last_error: null,
+        created_at: '2026-12-03T01:00:00Z',
+        updated_at: '2026-12-03T01:00:00Z',
+      },
+    ];
+    const deleteAttempts: { stepUp: string | null; approval: string | null }[] = [];
+    const appStore = useAppStore();
+    const stepUpSpy = vi.spyOn(appStore, 'requestStepUp').mockResolvedValue('sup-del-wh-1');
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      const headers = new Headers(init?.headers);
+      if (url.includes(`/api/v1/automation/gitops/webhooks/${WH_1}`) && method === 'DELETE') {
+        const stepUp = headers.get('X-Step-Up-Token');
+        const approval = headers.get('X-Approval-Request-Id');
+        deleteAttempts.push({ stepUp, approval });
+        if (!stepUp && !approval) {
+          return jsonRes(
+            { error: { code: 'STEP_UP_REQUIRED', message: 'Step-Up required', request_id: 'r-su' } },
+            403,
+          );
+        }
+        if (!approval) {
+          return jsonRes(
+            {
+              error: {
+                code: 'APPROVAL_REQUIRED',
+                message: '4-Eyes approval X-Approval-Request-Id required for gitops.delete_webhook',
+                request_id: 'r-4e',
+              },
+            },
+            403,
+          );
+        }
+        return jsonRes({ data: { deleted: true, id: WH_1 }, meta: { request_id: 'r-ok' } });
+      }
+      if (url.includes('/api/v1/approvals') && method === 'GET') {
+        return jsonRes({ data: [], meta: { request_id: 'r-apr' } });
+      }
+      if (url.includes('/api/v1/automation/gitops/webhooks') && method === 'GET') {
+        return jsonRes({ data: webhooks, meta: { request_id: 'r-list' } });
+      }
+      return jsonRes({ data: [], meta: { request_id: 'r-x' } });
+    });
+
+    const wrapper = mount(GitOpsWebhooksTab, {
+      props: {
+        isAdmin: true,
+        isOperatorOrHigher: true,
+        workspaceId: WS_A,
+        playbooks: [],
+      },
+      global: { plugins: [ui] },
+      attachTo: document.body,
+    });
+    await flushPromises();
+
+    // First click triggers Step-Up, then hits 403 APPROVAL_REQUIRED -> opens 4-Eyes delete modal
+    await wrapper.find(`[data-testid="gitops-delete-${WH_1}"]`).trigger('click');
+    await flushPromises();
+    await nextTick();
+
+    expect(stepUpSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: ACTION_GITOPS_DELETE_WEBHOOK,
+        targetId: WH_1,
+      }),
+    );
+    expect(document.body.querySelector('[data-testid="gitops-delete-approval-modal"]')).not.toBeNull();
+
+    // Reveal helper & confirm canonical JSON payload matches Rust wire contract byte-for-byte
+    document.body.querySelector<HTMLButtonElement>('[data-testid="gitops-delete-toggle-helper"]')?.click();
+    await nextTick();
+    expect(document.body.textContent).toContain(
+      JSON.stringify({ target_id: TARGET_PB, target_kind: 'playbook', webhook_id: WH_1 }),
+    );
+
+    const approvalInput = document.body.querySelector<HTMLInputElement>(
+      '[data-testid="gitops-delete-approval-input"]',
+    )!;
+    approvalInput.value = APPROVAL_1;
+    approvalInput.dispatchEvent(new Event('input'));
+    await nextTick();
+
+    document.body
+      .querySelector<HTMLFormElement>('[data-testid="gitops-delete-form"]')
+      ?.dispatchEvent(new Event('submit', { cancelable: true }));
+    await flushPromises();
+    await nextTick();
+
+    expect(deleteAttempts.at(-1)?.approval).toBe(APPROVAL_1);
+    expect(document.body.querySelector('[data-testid="gitops-delete-approval-modal"]')).toBeNull();
+    expect(wrapper.find(`[data-testid="gitops-delete-${WH_1}"]`).exists()).toBe(false);
+    expect(wrapper.text()).toContain('Deleted GitOps webhook "guarded-gitops-hook".');
     wrapper.unmount();
   });
 });

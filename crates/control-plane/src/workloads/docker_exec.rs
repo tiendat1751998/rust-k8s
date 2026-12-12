@@ -13,13 +13,14 @@ use axum::response::Response;
 #[cfg(any(test, feature = "test-support"))]
 use axum::routing::get;
 use common::{
-    AgentCommand, AgentResponse, ContainerShellPreset, ErrorCode, NodeId, TerminalStreamFrame,
-    UserId, WorkspaceId, is_valid_container_exec_user,
+    AgentCommand, AgentResponse, Capability, ContainerShellPreset, ErrorCode, NodeId,
+    TerminalStreamFrame, UserId, WorkspaceId, is_valid_container_exec_user,
 };
 use serde::Deserialize;
 use serde_json::json;
 
 use crate::AppState;
+use crate::auth::policy::PolicyEngine;
 use crate::auth::{WorkspaceRole, WsScope};
 use crate::automation::load_effective_workspace_policy_for_state;
 use crate::error::AppError;
@@ -35,9 +36,7 @@ use crate::terminal_relay::{
 };
 
 use super::docker::{CommandOutcomeDto, DockerWorkloadsAdapter};
-use super::rbac_scope::{
-    ExecWsAudit, RequestAuditCtx, check_docker_node_scope, record_exec_ws_audit,
-};
+use super::rbac_scope::{ExecWsAudit, RequestAuditCtx, record_exec_ws_audit};
 
 pub const DEFAULT_EXEC_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
@@ -128,10 +127,12 @@ async fn exec_container_ws_with_timeout(
         step_up_verified,
         solo_admin_authorized,
         target_id: ticket_target,
+        api_key_max_role,
     } = authenticate_ws_ticket_detailed_pg(&state, Some(ticket), WsScope::Exec, workspace_id)
         .await?;
     verify_ws_ticket_target(ticket_target.as_deref(), &[container_id.trim()])?;
 
+    let policy = PolicyEngine::load(&state, workspace_id, &auth_user, api_key_max_role).await?;
     let exec_user = match query
         .user
         .as_deref()
@@ -145,21 +146,18 @@ async fn exec_container_ws_with_timeout(
                     "invalid container exec user specification",
                 ));
             }
-            if role != WorkspaceRole::Admin {
-                return Err(AppError::new(
-                    ErrorCode::Forbidden,
-                    "admin role is required when specifying container exec user",
-                ));
-            }
             Some(raw_user.to_owned())
         }
         None => None,
     };
-    if !role.satisfies(WorkspaceRole::Operator) {
-        return Err(AppError::new(
-            ErrorCode::Forbidden,
-            "operator or admin role is required for container exec",
-        ));
+    let legacy_min_role = if exec_user.is_some() {
+        WorkspaceRole::Admin
+    } else {
+        WorkspaceRole::Operator
+    };
+    policy.require_any_scope(Capability::DockerExec, legacy_min_role)?;
+    if exec_user.is_some() {
+        policy.require_workspace_admin()?;
     }
     let used_totp_step_up = require_ws_step_up_or_solo_admin(
         &state,
@@ -175,9 +173,9 @@ async fn exec_container_ws_with_timeout(
     let (idle_timeout, hard_cap) = match idle_override {
         Some(override_idle) => (override_idle, state.config.terminal.max_duration),
         None => {
-            let policy = load_effective_workspace_policy_for_state(&state, workspace_id).await?;
-            let max_dur = Duration::from_secs(policy.terminal_max_duration_secs);
-            let idle_dur = Duration::from_secs(policy.terminal_idle_timeout_secs).min(max_dur);
+            let ws_policy = load_effective_workspace_policy_for_state(&state, workspace_id).await?;
+            let max_dur = Duration::from_secs(ws_policy.terminal_max_duration_secs);
+            let idle_dur = Duration::from_secs(ws_policy.terminal_idle_timeout_secs).min(max_dur);
             (idle_dur, max_dur)
         }
     };
@@ -192,7 +190,9 @@ async fn exec_container_ws_with_timeout(
     let node_id = adapter
         .resolve_single_target(workspace_id, query.node_id)
         .await?;
-    check_docker_node_scope(&state, workspace_id, &auth_user, node_id).await?;
+    policy
+        .require_node_lookup(&state, Capability::DockerExec, node_id, legacy_min_role)
+        .await?;
     let (cols, rows) =
         TerminalStreamFrame::clamped_dims(query.cols.unwrap_or(80), query.rows.unwrap_or(24));
     let (cmd_vec, fallback_to_sh) = resolve_exec_shell_cmd(query.cmd.as_deref(), query.shell);
@@ -216,11 +216,19 @@ async fn exec_container_ws_with_timeout(
     let actor_uid = auth_user.user_id;
     let session_id = auth_user.ws_session_id();
     let target_id = format!("docker:{node_id}:{container_id_audit}");
+    let ws_policy_scope = crate::ws_registry::WsPolicyScope::DockerExec {
+        node_id,
+        require_admin: exec_user_audit.is_some(),
+    };
     let cancel = state.shutdown.child_token();
-    let (session_uuid, ws_guard) =
-        state
-            .active_ws
-            .register_with_session(workspace_id, actor_uid, session_id, cancel.clone());
+    let (session_uuid, ws_guard) = state.active_ws.register_scoped(
+        workspace_id,
+        actor_uid,
+        session_id,
+        ws_policy_scope.clone(),
+        api_key_max_role,
+        cancel.clone(),
+    );
 
     Ok(ws.on_upgrade(move |mut socket| async move {
         let _ws_guard = ws_guard;
@@ -271,6 +279,7 @@ async fn exec_container_ws_with_timeout(
                 user_id: actor_uid,
                 session_id,
                 host_pty_node_id: None,
+                policy_check: Some((ws_policy_scope, api_key_max_role)),
             },
         )
         .await;

@@ -64,50 +64,52 @@ onUnmounted(() => {
 
 <template>
   <Teleport to="body">
-    <div v-if="open" class="drawer-backdrop z-[40]" @click.self="closeDrawer">
-      <aside
-        class="drawer-panel bg-[var(--bg-elevated)]"
-        :style="{ width }"
-        role="dialog"
-        aria-modal="true"
-        :aria-labelledby="titleId"
-      >
-        <header
-          class="flex items-start justify-between gap-4 border-b border-[var(--color-border-subtle)] bg-[var(--surface-2)] px-6 py-4"
+    <Transition name="drawer-spring">
+      <div v-if="open" class="drawer-backdrop z-[40]" @click.self="closeDrawer">
+        <aside
+          class="drawer-panel bg-[var(--bg-elevated)]"
+          :style="{ width }"
+          role="dialog"
+          aria-modal="true"
+          :aria-labelledby="titleId"
         >
-          <div class="min-w-0">
-            <h2 :id="titleId" class="text-base font-semibold text-[var(--text-primary)]">
-              {{ title }}
-            </h2>
-            <p v-if="subtitle" class="mt-1 text-xs text-[var(--text-muted)]">
-              {{ subtitle }}
-            </p>
-          </div>
-          <div class="flex shrink-0 items-center gap-2">
-            <slot name="header-extra" />
-            <button
-              ref="closeBtnRef"
-              type="button"
-              class="btn btn-ghost btn-sm icon-btn w-8 h-8 max-md:h-11 max-md:w-11"
-              aria-label="Close drawer"
-              @click="closeDrawer"
-            >
-              <BaseIcon name="x" :size="16" />
-            </button>
-          </div>
-        </header>
+          <header
+            class="flex items-start justify-between gap-4 border-b border-[var(--color-border-subtle)] bg-[var(--surface-2)] px-6 py-4"
+          >
+            <div class="min-w-0">
+              <h2 :id="titleId" class="text-base font-semibold text-[var(--text-primary)]">
+                {{ title }}
+              </h2>
+              <p v-if="subtitle" class="mt-1 text-xs text-[var(--text-muted)]">
+                {{ subtitle }}
+              </p>
+            </div>
+            <div class="flex shrink-0 items-center gap-2">
+              <slot name="header-extra" />
+              <button
+                ref="closeBtnRef"
+                type="button"
+                class="btn btn-ghost btn-sm icon-btn w-8 h-8 max-md:h-11 max-md:w-11"
+                aria-label="Close drawer"
+                @click="closeDrawer"
+              >
+                <BaseIcon name="x" :size="16" />
+              </button>
+            </div>
+          </header>
 
-        <div class="min-h-0 flex-1 overflow-y-auto overscroll-contain px-6 py-4">
-          <slot />
-        </div>
+          <div class="min-h-0 flex-1 overflow-y-auto overscroll-contain px-6 py-4">
+            <slot />
+          </div>
 
-        <footer
-          v-if="$slots.footer"
-          class="flex flex-wrap items-center justify-end gap-2 border-t border-[var(--color-border-subtle)] bg-[var(--surface-2)] px-6 py-3"
-        >
-          <slot name="footer" />
-        </footer>
-      </aside>
-    </div>
+          <footer
+            v-if="$slots.footer"
+            class="flex flex-wrap items-center justify-end gap-2 border-t border-[var(--color-border-subtle)] bg-[var(--surface-2)] px-6 py-3"
+          >
+            <slot name="footer" />
+          </footer>
+        </aside>
+      </div>
+    </Transition>
   </Teleport>
 </template>

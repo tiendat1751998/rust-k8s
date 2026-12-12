@@ -109,17 +109,6 @@
   }
 }
 
-@keyframes v5-drawer-in {
-  from {
-    opacity: 0;
-    transform: translateX(18px);
-  }
-  to {
-    opacity: 1;
-    transform: translateX(0);
-  }
-}
-
 @keyframes v5-modal-in {
   from {
     opacity: 0;
@@ -131,6 +120,48 @@
   }
 }
 
+/* UI v5 Fluid Precision Route Transitions (140ms opacity + 4px translateY) */
+.route-fluid-enter-active,
+.route-fluid-leave-active {
+  transition:
+    opacity var(--duration-route) var(--ease-fluid),
+    transform var(--duration-route) var(--ease-fluid);
+}
+
+.route-fluid-enter-from {
+  opacity: 0;
+  transform: translateY(4px);
+}
+
+.route-fluid-leave-to {
+  opacity: 0;
+  transform: translateY(-2px);
+}
+
+/* UI v5 Spring Master-Detail Slide-Over Drawer Transitions (220ms spring ease) */
+.drawer-spring-enter-active,
+.drawer-spring-leave-active {
+  transition: opacity var(--duration-drawer) var(--ease-fluid);
+}
+
+.drawer-spring-enter-active .drawer-panel,
+.drawer-spring-leave-active .drawer-panel {
+  transition:
+    transform var(--duration-drawer) var(--ease-fluid),
+    opacity var(--duration-drawer) var(--ease-fluid);
+}
+
+.drawer-spring-enter-from,
+.drawer-spring-leave-to {
+  opacity: 0;
+}
+
+.drawer-spring-enter-from .drawer-panel,
+.drawer-spring-leave-to .drawer-panel {
+  opacity: 0;
+  transform: translate3d(28px, 0, 0);
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
@@ -139,5 +170,21 @@
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
+  }
+
+  .route-fluid-enter-active,
+  .route-fluid-leave-active,
+  .drawer-spring-enter-active,
+  .drawer-spring-leave-active,
+  .drawer-spring-enter-active .drawer-panel,
+  .drawer-spring-leave-active .drawer-panel {
+    transition: none !important;
+  }
+
+  .route-fluid-enter-from,
+  .route-fluid-leave-to,
+  .drawer-spring-enter-from .drawer-panel,
+  .drawer-spring-leave-to .drawer-panel {
+    transform: none !important;
   }
 }

@@ -231,6 +231,14 @@ function sparkAreaPoints(raw: number[] | undefined): string {
   overflow: visible;
 }
 
+.summary-item.is-link {
+  transition: background-color var(--duration-micro) var(--ease-fluid);
+}
+
+.summary-item.is-link:hover {
+  background-color: var(--surface-tonal-hover);
+}
+
 @media (max-width: 479.98px) {
   .summary-spark {
     width: 60px;

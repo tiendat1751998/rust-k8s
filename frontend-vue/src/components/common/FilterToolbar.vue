@@ -149,6 +149,18 @@ defineExpose({ flushSearch });
 
 .search-input {
   padding-left: 32px;
+  background-color: var(--bg-surface);
+  border-color: var(--border-whisper);
+  transition: background-color var(--duration-micro) var(--ease-fluid), border-color var(--duration-micro) var(--ease-fluid), box-shadow var(--duration-micro) var(--ease-fluid);
+}
+
+.search-input:hover:not(:disabled):not(:focus) {
+  background-color: var(--bg-field);
+  border-color: var(--border-interactive-hover);
+}
+
+.search-input:focus {
+  background-color: var(--bg-field);
 }
 
 @media (max-width: 767.98px) {

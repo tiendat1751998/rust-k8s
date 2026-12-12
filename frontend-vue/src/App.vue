@@ -10,8 +10,6 @@ const isPublicLayout = computed(() => Boolean(route.meta.public));
 <template>
   <UApp :toaster="{ position: 'bottom-right' }">
     <router-view v-if="isPublicLayout" />
-    <AppShell v-else>
-      <router-view />
-    </AppShell>
+    <AppShell v-else />
   </UApp>
 </template>

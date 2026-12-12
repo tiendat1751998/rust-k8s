@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, watch } from 'vue';
-import { useRoute } from 'vue-router';
+import { RouterView, useRoute } from 'vue-router';
 import { apiClient } from '@/api/client';
 import { isSoloDirectConfirmationToken } from '@/api/governance';
 import { useAppStore } from '@/stores/appStore';
@@ -74,7 +74,11 @@ onUnmounted(() => {
 
       <main class="app-content" :class="contentClass">
         <slot>
-          <router-view />
+          <RouterView v-slot="{ Component, route: viewRoute }">
+            <Transition name="route-fluid" mode="out-in">
+              <component :is="Component" v-if="Component" :key="viewRoute.path" />
+            </Transition>
+          </RouterView>
         </slot>
       </main>
 

@@ -42,11 +42,14 @@
 
   /* Hairline & Interactive Borders */
   --color-border-subtle: rgba(148, 163, 184, 0.14);
+  --border-subtle: var(--color-border-subtle);
+  --border-whisper: rgba(148, 163, 184, 0.08);
   --color-border-row: rgba(148, 163, 184, 0.09);
   --color-border-strong: rgba(148, 163, 184, 0.24);
   --border-interactive: rgba(148, 163, 184, 0.22);
   --border-interactive-hover: rgba(56, 189, 248, 0.45);
   --border-glow-sky: rgba(56, 189, 248, 0.36);
+  --surface-tonal-hover: rgba(56, 189, 248, 0.06);
 
   /* Brand & Ocean-Blue Primary CTA (0% purple/violet/indigo; #ffffff on #0369a1->#075985 >= 5.93:1 AA, hover #0277b5->#0369a1 >= 4.91:1 AA) */
   --color-primary: #38bdf8;
@@ -162,13 +165,21 @@
   --bg-hostmap-offline: rgba(148, 163, 184, 0.07);
   --border-hostmap-offline: rgba(148, 163, 184, 0.20);
 
-  /* Elevation Shadows */
+  /* Elevation Shadows & Fluid Precision Motion Tokens */
   --shadow-xs: 0 1px 2px rgba(2, 6, 16, 0.45);
   --shadow-workspace: 0 0 0 1px rgba(56, 189, 248, 0.06), 0 20px 52px -12px rgba(2, 6, 16, 0.78);
   --shadow-card-specular: inset 0 1px 0 rgba(148, 163, 184, 0.09), 0 1px 3px rgba(2, 6, 16, 0.42);
+  --shadow-tonal-card: 0 1px 2px rgba(2, 6, 16, 0.34), inset 0 1px 0 rgba(148, 163, 184, 0.07);
+  --shadow-tonal-hover: 0 8px 22px -6px rgba(2, 6, 16, 0.56), inset 0 1px 0 rgba(56, 189, 248, 0.12);
   --shadow-elevated: 0 16px 40px rgba(2, 6, 16, 0.68), inset 0 1px 0 rgba(148, 163, 184, 0.10);
   --shadow-drawer: inset 0 1px 0 rgba(148, 163, 184, 0.12), 0 24px 64px rgba(2, 6, 16, 0.80);
   --shadow-nav-active: inset 0 1px 0 rgba(56, 189, 248, 0.14), 0 1px 3px rgba(2, 6, 16, 0.40);
+
+  --ease-fluid: cubic-bezier(0.22, 1, 0.36, 1);
+  --duration-micro: 140ms;
+  --duration-route: 140ms;
+  --duration-tab-glide: 180ms;
+  --duration-drawer: 220ms;
 
   /* Typography Families & Scale */
   --font-sans: 'Inter Variable', 'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
@@ -332,11 +343,14 @@
 
   /* Hairline & Interactive Borders */
   --color-border-subtle: rgba(15, 23, 42, 0.10);
+  --border-subtle: var(--color-border-subtle);
+  --border-whisper: rgba(15, 23, 42, 0.06);
   --color-border-row: rgba(15, 23, 42, 0.07);
   --color-border-strong: rgba(15, 23, 42, 0.18);
   --border-interactive: #cbd5e1;
   --border-interactive-hover: #0284c7;
   --border-glow-sky: rgba(2, 132, 199, 0.30);
+  --surface-tonal-hover: rgba(2, 132, 199, 0.045);
 
   /* Brand & Ocean-Blue Primary CTA (WCAG 2.2 AA; #ffffff on #0369a1->#075985 >= 5.93:1 AA, hover >= 7.56:1 AA; 0% purple/indigo) */
   --color-primary: #0369a1;
@@ -455,6 +469,8 @@
   --shadow-xs: 0 1px 2px rgba(15, 23, 42, 0.06);
   --shadow-workspace: 0 1px 3px rgba(15, 23, 42, 0.06), 0 14px 36px -12px rgba(15, 23, 42, 0.10);
   --shadow-card-specular: inset 0 1px 0 rgba(255, 255, 255, 0.94), 0 1px 2px rgba(15, 23, 42, 0.05);
+  --shadow-tonal-card: 0 1px 2px rgba(15, 23, 42, 0.045), 0 0 0 1px rgba(15, 23, 42, 0.045);
+  --shadow-tonal-hover: 0 8px 22px -6px rgba(15, 23, 42, 0.10), 0 1px 3px rgba(15, 23, 42, 0.05);
   --shadow-elevated: 0 16px 38px rgba(15, 23, 42, 0.12), 0 2px 6px rgba(15, 23, 42, 0.05);
   --shadow-drawer: 0 22px 54px rgba(15, 23, 42, 0.16), 0 2px 8px rgba(15, 23, 42, 0.06);
   --shadow-nav-active: 0 1px 2px rgba(2, 132, 199, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.72);

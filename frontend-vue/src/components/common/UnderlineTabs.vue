@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, ref, watch, type ComponentPublicInstance } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import BaseIcon from './BaseIcon.vue';
 
@@ -32,6 +32,11 @@ const router = useRouter();
 const tablistRef = ref<HTMLElement | null>(null);
 const canScrollLeft = ref(false);
 const canScrollRight = ref(false);
+const gliderX = ref(0);
+const gliderWidth = ref(0);
+const gliderReady = ref(false);
+const gliderAnimated = ref(false);
+const tabButtonRefs = new Map<string, HTMLButtonElement>();
 let resizeObserver: ResizeObserver | null = null;
 
 const activeTab = computed(() => {
@@ -47,6 +52,55 @@ const activeTab = computed(() => {
   return props.tabs[0]?.id ?? '';
 });
 
+const gliderStyle = computed(() => ({
+  transform: `translate3d(${gliderX.value}px, 0px, 0px)`,
+  width: `${gliderWidth.value}px`,
+}));
+
+function setTabButtonRef(tabId: string, el: Element | ComponentPublicInstance | null): void {
+  if (el instanceof HTMLButtonElement) {
+    tabButtonRefs.set(tabId, el);
+  } else {
+    tabButtonRefs.delete(tabId);
+  }
+}
+
+function updateGlider(allowAnimation: boolean): void {
+  const listEl = tablistRef.value;
+  const activeBtn = tabButtonRefs.get(activeTab.value);
+  if (!listEl || !activeBtn) {
+    gliderReady.value = false;
+    gliderWidth.value = 0;
+    return;
+  }
+
+  let nextX = 0;
+  let nextW = 0;
+  if (activeBtn.offsetWidth > 0) {
+    nextX = activeBtn.offsetLeft;
+    nextW = activeBtn.offsetWidth;
+  } else {
+    const btnRect = activeBtn.getBoundingClientRect();
+    const listRect = listEl.getBoundingClientRect();
+    if (btnRect.width > 0) {
+      nextX = Math.max(0, Math.round(btnRect.left - listRect.left + listEl.scrollLeft));
+      nextW = Math.round(btnRect.width);
+    }
+  }
+
+  if (nextW <= 0) {
+    gliderReady.value = false;
+    gliderWidth.value = 0;
+    return;
+  }
+
+  const wasReady = gliderReady.value;
+  gliderAnimated.value = allowAnimation && wasReady;
+  gliderX.value = nextX;
+  gliderWidth.value = nextW;
+  gliderReady.value = true;
+}
+
 function updateOverflowState(): void {
   const el = tablistRef.value;
   if (!el) {
@@ -59,6 +113,11 @@ function updateOverflowState(): void {
   canScrollRight.value = hasOverflow && el.scrollLeft + el.clientWidth < el.scrollWidth - 2;
 }
 
+function handleTablistScroll(): void {
+  updateOverflowState();
+  updateGlider(false);
+}
+
 function scrollTabs(direction: -1 | 1): void {
   const el = tablistRef.value;
   if (!el) return;
@@ -69,6 +128,7 @@ function scrollTabs(direction: -1 | 1): void {
     el.scrollLeft += direction * step;
   }
   updateOverflowState();
+  updateGlider(false);
 }
 
 watch(
@@ -87,15 +147,23 @@ watch(
   async () => {
     await nextTick();
     updateOverflowState();
+    updateGlider(false);
   },
 );
 
+watch(activeTab, async () => {
+  await nextTick();
+  updateGlider(true);
+});
+
 onMounted(() => {
   updateOverflowState();
+  updateGlider(false);
   const el = tablistRef.value;
   if (el && typeof ResizeObserver !== 'undefined') {
     resizeObserver = new ResizeObserver(() => {
       updateOverflowState();
+      updateGlider(false);
     });
     resizeObserver.observe(el);
   }
@@ -104,6 +172,7 @@ onMounted(() => {
 onUnmounted(() => {
   resizeObserver?.disconnect();
   resizeObserver = null;
+  tabButtonRefs.clear();
 });
 
 async function selectTab(tabId: string): Promise<void> {
@@ -113,6 +182,8 @@ async function selectTab(tabId: string): Promise<void> {
       query: { ...route.query, [props.queryParam]: tabId },
     });
   }
+  await nextTick();
+  updateGlider(true);
 }
 
 function onKeydown(event: KeyboardEvent, currentIdx: number): void {
@@ -122,6 +193,7 @@ function onKeydown(event: KeyboardEvent, currentIdx: number): void {
   const nextIdx = (currentIdx + delta + props.tabs.length) % props.tabs.length;
   const nextTab = props.tabs[nextIdx];
   if (nextTab) {
+    tabButtonRefs.get(nextTab.id)?.focus();
     void selectTab(nextTab.id);
   }
 }
@@ -143,13 +215,15 @@ function onKeydown(event: KeyboardEvent, currentIdx: number): void {
     <div
       ref="tablistRef"
       class="underline-tabs"
+      :class="{ 'has-glider': gliderReady }"
       role="tablist"
       aria-label="Section Tabs"
-      @scroll="updateOverflowState"
+      @scroll="handleTablistScroll"
     >
       <button
         v-for="(tab, idx) in tabs"
         :key="tab.id"
+        :ref="(el) => setTabButtonRef(tab.id, el)"
         type="button"
         role="tab"
         class="underline-tab"
@@ -166,6 +240,13 @@ function onKeydown(event: KeyboardEvent, currentIdx: number): void {
           ({{ tab.count }})
         </span>
       </button>
+      <span
+        aria-hidden="true"
+        class="underline-tabs-glider"
+        :class="{ 'is-ready': gliderReady, 'is-instant': !gliderAnimated }"
+        data-testid="underline-tabs-glider"
+        :style="gliderStyle"
+      />
     </div>
 
     <button
@@ -180,3 +261,43 @@ function onKeydown(event: KeyboardEvent, currentIdx: number): void {
     </button>
   </div>
 </template>
+
+<style scoped>
+.underline-tabs {
+  position: relative;
+}
+
+.underline-tabs.has-glider .underline-tab[aria-selected="true"] {
+  border-bottom-color: transparent;
+}
+
+.underline-tabs-glider {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  height: 2px;
+  border-radius: 999px;
+  background-color: var(--color-primary);
+  pointer-events: none;
+  opacity: 0;
+  will-change: transform, width;
+  transition:
+    transform var(--duration-tab-glide) var(--ease-fluid),
+    width var(--duration-tab-glide) var(--ease-fluid),
+    opacity var(--duration-micro) ease;
+}
+
+.underline-tabs-glider.is-ready {
+  opacity: 1;
+}
+
+.underline-tabs-glider.is-instant {
+  transition: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .underline-tabs-glider {
+    transition: none;
+  }
+}
+</style>

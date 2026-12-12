@@ -16,6 +16,7 @@ import {
 } from '@/composables/useLogStream';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import PageHeader from '@/components/common/PageHeader.vue';
+import FacetFilterRail, { FACET_TONE, type FacetGroup } from '@/components/common/FacetFilterRail.vue';
 import VirtualWindow from '@/components/logs/VirtualWindow.vue';
 import LogStreamToolbar, {
   type LogLevelFilter,
@@ -26,7 +27,28 @@ import LogVolumeHistogram from '@/components/logs/LogVolumeHistogram.vue';
 import LogContextDrawer from '@/components/logs/LogContextDrawer.vue';
 import LogArchivesTab from '@/components/logs/LogArchivesTab.vue';
 import TraceWaterfallTab from '@/components/logs/TraceWaterfallTab.vue';
-import { isAbortError } from '@/utils/format';
+import { isAbortError, runtimeLabel } from '@/utils/format';
+
+const LOG_FACET_GROUP = {
+  LEVEL: 'level',
+  SOURCE: 'source',
+  RUNTIME: 'runtime',
+} as const;
+
+const LOG_SEVERITY = {
+  ERROR: 'ERROR',
+  WARN: 'WARN',
+  INFO: 'INFO',
+  DEBUG: 'DEBUG',
+} as const;
+
+function normalizeLogSeverity(raw: string): string {
+  const up = raw.trim().toUpperCase();
+  if (up === 'ERROR' || up === 'ERR' || up === 'FATAL') return LOG_SEVERITY.ERROR;
+  if (up === 'WARN' || up === 'WARNING') return LOG_SEVERITY.WARN;
+  if (up === 'DEBUG' || up === 'TRACE') return LOG_SEVERITY.DEBUG;
+  return LOG_SEVERITY.INFO;
+}
 
 type LogsWorkbenchTab = 'stream' | 'archives' | 'traces';
 
@@ -71,6 +93,11 @@ const selectedSource = ref<string>(
       : 'all',
 );
 const selectedLevel = ref<LogLevelFilter>('ALL');
+const facetSelection = ref<Record<string, string[]>>({
+  [LOG_FACET_GROUP.LEVEL]: [],
+  [LOG_FACET_GROUP.SOURCE]: selectedSource.value !== 'all' ? [selectedSource.value] : [],
+  [LOG_FACET_GROUP.RUNTIME]: [],
+});
 const searchQuery = ref<string>(
   typeof route.query.search === 'string' ? route.query.search : '',
 );
@@ -114,24 +141,177 @@ const discoveredSources = computed(() => {
   return Array.from(set).sort();
 });
 
+const hostRuntimeByNode = computed<Map<string, string>>(() => {
+  const map = new Map<string, string>();
+  for (const h of hosts.value) {
+    map.set(h.hostname, h.runtime_kind);
+    map.set(h.id, h.runtime_kind);
+  }
+  return map;
+});
+
+const selectedFacetLevels = computed<string[]>(() => facetSelection.value[LOG_FACET_GROUP.LEVEL] ?? []);
+const selectedFacetSources = computed<string[]>(() => facetSelection.value[LOG_FACET_GROUP.SOURCE] ?? []);
+const selectedFacetRuntimes = computed<string[]>(() => facetSelection.value[LOG_FACET_GROUP.RUNTIME] ?? []);
+
+function matchesLogSearch(item: IndexedLogEntry, q: string): boolean {
+  if (!q) return true;
+  return (
+    item.line.toLowerCase().includes(q) ||
+    item.source.toLowerCase().includes(q) ||
+    item.node.toLowerCase().includes(q)
+  );
+}
+
 const filteredEntries = computed(() => {
-  const lvl = selectedLevel.value;
+  const levels = selectedFacetLevels.value;
+  const sources = selectedFacetSources.value;
+  const runtimes = selectedFacetRuntimes.value;
   const q = searchQuery.value.trim().toLowerCase();
-  const src = selectedSource.value;
   return stream.entries.value.filter((item) => {
-    if (lvl !== 'ALL' && item.level.toUpperCase() !== lvl) return false;
-    if (src !== 'all' && item.source !== src) return false;
-    if (
-      q &&
-      !item.line.toLowerCase().includes(q) &&
-      !item.source.toLowerCase().includes(q) &&
-      !item.node.toLowerCase().includes(q)
-    ) {
-      return false;
+    if (levels.length > 0 && !levels.includes(normalizeLogSeverity(item.level))) return false;
+    if (sources.length > 0 && !sources.includes(item.source)) return false;
+    if (runtimes.length > 0) {
+      const rt = hostRuntimeByNode.value.get(item.node);
+      if (!rt || !runtimes.includes(rt)) return false;
+    }
+    return matchesLogSearch(item, q);
+  });
+});
+
+const logFacetGroups = computed<FacetGroup[]>(() => {
+  const q = searchQuery.value.trim().toLowerCase();
+  const levels = selectedFacetLevels.value;
+  const sources = selectedFacetSources.value;
+  const runtimes = selectedFacetRuntimes.value;
+  const searchMatched = stream.entries.value.filter((item) => matchesLogSearch(item, q));
+
+  const forLevelCounts = searchMatched.filter((item) => {
+    if (sources.length > 0 && !sources.includes(item.source)) return false;
+    if (runtimes.length > 0) {
+      const rt = hostRuntimeByNode.value.get(item.node);
+      if (!rt || !runtimes.includes(rt)) return false;
     }
     return true;
   });
+
+  const forSourceCounts = searchMatched.filter((item) => {
+    if (levels.length > 0 && !levels.includes(normalizeLogSeverity(item.level))) return false;
+    if (runtimes.length > 0) {
+      const rt = hostRuntimeByNode.value.get(item.node);
+      if (!rt || !runtimes.includes(rt)) return false;
+    }
+    return true;
+  });
+
+  const sourceCounts = new Map<string, number>();
+  for (const src of logSources.value) sourceCounts.set(src.path, 0);
+  for (const src of sources) {
+    if (!sourceCounts.has(src)) sourceCounts.set(src, 0);
+  }
+  for (const item of forSourceCounts) {
+    if (item.source) sourceCounts.set(item.source, (sourceCounts.get(item.source) ?? 0) + 1);
+  }
+  const sourceOptions = Array.from(sourceCounts.entries())
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .slice(0, 12)
+    .map(([value, count]) => ({ value, label: value, count, tone: FACET_TONE.TEAL }));
+
+  const groups: FacetGroup[] = [
+    {
+      id: LOG_FACET_GROUP.LEVEL,
+      label: 'Level / Severity',
+      multiple: true,
+      options: [
+        {
+          value: LOG_SEVERITY.ERROR,
+          label: 'Error',
+          tone: FACET_TONE.ROSE,
+          count: forLevelCounts.filter((i) => normalizeLogSeverity(i.level) === LOG_SEVERITY.ERROR).length,
+        },
+        {
+          value: LOG_SEVERITY.WARN,
+          label: 'Warn',
+          tone: FACET_TONE.AMBER,
+          count: forLevelCounts.filter((i) => normalizeLogSeverity(i.level) === LOG_SEVERITY.WARN).length,
+        },
+        {
+          value: LOG_SEVERITY.INFO,
+          label: 'Info',
+          tone: FACET_TONE.SKY,
+          count: forLevelCounts.filter((i) => normalizeLogSeverity(i.level) === LOG_SEVERITY.INFO).length,
+        },
+        {
+          value: LOG_SEVERITY.DEBUG,
+          label: 'Debug',
+          tone: FACET_TONE.NEUTRAL,
+          count: forLevelCounts.filter((i) => normalizeLogSeverity(i.level) === LOG_SEVERITY.DEBUG).length,
+        },
+      ],
+    },
+    {
+      id: LOG_FACET_GROUP.SOURCE,
+      label: 'Source',
+      multiple: true,
+      options: sourceOptions,
+    },
+  ];
+
+  const distinctRuntimes = Array.from(new Set(hosts.value.map((h) => h.runtime_kind))).sort();
+  if (distinctRuntimes.length > 0) {
+    const forRuntimeCounts = searchMatched.filter((item) => {
+      if (levels.length > 0 && !levels.includes(normalizeLogSeverity(item.level))) return false;
+      if (sources.length > 0 && !sources.includes(item.source)) return false;
+      return true;
+    });
+    groups.push({
+      id: LOG_FACET_GROUP.RUNTIME,
+      label: 'Runtime',
+      multiple: true,
+      options: distinctRuntimes.map((rt) => ({
+        value: rt,
+        label: runtimeLabel(rt),
+        tone: FACET_TONE.SKY,
+        count: forRuntimeCounts.filter((i) => hostRuntimeByNode.value.get(i.node) === rt).length,
+      })),
+    });
+  }
+
+  return groups;
 });
+
+function handleToolbarLevelChange(next: LogLevelFilter): void {
+  selectedLevel.value = next;
+  facetSelection.value = {
+    ...facetSelection.value,
+    [LOG_FACET_GROUP.LEVEL]: next === 'ALL' ? [] : [next],
+  };
+}
+
+function handleFacetChange(next: Record<string, string[]>): void {
+  facetSelection.value = next;
+  const levels = next[LOG_FACET_GROUP.LEVEL] ?? [];
+  if (
+    levels.length === 1 &&
+    (levels[0] === LOG_SEVERITY.ERROR || levels[0] === LOG_SEVERITY.WARN || levels[0] === LOG_SEVERITY.INFO)
+  ) {
+    selectedLevel.value = levels[0];
+  } else {
+    selectedLevel.value = 'ALL';
+  }
+  const sources = next[LOG_FACET_GROUP.SOURCE] ?? [];
+  selectedSource.value = sources.length === 1 ? sources[0] : 'all';
+}
+
+function handleFacetClear(): void {
+  selectedLevel.value = 'ALL';
+  selectedSource.value = 'all';
+  facetSelection.value = {
+    [LOG_FACET_GROUP.LEVEL]: [],
+    [LOG_FACET_GROUP.SOURCE]: [],
+    [LOG_FACET_GROUP.RUNTIME]: [],
+  };
+}
 
 const surroundingEntries = computed(() => {
   if (!inspectedEntry.value) return [];
@@ -283,6 +463,10 @@ function switchToHistory(): void {
 
 function handleFilterSource(source: string): void {
   selectedSource.value = source;
+  facetSelection.value = {
+    ...facetSelection.value,
+    [LOG_FACET_GROUP.SOURCE]: source === 'all' ? [] : [source],
+  };
 }
 
 function applyCustomRange(): void {
@@ -405,6 +589,12 @@ watch(
     logSources.value = [];
     selectedNodeId.value = 'all';
     selectedSource.value = 'all';
+    selectedLevel.value = 'ALL';
+    facetSelection.value = {
+      [LOG_FACET_GROUP.LEVEL]: [],
+      [LOG_FACET_GROUP.SOURCE]: [],
+      [LOG_FACET_GROUP.RUNTIME]: [],
+    };
     inspectedEntry.value = null;
     timePreset.value = 'ring';
     includeRotated.value = false;
@@ -459,8 +649,8 @@ onUnmounted(() => {
       <LogStreamToolbar
         v-model:mode="mode"
         v-model:node-id="selectedNodeId"
-        v-model:source="selectedSource"
-        v-model:level="selectedLevel"
+        :source="selectedSource"
+        :level="selectedLevel"
         v-model:search="searchQuery"
         v-model:wrap-lines="wrapLines"
         v-model:show-histogram="showHistogram"
@@ -474,6 +664,8 @@ onUnmounted(() => {
         :hosts="hosts"
         :sources="discoveredSources"
         :log-sources="logSources"
+        @update:source="handleFilterSource"
+        @update:level="handleToolbarLevelChange"
         @apply-range="applyCustomRange"
         @toggle-pause="stream.toggleTailPaused()"
         @clear="stream.clearBuffer()"
@@ -530,17 +722,29 @@ onUnmounted(() => {
         :node-selected="selectedNodeId !== 'all'"
       />
 
-      <VirtualWindow
-        :items="filteredEntries"
-        :wrap-lines="wrapLines"
-        :auto-scroll-paused="stream.isAutoScrollPaused.value"
-        :pending-count="stream.pendingWhilePaused.value"
-        :empty-message="emptyMessage"
-        @select-line="inspectedEntry = $event"
-        @filter-source="handleFilterSource"
-        @hover-pause="stream.setHoverPaused($event)"
-        @resume-scroll="stream.resumeAutoScroll()"
-      />
+      <div class="logs-stream-split">
+        <FacetFilterRail
+          class="logs-facet-rail"
+          :groups="logFacetGroups"
+          :model-value="facetSelection"
+          title="Log Facets"
+          test-id-prefix="logs-facet"
+          @update:model-value="handleFacetChange"
+          @clear="handleFacetClear"
+        />
+
+        <VirtualWindow
+          :items="filteredEntries"
+          :wrap-lines="wrapLines"
+          :auto-scroll-paused="stream.isAutoScrollPaused.value"
+          :pending-count="stream.pendingWhilePaused.value"
+          :empty-message="emptyMessage"
+          @select-line="inspectedEntry = $event"
+          @filter-source="handleFilterSource"
+          @hover-pause="stream.setHoverPaused($event)"
+          @resume-scroll="stream.resumeAutoScroll()"
+        />
+      </div>
 
       <LogContextDrawer
         :open="Boolean(inspectedEntry)"
@@ -617,5 +821,42 @@ onUnmounted(() => {
 .banner-copy {
   flex: 1;
   min-width: 180px;
+}
+
+.logs-stream-split {
+  flex: 1 1 0%;
+  min-height: 0;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: 224px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  gap: 12px;
+  overflow: hidden;
+}
+
+.logs-stream-split > :deep(.virtual-terminal-wrap) {
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
+}
+
+.logs-facet-rail {
+  position: static;
+  max-height: 100%;
+  overflow-y: auto;
+}
+
+@media (max-width: 1023.98px) {
+  .logs-stream-split {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .logs-facet-rail {
+    flex-shrink: 0;
+    max-height: none;
+    overflow: visible;
+  }
 }
 </style>

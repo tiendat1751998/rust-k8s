@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, onUnmounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { APPROVAL_STATUS, computeCanonicalSha256Hex, listApprovals } from '@/api/approvals';
 import {
@@ -10,6 +10,7 @@ import { deletePgHaCluster, inspectPgHaCluster, listPgHaClusters, type PgHaClust
 import { fetchOverviewMetrics, type NodeMetricsSummary, type OverviewMetricsResponse } from '@/api/telemetry';
 import { getWorkspaceSettings } from '@/api/settings';
 import { apiClient, requireWorkspaceId } from '@/api/client';
+import { useSwrQuery } from '@/composables/useSwrQuery';
 import { useAuthStore } from '@/stores/authStore';
 import { useAppStore } from '@/stores/appStore';
 import { useTerminalStore, type ReconnectSessionResult } from '@/stores/terminalStore';
@@ -17,6 +18,7 @@ import PageHeader from '@/components/common/PageHeader.vue';
 import CompactSummaryStrip, { type SummaryStripItem } from '@/components/common/CompactSummaryStrip.vue';
 import UnderlineTabs from '@/components/common/UnderlineTabs.vue';
 import FilterToolbar from '@/components/common/FilterToolbar.vue';
+import FacetFilterRail, { FACET_TONE, type FacetGroup } from '@/components/common/FacetFilterRail.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import HostsInventoryTable, { type HostInventoryRow } from '@/components/hosts/HostsInventoryTable.vue';
 import ClustersInventoryTable from '@/components/hosts/ClustersInventoryTable.vue';
@@ -76,6 +78,18 @@ function normalizeHostsTab(raw: unknown): HostsTab {
   return HOSTS_TAB.HOSTS;
 }
 
+const FACET_GROUP = {
+  RUNTIME: 'runtime',
+  STATUS: 'status',
+} as const;
+
+interface HostsInventoryBundle {
+  hosts: HostSummaryDto[];
+  clusters: ClusterSummaryDto[];
+  overview: OverviewMetricsResponse | null;
+  requireFourEyes: boolean;
+}
+
 const route = useRoute();
 const router = useRouter();
 const auth = useAuthStore();
@@ -83,22 +97,21 @@ const app = useAppStore();
 const terminalStore = useTerminalStore();
 
 const activeTab = ref<HostsTab>(normalizeHostsTab(route.query.tab));
-const hosts = ref<HostSummaryDto[]>([]);
-const clusters = ref<ClusterSummaryDto[]>([]);
 const pgHaClusters = ref<PgHaClusterDto[]>([]);
-const overview = ref<OverviewMetricsResponse | null>(null);
-const loading = ref(true);
 const pgHaLoading = ref(false);
 const testingClusterId = ref<string | null>(null);
 const openingPtyHostId = ref<string | null>(null);
 const pgHaBusyId = ref<string | null>(null);
-const errorMessage = ref<string | null>(null);
+const actionError = ref<string | null>(null);
 const pgHaError = ref<string | null>(null);
 const actionNotice = ref<string | null>(null);
-const requireFourEyes = ref(false);
 const search = ref('');
 const runtimeFilter = ref<(typeof RUNTIME_KIND)[keyof typeof RUNTIME_KIND]>(RUNTIME_KIND.ALL);
 const statusFilter = ref<(typeof HOST_STATE)[keyof typeof HOST_STATE]>(HOST_STATE.ALL);
+const facetSelection = ref<Record<string, string[]>>({
+  [FACET_GROUP.RUNTIME]: [],
+  [FACET_GROUP.STATUS]: [],
+});
 const viewMode = ref<'table' | 'cards'>('table');
 const enrollModalOpen = ref(false);
 const clusterModalOpen = ref(false);
@@ -128,9 +141,54 @@ const doctorTabRef = ref<InstanceType<typeof ClusterDoctorTab> | null>(null);
 
 const activeRemediateHost = computed(() => remediateHost.value ?? rescueHost.value);
 
-let controller: AbortController | null = null;
+const inventoryQuery = useSwrQuery<HostsInventoryBundle>(
+  'hosts:inventory',
+  async (signal) => {
+    const [hRes, cRes, ovRes, settingsRes] = await Promise.all([
+      listHosts({ limit: 100 }, signal),
+      listClusters(100, signal),
+      fetchOverviewMetrics(signal).catch(() => null),
+      auth.isAdmin
+        ? getWorkspaceSettings(signal).catch(() => null)
+        : Promise.resolve(null),
+    ]);
+    return {
+      hosts: Array.isArray(hRes.data) ? hRes.data : [],
+      clusters: Array.isArray(cRes.data) ? cRes.data : [],
+      overview: ovRes ? ovRes.data : null,
+      requireFourEyes: Boolean(settingsRes?.data?.require_four_eyes),
+    };
+  },
+  {
+    staleTimeMs: 0,
+    revalidateOnFocus: true,
+  },
+);
+
+const hosts = computed<HostSummaryDto[]>(() => inventoryQuery.data.value?.hosts ?? []);
+const clusters = computed<ClusterSummaryDto[]>(() => inventoryQuery.data.value?.clusters ?? []);
+const overview = computed<OverviewMetricsResponse | null>(() => inventoryQuery.data.value?.overview ?? null);
+const requireFourEyes = computed<boolean>(() => inventoryQuery.data.value?.requireFourEyes ?? false);
+const initialLoading = computed<boolean>(
+  () => inventoryQuery.isLoading.value && inventoryQuery.data.value === undefined,
+);
+const isValidating = computed<boolean>(() => inventoryQuery.isValidating.value);
+const isBackgroundRefreshing = computed<boolean>(
+  () => isValidating.value && inventoryQuery.data.value !== undefined,
+);
+const errorMessage = computed<string | null>(
+  () => actionError.value ?? inventoryQuery.error.value?.message ?? null,
+);
+
+watch(
+  clusters,
+  (nextClusters) => {
+    app.availableClusters = nextClusters.map((c) => ({ id: c.id, name: c.name }));
+  },
+  { immediate: true },
+);
+
 let pgHaController: AbortController | null = null;
-let loadEpoch = 0;
 let pgHaEpoch = 0;
 
 watch(
@@ -175,19 +233,130 @@ const metricsByNode = computed(() => {
   return map;
 });
 
+const selectedRuntimes = computed<string[]>(() => facetSelection.value[FACET_GROUP.RUNTIME] ?? []);
+const selectedStatuses = computed<string[]>(() => facetSelection.value[FACET_GROUP.STATUS] ?? []);
+
+function matchesHostSearch(host: HostSummaryDto, q: string): boolean {
+  return !q || host.hostname.toLowerCase().includes(q) || (host.os_arch ?? '').toLowerCase().includes(q);
+}
+
 const filteredHosts = computed<HostInventoryRow[]>(() => {
   const q = search.value.trim().toLowerCase();
+  const runtimes = selectedRuntimes.value;
+  const statuses = selectedStatuses.value;
   return hosts.value
     .filter((h) => {
-      if (runtimeFilter.value !== RUNTIME_KIND.ALL && h.runtime_kind !== runtimeFilter.value) return false;
-      if (statusFilter.value !== HOST_STATE.ALL && h.status !== statusFilter.value) return false;
-      return !q || h.hostname.toLowerCase().includes(q) || (h.os_arch ?? '').toLowerCase().includes(q);
+      if (runtimes.length > 0 && !runtimes.includes(h.runtime_kind)) return false;
+      if (statuses.length > 0 && !statuses.includes(h.status)) return false;
+      return matchesHostSearch(h, q);
     })
     .map((h) => ({
       ...h,
       cpu_pct: h.status === HOST_STATE.OFFLINE ? null : (metricsByNode.value.get(h.id)?.cpu_pct ?? null),
     }));
 });
+
+const hostFacetGroups = computed<FacetGroup[]>(() => {
+  const q = search.value.trim().toLowerCase();
+  const activeRuntimes = selectedRuntimes.value;
+  const activeStatuses = selectedStatuses.value;
+  const searchMatched = hosts.value.filter((h) => matchesHostSearch(h, q));
+  const forRuntimeCounts = activeStatuses.length > 0
+    ? searchMatched.filter((h) => activeStatuses.includes(h.status))
+    : searchMatched;
+  const forStatusCounts = activeRuntimes.length > 0
+    ? searchMatched.filter((h) => activeRuntimes.includes(h.runtime_kind))
+    : searchMatched;
+
+  return [
+    {
+      id: FACET_GROUP.RUNTIME,
+      label: 'Runtime Kind',
+      multiple: true,
+      options: [
+        {
+          value: RUNTIME_KIND.BARE_METAL,
+          label: 'Linux',
+          tone: FACET_TONE.EMERALD,
+          count: forRuntimeCounts.filter((h) => h.runtime_kind === RUNTIME_KIND.BARE_METAL).length,
+        },
+        {
+          value: RUNTIME_KIND.DOCKER,
+          label: 'Docker',
+          tone: FACET_TONE.TEAL,
+          count: forRuntimeCounts.filter((h) => h.runtime_kind === RUNTIME_KIND.DOCKER).length,
+        },
+        {
+          value: RUNTIME_KIND.DOCKER_SWARM,
+          label: 'Swarm',
+          tone: FACET_TONE.TEAL,
+          count: forRuntimeCounts.filter((h) => h.runtime_kind === RUNTIME_KIND.DOCKER_SWARM).length,
+        },
+        {
+          value: RUNTIME_KIND.KUBERNETES,
+          label: 'K8s',
+          tone: FACET_TONE.SKY,
+          count: forRuntimeCounts.filter((h) => h.runtime_kind === RUNTIME_KIND.KUBERNETES).length,
+        },
+      ],
+    },
+    {
+      id: FACET_GROUP.STATUS,
+      label: 'Health Status',
+      multiple: true,
+      options: [
+        {
+          value: HOST_STATE.ONLINE,
+          label: 'Online',
+          tone: FACET_TONE.EMERALD,
+          count: forStatusCounts.filter((h) => h.status === HOST_STATE.ONLINE).length,
+        },
+        {
+          value: HOST_STATE.DEGRADED,
+          label: 'Attention Needed',
+          tone: FACET_TONE.AMBER,
+          count: forStatusCounts.filter((h) => h.status === HOST_STATE.DEGRADED).length,
+        },
+        {
+          value: HOST_STATE.OFFLINE,
+          label: 'Offline',
+          tone: FACET_TONE.ROSE,
+          count: forStatusCounts.filter((h) => h.status === HOST_STATE.OFFLINE).length,
+        },
+      ],
+    },
+  ];
+});
+
+function handleRuntimeSelectChange(next: (typeof RUNTIME_KIND)[keyof typeof RUNTIME_KIND]): void {
+  runtimeFilter.value = next;
+  facetSelection.value = {
+    ...facetSelection.value,
+    [FACET_GROUP.RUNTIME]: next === RUNTIME_KIND.ALL ? [] : [next],
+  };
+}
+
+function handleStatusSelectChange(next: (typeof HOST_STATE)[keyof typeof HOST_STATE]): void {
+  statusFilter.value = next;
+  facetSelection.value = {
+    ...facetSelection.value,
+    [FACET_GROUP.STATUS]: next === HOST_STATE.ALL ? [] : [next],
+  };
+}
+
+function handleFacetChange(next: Record<string, string[]>): void {
+  facetSelection.value = next;
+  const runtimes = next[FACET_GROUP.RUNTIME] ?? [];
+  const statuses = next[FACET_GROUP.STATUS] ?? [];
+  runtimeFilter.value =
+    runtimes.length === 1
+      ? (runtimes[0] as (typeof RUNTIME_KIND)[keyof typeof RUNTIME_KIND])
+      : RUNTIME_KIND.ALL;
+  statusFilter.value =
+    statuses.length === 1
+      ? (statuses[0] as (typeof HOST_STATE)[keyof typeof HOST_STATE])
+      : HOST_STATE.ALL;
+}
 
 const filteredClusters = computed(() => {
   const q = search.value.trim().toLowerCase();
@@ -236,10 +405,15 @@ const hostNamesById = computed(() => {
 });
 
 const hasActiveHostFilters = computed(
-  () => Boolean(search.value) || runtimeFilter.value !== RUNTIME_KIND.ALL || statusFilter.value !== HOST_STATE.ALL,
+  () => Boolean(search.value) || selectedRuntimes.value.length > 0 || selectedStatuses.value.length > 0,
 );
 
-const clearHostFilters = (): void => { search.value = ''; runtimeFilter.value = RUNTIME_KIND.ALL; statusFilter.value = HOST_STATE.ALL; };
+const clearHostFilters = (): void => {
+  search.value = '';
+  runtimeFilter.value = RUNTIME_KIND.ALL;
+  statusFilter.value = HOST_STATE.ALL;
+  facetSelection.value = { [FACET_GROUP.RUNTIME]: [], [FACET_GROUP.STATUS]: [] };
+};
 const openCreateClusterModal = (): void => { editingCluster.value = null; clusterModalOpen.value = true; };
 const openEditClusterModal = (cluster: ClusterSummaryDto): void => { editingCluster.value = cluster; clusterModalOpen.value = true; };
 const openCreatePgHaModal = (): void => { editingPgHaCluster.value = null; pgHaModalOpen.value = true; };
@@ -276,34 +450,8 @@ const openRemediateModal = (host: HostSummaryDto, target: RescueModalTarget): vo
 };
 
 async function loadInventory(): Promise<void> {
-  controller?.abort();
-  const reqController = new AbortController();
-  controller = reqController;
-  const epoch = ++loadEpoch;
-  const wsAtStart = auth.workspaceId;
-  loading.value = true;
-  errorMessage.value = null;
-  try {
-    const [hRes, cRes, ovRes, settingsRes] = await Promise.all([
-      listHosts({ limit: 100 }, reqController.signal),
-      listClusters(100, reqController.signal),
-      fetchOverviewMetrics(reqController.signal).catch(() => null),
-      auth.isAdmin
-        ? getWorkspaceSettings(reqController.signal).catch(() => null)
-        : Promise.resolve(null),
-    ]);
-    if (epoch !== loadEpoch || reqController.signal.aborted || auth.workspaceId !== wsAtStart) return;
-    hosts.value = Array.isArray(hRes.data) ? hRes.data : [];
-    clusters.value = Array.isArray(cRes.data) ? cRes.data : [];
-    app.availableClusters = clusters.value.map((c) => ({ id: c.id, name: c.name }));
-    overview.value = ovRes ? ovRes.data : null;
-    requireFourEyes.value = Boolean(settingsRes?.data?.require_four_eyes);
-  } catch (err) {
-    if (isAbortError(err) || epoch !== loadEpoch) return;
-    errorMessage.value = err instanceof Error ? err.message : 'Failed to load hosts and clusters.';
-  } finally {
-    if (epoch === loadEpoch) loading.value = false;
-  }
+  actionError.value = null;
+  await inventoryQuery.refresh();
 }
 
 async function loadPgHaClusters(): Promise<void> {
@@ -389,7 +537,7 @@ async function runStepUp(
   resourceId: string,
   op: (token: string) => Promise<void>,
 ): Promise<void> {
-  errorMessage.value = null;
+  actionError.value = null;
   const stepUpToken = await app.requestStepUp({
     actionSummary,
     resourceId,
@@ -400,7 +548,7 @@ async function runStepUp(
   try {
     await op(stepUpToken);
   } catch (err) {
-    errorMessage.value = err instanceof Error ? err.message : `${actionSummary} failed.`;
+    actionError.value = err instanceof Error ? err.message : `${actionSummary} failed.`;
   }
 }
 
@@ -522,14 +670,14 @@ const handleDeleteCluster = (cluster: ClusterSummaryDto): Promise<void> =>
 
 async function handleTestCluster(cluster: ClusterSummaryDto): Promise<void> {
   testingClusterId.value = cluster.id;
-  errorMessage.value = null;
+  actionError.value = null;
   try {
     const res = await testCluster(cluster.id);
     actionNotice.value = `Cluster ${cluster.name} probe succeeded (${res.data.server_version ?? 'ok'}).`;
   } catch (err) {
-    errorMessage.value = err instanceof Error ? err.message : 'Cluster connectivity test failed.';
+    actionError.value = err instanceof Error ? err.message : 'Cluster connectivity test failed.';
   } finally {
-    await loadInventory();
+    await inventoryQuery.refresh();
     testingClusterId.value = null;
   }
 }
@@ -547,28 +695,22 @@ watch(
   () => auth.workspaceId,
   (nextWs, prevWs) => {
     if (!nextWs || nextWs === prevWs) return;
-    loadEpoch += 1; pgHaEpoch += 1;
-    controller?.abort(); pgHaController?.abort();
-    hosts.value = []; clusters.value = []; pgHaClusters.value = []; overview.value = null;
-    requireFourEyes.value = false; actionNotice.value = null; errorMessage.value = null; pgHaError.value = null;
+    pgHaEpoch += 1;
+    pgHaController?.abort();
+    pgHaClusters.value = [];
+    actionNotice.value = null; actionError.value = null; pgHaError.value = null;
+    clearHostFilters();
     enrollModalOpen.value = false; clusterModalOpen.value = false; editingCluster.value = null;
     pgHaModalOpen.value = false; editingPgHaCluster.value = null; promoteTargetCluster.value = null;
     detailHost.value = null; telemetryHost.value = null; systemdHost.value = null;
     filesTargetNodeId.value = undefined; sysopsTargetNodeId.value = undefined;
     rotateTokenHost.value = null; rescueHost.value = null; remediateHost.value = null; remediateTarget.value = null;
-    void loadInventory();
     if (activeTab.value === HOSTS_TAB.PG_HA) void loadPgHaClusters();
   },
 );
 
-onMounted(() => {
-  void loadInventory();
-});
-
 onUnmounted(() => {
-  loadEpoch += 1;
   pgHaEpoch += 1;
-  controller?.abort();
   pgHaController?.abort();
 });
 </script>
@@ -586,13 +728,23 @@ onUnmounted(() => {
         <button v-if="activeTab === HOSTS_TAB.PG_HA && auth.isAdmin" type="button" class="btn btn-primary btn-sm" data-testid="pg-ha-create-btn" @click="openCreatePgHaModal">
           <BaseIcon name="plus" :size="14" /><span>Register PG HA</span>
         </button>
+        <span
+          v-if="(activeTab === HOSTS_TAB.HOSTS || activeTab === HOSTS_TAB.CLUSTERS) && isBackgroundRefreshing"
+          class="swr-sync-pill"
+          role="status"
+          aria-live="polite"
+          data-testid="hosts-swr-syncing-pill"
+        >
+          <span class="spinner" aria-hidden="true" />
+          <span>Syncing…</span>
+        </span>
         <button
           type="button"
           class="btn btn-secondary btn-sm"
-          :disabled="(activeTab === HOSTS_TAB.HOSTS || activeTab === HOSTS_TAB.CLUSTERS) ? loading : (activeTab === HOSTS_TAB.PG_HA ? pgHaLoading : false)"
+          :disabled="(activeTab === HOSTS_TAB.HOSTS || activeTab === HOSTS_TAB.CLUSTERS) ? isValidating : (activeTab === HOSTS_TAB.PG_HA ? pgHaLoading : false)"
           @click="handleRefresh"
         >
-          <span v-if="(activeTab === HOSTS_TAB.HOSTS || activeTab === HOSTS_TAB.CLUSTERS) ? loading : (activeTab === HOSTS_TAB.PG_HA ? pgHaLoading : false)" class="spinner" aria-hidden="true" /><BaseIcon v-else name="refresh" :size="14" /><span>Refresh</span>
+          <span v-if="(activeTab === HOSTS_TAB.HOSTS || activeTab === HOSTS_TAB.CLUSTERS) ? isValidating : (activeTab === HOSTS_TAB.PG_HA ? pgHaLoading : false)" class="spinner" aria-hidden="true" /><BaseIcon v-else name="refresh" :size="14" /><span>Refresh</span>
         </button>
       </template>
     </PageHeader>
@@ -617,44 +769,54 @@ onUnmounted(() => {
     <template v-if="activeTab === HOSTS_TAB.HOSTS || activeTab === HOSTS_TAB.CLUSTERS">
       <FilterToolbar v-model:search="search" v-model:view-mode="viewMode" :search-placeholder="activeTab === HOSTS_TAB.HOSTS ? 'Search hosts...' : 'Search clusters...'" :show-view-toggle="activeTab === HOSTS_TAB.HOSTS">
         <template v-if="activeTab === HOSTS_TAB.HOSTS" #filters>
-          <USelectMenu v-model="runtimeFilter" :items="RUNTIME_FILTER_ITEMS" value-key="value" label-key="label" :search-input="false" size="sm" color="neutral" variant="outline" aria-label="Runtime filter" data-testid="hosts-runtime-filter" :ui="pageSelectUi" />
-          <USelectMenu v-model="statusFilter" :items="STATUS_FILTER_ITEMS" value-key="value" label-key="label" :search-input="false" size="sm" color="neutral" variant="outline" aria-label="Status filter" data-testid="hosts-status-filter" :ui="pageSelectUi" />
+          <USelectMenu :model-value="runtimeFilter" :items="RUNTIME_FILTER_ITEMS" value-key="value" label-key="label" :search-input="false" size="sm" color="neutral" variant="outline" aria-label="Runtime filter" data-testid="hosts-runtime-filter" :ui="pageSelectUi" @update:model-value="handleRuntimeSelectChange($event)" />
+          <USelectMenu :model-value="statusFilter" :items="STATUS_FILTER_ITEMS" value-key="value" label-key="label" :search-input="false" size="sm" color="neutral" variant="outline" aria-label="Status filter" data-testid="hosts-status-filter" :ui="pageSelectUi" @update:model-value="handleStatusSelectChange($event)" />
         </template>
       </FilterToolbar>
 
-      <HostsInventoryTable
-        v-if="activeTab === HOSTS_TAB.HOSTS"
-        :rows="filteredHosts"
-        :metrics-by-node="metricsByNode"
-        :loading="loading"
-        :error="errorMessage"
-        :view-mode="viewMode"
-        :is-admin="auth.isAdmin"
-        :is-operator-or-higher="auth.isOperatorOrHigher"
-        :can-bypass-four-eyes="auth.canBypassFourEyes"
-        :opening-pty-host-id="openingPtyHostId"
-        :has-active-filters="hasActiveHostFilters"
-        @retry="loadInventory"
-        @enroll="enrollModalOpen = true"
-        @clear-filters="clearHostFilters"
-        @inspect="detailHost = $event"
-        @rescue="openRescueWorkbench($event)"
-        @telemetry="telemetryHost = $event"
-        @systemd="systemdHost = $event"
-        @files="void openHostFiles($event)"
-        @sysops="void openHostSysOps($event)"
-        @open-pty="void handleOpenPty($event)"
-        @tail-logs="(h) => void router.push({ path: '/logs', query: { node: h.id } })"
-        @drain="void handleDrainHost($event)"
-        @rotate-token="rotateTokenHost = $event"
-        @delete="void handleDeleteHost($event)"
-      />
+      <div v-if="activeTab === HOSTS_TAB.HOSTS" class="hosts-faceted-layout">
+        <FacetFilterRail
+          :groups="hostFacetGroups"
+          :model-value="facetSelection"
+          title="Host Facets"
+          test-id-prefix="hosts-facet"
+          @update:model-value="handleFacetChange"
+        />
+        <div class="hosts-faceted-main">
+          <HostsInventoryTable
+            :rows="filteredHosts"
+            :metrics-by-node="metricsByNode"
+            :loading="initialLoading"
+            :error="errorMessage"
+            :view-mode="viewMode"
+            :is-admin="auth.isAdmin"
+            :is-operator-or-higher="auth.isOperatorOrHigher"
+            :can-bypass-four-eyes="auth.canBypassFourEyes"
+            :opening-pty-host-id="openingPtyHostId"
+            :has-active-filters="hasActiveHostFilters"
+            @retry="loadInventory"
+            @enroll="enrollModalOpen = true"
+            @clear-filters="clearHostFilters"
+            @inspect="detailHost = $event"
+            @rescue="openRescueWorkbench($event)"
+            @telemetry="telemetryHost = $event"
+            @systemd="systemdHost = $event"
+            @files="void openHostFiles($event)"
+            @sysops="void openHostSysOps($event)"
+            @open-pty="void handleOpenPty($event)"
+            @tail-logs="(h) => void router.push({ path: '/logs', query: { node: h.id } })"
+            @drain="void handleDrainHost($event)"
+            @rotate-token="rotateTokenHost = $event"
+            @delete="void handleDeleteHost($event)"
+          />
+        </div>
+      </div>
 
       <ClustersInventoryTable
         v-else
         :rows="filteredClusters"
         :host-names-by-id="hostNamesById"
-        :loading="loading"
+        :loading="initialLoading"
         :error="errorMessage"
         :testing-cluster-id="testingClusterId"
         :is-admin="auth.isAdmin"
@@ -773,6 +935,11 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.notice-banner { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px; border-radius: var(--rounded-md); background-color: var(--color-status-online-bg); border: 1px solid var(--color-border-subtle); font-size: var(--text-caption); }
+.notice-banner { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px; border-radius: var(--rounded-md); background-color: var(--color-status-online-bg); border: 1px solid var(--border-whisper); font-size: var(--text-caption); }
 .err-copy { flex: 1; }
+.hosts-faceted-layout { display: grid; grid-template-columns: 224px minmax(0, 1fr); gap: 16px; align-items: start; min-width: 0; }
+.hosts-faceted-main { min-width: 0; }
+@media (max-width: 1023.98px) {
+  .hosts-faceted-layout { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+}
 </style>

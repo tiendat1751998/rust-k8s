@@ -20,6 +20,7 @@ import {
 } from '@/api/alerts';
 import { listHosts, type HostSummaryDto } from '@/api/hosts';
 import { getWorkspaceSettings, type WorkspaceSettingsDto } from '@/api/settings';
+import { useSwrQuery } from '@/composables/useSwrQuery';
 import { useAuthStore } from '@/stores/authStore';
 import { useAppStore } from '@/stores/appStore';
 import PageHeader from '@/components/common/PageHeader.vue';
@@ -33,7 +34,7 @@ import HttpUptimeProbesPanel from '@/components/alerts/HttpUptimeProbesPanel.vue
 import IncidentDetailDrawer from '@/components/alerts/IncidentDetailDrawer.vue';
 import AlertRuleModal from '@/components/alerts/AlertRuleModal.vue';
 import CertExpiryRadarTab from '@/components/alerts/CertExpiryRadarTab.vue';
-import { computeRatioPct, isAbortError } from '@/utils/format';
+import { computeRatioPct } from '@/utils/format';
 
 const INCIDENT_STATE = {
   OPEN: 'open',
@@ -73,6 +74,18 @@ function detectCompactViewport(): boolean {
   return typeof window !== 'undefined' && window.innerWidth < 1024;
 }
 
+interface AlertsBundle {
+  incidents: IncidentDto[];
+  incidentsCursor: string | null;
+  incidentsHasMore: boolean;
+  rules: AlertRuleDto[];
+  rulesCursor: string | null;
+  rulesHasMore: boolean;
+  slos: SloSummaryDto[];
+  hosts: HostSummaryDto[];
+  workspaceSettings: WorkspaceSettingsDto | null;
+}
+
 const route = useRoute();
 const router = useRouter();
 const auth = useAuthStore();
@@ -80,19 +93,8 @@ const app = useAppStore();
 
 const activeTab = ref<AlertsTab>(normalizeAlertsTab(route.query.tab));
 const certRadarRef = ref<InstanceType<typeof CertExpiryRadarTab> | null>(null);
-const incidents = ref<IncidentDto[]>([]);
-const incidentsCursor = ref<string | null>(null);
-const incidentsHasMore = ref(false);
-const rules = ref<AlertRuleDto[]>([]);
-const rulesCursor = ref<string | null>(null);
-const rulesHasMore = ref(false);
-const slos = ref<SloSummaryDto[]>([]);
-const hosts = ref<HostSummaryDto[]>([]);
-const workspaceSettings = ref<WorkspaceSettingsDto | null>(null);
-
-const loading = ref(true);
 const busyId = ref<string | null>(null);
-const errorMessage = ref<string | null>(null);
+const actionError = ref<string | null>(null);
 const actionNotice = ref<string | null>(null);
 const search = ref('');
 const statusFilter = ref<'all' | IncidentStatus>('all');
@@ -105,7 +107,76 @@ const isCompactViewport = ref(detectCompactViewport());
 const ruleModalOpen = ref(false);
 const editingRule = ref<AlertRuleDto | null>(null);
 
-let controller: AbortController | null = null;
+const alertsQuery = useSwrQuery<AlertsBundle>(
+  'alerts:overview',
+  async (signal) => {
+    const [incRes, ruleRes, sloRes, hostRes, settingsRes] = await Promise.all([
+      listIncidents({ limit: 100 }, signal),
+      listAlertRules({ limit: 100 }, signal),
+      listSlos(signal),
+      listHosts({ limit: 100 }, signal).catch(() => null),
+      auth.isAdmin ? getWorkspaceSettings(signal).catch(() => null) : Promise.resolve(null),
+    ]);
+    return {
+      incidents: Array.isArray(incRes.data) ? incRes.data : [],
+      incidentsCursor: incRes.meta.next_cursor ?? null,
+      incidentsHasMore: Boolean(incRes.meta.has_more),
+      rules: Array.isArray(ruleRes.data) ? ruleRes.data : [],
+      rulesCursor: ruleRes.meta.next_cursor ?? null,
+      rulesHasMore: Boolean(ruleRes.meta.has_more),
+      slos: Array.isArray(sloRes.data) ? sloRes.data : [],
+      hosts: Array.isArray(hostRes?.data) ? hostRes.data : [],
+      workspaceSettings: settingsRes?.data ?? null,
+    };
+  },
+  {
+    staleTimeMs: 0,
+    revalidateOnFocus: true,
+  },
+);
+
+const incidents = computed<IncidentDto[]>(() => alertsQuery.data.value?.incidents ?? []);
+const incidentsCursor = computed<string | null>(() => alertsQuery.data.value?.incidentsCursor ?? null);
+const incidentsHasMore = computed<boolean>(() => alertsQuery.data.value?.incidentsHasMore ?? false);
+const rules = computed<AlertRuleDto[]>(() => alertsQuery.data.value?.rules ?? []);
+const rulesCursor = computed<string | null>(() => alertsQuery.data.value?.rulesCursor ?? null);
+const rulesHasMore = computed<boolean>(() => alertsQuery.data.value?.rulesHasMore ?? false);
+const slos = computed<SloSummaryDto[]>(() => alertsQuery.data.value?.slos ?? []);
+const hosts = computed<HostSummaryDto[]>(() => alertsQuery.data.value?.hosts ?? []);
+const workspaceSettings = computed<WorkspaceSettingsDto | null>(
+  () => alertsQuery.data.value?.workspaceSettings ?? null,
+);
+const initialLoading = computed<boolean>(
+  () => alertsQuery.isLoading.value && alertsQuery.data.value === undefined,
+);
+const isValidating = computed<boolean>(() => alertsQuery.isValidating.value);
+const isBackgroundRefreshing = computed<boolean>(
+  () => isValidating.value && alertsQuery.data.value !== undefined,
+);
+const errorMessage = computed<string | null>(
+  () => actionError.value ?? alertsQuery.error.value?.message ?? null,
+);
+
+watch(
+  incidents,
+  (nextIncidents) => {
+    app.alertCount = nextIncidents.filter((i) => i.status === INCIDENT_STATE.OPEN).length;
+  },
+  { immediate: true },
+);
+
+watch(
+  () => auth.workspaceId,
+  (nextWs, prevWs) => {
+    if (!nextWs || nextWs === prevWs) return;
+    busyId.value = null;
+    actionError.value = null;
+    actionNotice.value = null;
+    inspectIncident.value = null;
+    ruleModalOpen.value = false;
+    editingRule.value = null;
+  },
+);
 
 function handleResize(): void {
   const compact = detectCompactViewport();
@@ -242,100 +313,122 @@ const effectiveSloWindowDays = computed<number | null>(() => {
   return typeof fromSettings === 'number' && fromSettings > 0 ? fromSettings : null;
 });
 
+function emptyAlertsBundle(): AlertsBundle {
+  return {
+    incidents: [],
+    incidentsCursor: null,
+    incidentsHasMore: false,
+    rules: [],
+    rulesCursor: null,
+    rulesHasMore: false,
+    slos: [],
+    hosts: [],
+    workspaceSettings: null,
+  };
+}
+
 async function loadAll(): Promise<void> {
-  controller?.abort();
-  controller = new AbortController();
-  loading.value = true;
-  errorMessage.value = null;
-  try {
-    const [incRes, ruleRes, sloRes, hostRes, settingsRes] = await Promise.all([
-      listIncidents({ limit: 100 }, controller.signal),
-      listAlertRules({ limit: 100 }, controller.signal),
-      listSlos(controller.signal),
-      listHosts({ limit: 100 }, controller.signal).catch(() => null),
-      auth.isAdmin ? getWorkspaceSettings(controller.signal).catch(() => null) : Promise.resolve(null),
-    ]);
-    incidents.value = Array.isArray(incRes.data) ? incRes.data : [];
-    incidentsCursor.value = incRes.meta.next_cursor ?? null;
-    incidentsHasMore.value = Boolean(incRes.meta.has_more);
-    rules.value = Array.isArray(ruleRes.data) ? ruleRes.data : [];
-    rulesCursor.value = ruleRes.meta.next_cursor ?? null;
-    rulesHasMore.value = Boolean(ruleRes.meta.has_more);
-    slos.value = Array.isArray(sloRes.data) ? sloRes.data : [];
-    if (hostRes?.data) hosts.value = hostRes.data;
-    workspaceSettings.value = settingsRes?.data ?? null;
-    app.alertCount = incidents.value.filter((i) => i.status === 'open').length;
-  } catch (err) {
-    if (isAbortError(err)) return;
-    errorMessage.value = err instanceof Error ? err.message : 'Failed to load alerts & SLOs.';
-  } finally {
-    loading.value = false;
-  }
+  actionError.value = null;
+  await alertsQuery.refresh();
 }
 
 async function loadMoreIncidents(): Promise<void> {
   if (!incidentsCursor.value) return;
+  const wsAtStart = auth.workspaceId;
   try {
     const res = await listIncidents({ cursor: incidentsCursor.value, limit: 100 });
-    incidents.value = [...incidents.value, ...(res.data ?? [])];
-    incidentsCursor.value = res.meta.next_cursor ?? null;
-    incidentsHasMore.value = Boolean(res.meta.has_more);
+    if (auth.workspaceId !== wsAtStart) return;
+    await alertsQuery.mutate((prev) => {
+      const base = prev ?? emptyAlertsBundle();
+      return {
+        ...base,
+        incidents: [...base.incidents, ...(res.data ?? [])],
+        incidentsCursor: res.meta.next_cursor ?? null,
+        incidentsHasMore: Boolean(res.meta.has_more),
+      };
+    });
   } catch (err) {
-    errorMessage.value = err instanceof Error ? err.message : 'Failed to load more incidents.';
+    if (auth.workspaceId !== wsAtStart) return;
+    actionError.value = err instanceof Error ? err.message : 'Failed to load more incidents.';
   }
 }
 
 async function loadMoreRules(): Promise<void> {
   if (!rulesCursor.value) return;
+  const wsAtStart = auth.workspaceId;
   try {
     const res = await listAlertRules({ cursor: rulesCursor.value, limit: 100 });
-    rules.value = [...rules.value, ...(res.data ?? [])];
-    rulesCursor.value = res.meta.next_cursor ?? null;
-    rulesHasMore.value = Boolean(res.meta.has_more);
+    if (auth.workspaceId !== wsAtStart) return;
+    await alertsQuery.mutate((prev) => {
+      const base = prev ?? emptyAlertsBundle();
+      return {
+        ...base,
+        rules: [...base.rules, ...(res.data ?? [])],
+        rulesCursor: res.meta.next_cursor ?? null,
+        rulesHasMore: Boolean(res.meta.has_more),
+      };
+    });
   } catch (err) {
-    errorMessage.value = err instanceof Error ? err.message : 'Failed to load more rules.';
+    if (auth.workspaceId !== wsAtStart) return;
+    actionError.value = err instanceof Error ? err.message : 'Failed to load more rules.';
   }
 }
 
 async function handleAck(inc: IncidentDto): Promise<void> {
-  if (inc.status !== 'open' || busyId.value === inc.id) return;
+  if (inc.status !== INCIDENT_STATE.OPEN || busyId.value === inc.id) return;
+  const wsAtStart = auth.workspaceId;
   busyId.value = inc.id;
-  errorMessage.value = null;
+  actionError.value = null;
   try {
     const res = await ackIncident(inc.id);
-    incidents.value = incidents.value.map((i) => (i.id === inc.id ? res.data : i));
+    if (auth.workspaceId !== wsAtStart) return;
+    await alertsQuery.mutate((prev) => {
+      const base = prev ?? emptyAlertsBundle();
+      return {
+        ...base,
+        incidents: base.incidents.map((i) => (i.id === inc.id ? res.data : i)),
+      };
+    });
     if (inspectIncident.value?.id === inc.id) inspectIncident.value = res.data;
-    app.alertCount = incidents.value.filter((i) => i.status === 'open').length;
     actionNotice.value = `Acknowledged "${inc.title}".`;
   } catch (err) {
-    errorMessage.value = err instanceof Error ? err.message : 'Failed to acknowledge incident.';
+    if (auth.workspaceId !== wsAtStart) return;
+    actionError.value = err instanceof Error ? err.message : 'Failed to acknowledge incident.';
   } finally {
-    busyId.value = null;
+    if (auth.workspaceId === wsAtStart && busyId.value === inc.id) busyId.value = null;
   }
 }
 
 async function handleResolve(inc: IncidentDto): Promise<void> {
-  if (inc.status === 'resolved' || busyId.value === inc.id) return;
+  if (inc.status === INCIDENT_STATE.RESOLVED || busyId.value === inc.id) return;
+  const wsAtStart = auth.workspaceId;
   busyId.value = inc.id;
-  errorMessage.value = null;
+  actionError.value = null;
   try {
     const res = await resolveIncident(inc.id);
-    incidents.value = incidents.value.map((i) => (i.id === inc.id ? res.data : i));
+    if (auth.workspaceId !== wsAtStart) return;
+    await alertsQuery.mutate((prev) => {
+      const base = prev ?? emptyAlertsBundle();
+      return {
+        ...base,
+        incidents: base.incidents.map((i) => (i.id === inc.id ? res.data : i)),
+      };
+    });
     if (inspectIncident.value?.id === inc.id) inspectIncident.value = res.data;
-    app.alertCount = incidents.value.filter((i) => i.status === 'open').length;
     actionNotice.value = `Resolved "${inc.title}".`;
   } catch (err) {
-    errorMessage.value = err instanceof Error ? err.message : 'Failed to resolve incident.';
+    if (auth.workspaceId !== wsAtStart) return;
+    actionError.value = err instanceof Error ? err.message : 'Failed to resolve incident.';
   } finally {
-    busyId.value = null;
+    if (auth.workspaceId === wsAtStart && busyId.value === inc.id) busyId.value = null;
   }
 }
 
 function handleSelectIncident(inc: IncidentDto): void {
   selectedIncidentId.value = inc.id;
-  if (activeTab.value === 'incidents' && route.query.incident !== inc.id) {
+  if (activeTab.value === ALERT_TAB.INCIDENTS && route.query.incident !== inc.id) {
     void router.replace({
-      query: { ...route.query, tab: 'incidents', incident: inc.id },
+      query: { ...route.query, tab: ALERT_TAB.INCIDENTS, incident: inc.id },
     });
   }
   const compact = detectCompactViewport();
@@ -357,32 +450,50 @@ function handleInspectIncident(inc: IncidentDto): void {
 }
 
 async function handleToggleRuleEnabled(rule: AlertRuleDto): Promise<void> {
+  const wsAtStart = auth.workspaceId;
   busyId.value = rule.id;
-  errorMessage.value = null;
+  actionError.value = null;
   try {
     const res = await updateAlertRule(rule.id, { enabled: !rule.enabled });
-    rules.value = rules.value.map((r) => (r.id === rule.id ? res.data : r));
+    if (auth.workspaceId !== wsAtStart) return;
+    await alertsQuery.mutate((prev) => {
+      const base = prev ?? emptyAlertsBundle();
+      return {
+        ...base,
+        rules: base.rules.map((r) => (r.id === rule.id ? res.data : r)),
+      };
+    });
   } catch (err) {
-    errorMessage.value = err instanceof Error ? err.message : 'Failed to update rule state.';
+    if (auth.workspaceId !== wsAtStart) return;
+    actionError.value = err instanceof Error ? err.message : 'Failed to update rule state.';
   } finally {
-    busyId.value = null;
+    if (auth.workspaceId === wsAtStart && busyId.value === rule.id) busyId.value = null;
   }
 }
 
 async function handleMuteRule(rule: AlertRuleDto, duration: MuteDurationOption): Promise<void> {
+  const wsAtStart = auth.workspaceId;
   busyId.value = rule.id;
-  errorMessage.value = null;
+  actionError.value = null;
   try {
     const res = await muteAlertRule(rule.id, duration);
-    rules.value = rules.value.map((r) => (r.id === rule.id ? res.data : r));
+    if (auth.workspaceId !== wsAtStart) return;
+    await alertsQuery.mutate((prev) => {
+      const base = prev ?? emptyAlertsBundle();
+      return {
+        ...base,
+        rules: base.rules.map((r) => (r.id === rule.id ? res.data : r)),
+      };
+    });
     actionNotice.value =
       duration === MUTE_DURATION.UNMUTE
         ? `Unmuted "${rule.name}".`
         : `Muted "${rule.name}" for ${duration}.`;
   } catch (err) {
-    errorMessage.value = err instanceof Error ? err.message : 'Failed to update rule mute window.';
+    if (auth.workspaceId !== wsAtStart) return;
+    actionError.value = err instanceof Error ? err.message : 'Failed to update rule mute window.';
   } finally {
-    busyId.value = null;
+    if (auth.workspaceId === wsAtStart && busyId.value === rule.id) busyId.value = null;
   }
 }
 
@@ -392,16 +503,25 @@ async function handleToggleSilence(rule: AlertRuleDto): Promise<void> {
 }
 
 async function handleDeleteRule(rule: AlertRuleDto): Promise<void> {
+  const wsAtStart = auth.workspaceId;
   busyId.value = rule.id;
-  errorMessage.value = null;
+  actionError.value = null;
   try {
     await deleteAlertRule(rule.id);
-    rules.value = rules.value.filter((r) => r.id !== rule.id);
+    if (auth.workspaceId !== wsAtStart) return;
+    await alertsQuery.mutate((prev) => {
+      const base = prev ?? emptyAlertsBundle();
+      return {
+        ...base,
+        rules: base.rules.filter((r) => r.id !== rule.id),
+      };
+    });
     actionNotice.value = `Deleted rule "${rule.name}".`;
   } catch (err) {
-    errorMessage.value = err instanceof Error ? err.message : 'Failed to delete rule.';
+    if (auth.workspaceId !== wsAtStart) return;
+    actionError.value = err instanceof Error ? err.message : 'Failed to delete rule.';
   } finally {
-    busyId.value = null;
+    if (auth.workspaceId === wsAtStart && busyId.value === rule.id) busyId.value = null;
   }
 }
 
@@ -420,11 +540,9 @@ onMounted(() => {
   if (typeof window !== 'undefined') {
     window.addEventListener('resize', handleResize);
   }
-  void loadAll();
 });
 
 onUnmounted(() => {
-  controller?.abort();
   if (typeof window !== 'undefined') {
     window.removeEventListener('resize', handleResize);
   }
@@ -443,13 +561,23 @@ onUnmounted(() => {
         >
           <BaseIcon name="plus" :size="14" /><span>Create Rule</span>
         </button>
+        <span
+          v-if="activeTab !== ALERT_TAB.CERTS && isBackgroundRefreshing"
+          class="swr-sync-pill"
+          role="status"
+          aria-live="polite"
+          data-testid="alerts-swr-syncing-pill"
+        >
+          <span class="spinner" aria-hidden="true" />
+          <span>Syncing…</span>
+        </span>
         <button
           type="button"
           class="btn btn-secondary btn-sm"
-          :disabled="loading && activeTab !== ALERT_TAB.CERTS"
+          :disabled="isValidating && activeTab !== ALERT_TAB.CERTS"
           @click="activeTab === ALERT_TAB.CERTS ? certRadarRef?.loadRadar() : loadAll()"
         >
-          <span v-if="loading && activeTab !== ALERT_TAB.CERTS" class="spinner" aria-hidden="true" />
+          <span v-if="isValidating && activeTab !== ALERT_TAB.CERTS" class="spinner" aria-hidden="true" />
           <BaseIcon v-else name="refresh" :size="14" />
           <span>Refresh</span>
         </button>
@@ -475,7 +603,7 @@ onUnmounted(() => {
       v-if="activeTab === ALERT_TAB.INCIDENTS"
       :incidents="incidents"
       :host-names="hostNames"
-      :loading="loading"
+      :loading="initialLoading"
       :error="errorMessage"
       :has-more="incidentsHasMore"
       :busy-id="busyId"
@@ -500,7 +628,7 @@ onUnmounted(() => {
     <AlertRulesTab
       v-else-if="activeTab === ALERT_TAB.RULES"
       :rules="rules"
-      :loading="loading"
+      :loading="initialLoading"
       :error="errorMessage"
       :has-more="rulesHasMore"
       :busy-id="busyId"
@@ -523,7 +651,7 @@ onUnmounted(() => {
       <SloTab
         :slos="slos"
         :window-days="effectiveSloWindowDays"
-        :loading="loading"
+        :loading="initialLoading"
         :error="errorMessage"
         @retry="loadAll"
       />

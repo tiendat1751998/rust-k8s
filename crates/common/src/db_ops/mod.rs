@@ -18,7 +18,8 @@ use crate::s3::parse_s3_uri_parts;
 use crate::tunnel::MAX_TUNNEL_FRAME_BYTES;
 
 pub use validators::{
-    ValidatedPgReadOnlySql, validate_pg_readonly_sql, validate_redis_readonly_command,
+    ValidatedPgReadOnlySql, validate_pg_explain_target_sql, validate_pg_readonly_sql,
+    validate_redis_readonly_command,
 };
 pub(crate) use wire::{
     serialize_wire_db_dump_prepare, serialize_wire_db_inspect, serialize_wire_db_query,

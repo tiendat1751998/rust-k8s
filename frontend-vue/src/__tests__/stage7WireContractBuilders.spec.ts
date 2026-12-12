@@ -83,6 +83,26 @@ async function buildSelfContainedGoldenVectors(): Promise<GoldenVectorsFile> {
   const redisValue = '{"enabled":true}';
   const redisValueSha = await sha256HexUtf8(redisValue);
 
+  const redisStudioTarget = {
+    node_id: NODE_ID,
+    access_mode: DB_ACCESS_MODE.DOCKER_CONTAINER,
+    container_name: 'redis-cache-01',
+    database: null,
+    host: null,
+    port: null,
+    redis_db: 2,
+  };
+  const redisStudioTargetSha = await computeDbTargetSha256(redisStudioTarget);
+  const hsetValue = 'enterprise';
+  const hsetValueSha = await sha256HexUtf8(hsetValue);
+  const xaddStreamFields = [
+    { field: 'event', value: 'order_created' },
+    { field: 'amount', value: '4999' },
+  ];
+  const xaddValueSha = await sha256HexUtf8(
+    JSON.stringify(xaddStreamFields.map((pair) => [pair.field, pair.value])),
+  );
+
   const makeVector = async (
     spec: Omit<GoldenVector, 'expected_canonical_json' | 'expected_sha256_hex'>,
   ): Promise<GoldenVector> => {
@@ -379,6 +399,82 @@ async function buildSelfContainedGoldenVectors(): Promise<GoldenVectorsFile> {
         value_sha256: redisValueSha,
       },
     }),
+    await makeVector({
+      id: 'v11_db_redis_mutate_hset',
+      stage: 'stage8',
+      action_kind: 'db_ops.redis.mutate',
+      target_id: `${NODE_ID}:session:profile:42`,
+      rust_handler_ref: 'crates/control-plane/src/db_ops/redis_browser.rs::mutate_redis_key',
+      ts_builder_fn: 'api/dbStudio.ts#buildHostRedisStudioMutateApprovalPayload',
+      builder_inputs: {
+        action: REDIS_MUTATE_ACTION.HSET,
+        count: null,
+        field: 'plan_tier',
+        index: null,
+        key: 'session:profile:42',
+        node_id: NODE_ID,
+        redis_db: 2,
+        score: null,
+        stream_id: null,
+        target: redisStudioTarget,
+        target_sha256: redisStudioTargetSha,
+        ttl_secs: null,
+        value: hsetValue,
+        value_sha256: hsetValueSha,
+      },
+      expected_payload: {
+        action: 'hset',
+        count: null,
+        field: 'plan_tier',
+        index: null,
+        key: 'session:profile:42',
+        node_id: NODE_ID,
+        redis_db: 2,
+        score: null,
+        stream_id: null,
+        target_sha256: redisStudioTargetSha,
+        ttl_secs: null,
+        value_sha256: hsetValueSha,
+      },
+    }),
+    await makeVector({
+      id: 'v12_db_redis_mutate_xadd',
+      stage: 'stage8',
+      action_kind: 'db_ops.redis.mutate',
+      target_id: `${NODE_ID}:stream:orders`,
+      rust_handler_ref: 'crates/control-plane/src/db_ops/redis_browser.rs::mutate_redis_key',
+      ts_builder_fn: 'api/dbStudio.ts#buildHostRedisStudioMutateApprovalPayload',
+      builder_inputs: {
+        action: REDIS_MUTATE_ACTION.XADD,
+        count: null,
+        field: null,
+        index: null,
+        key: 'stream:orders',
+        node_id: NODE_ID,
+        redis_db: 2,
+        score: null,
+        stream_fields: xaddStreamFields,
+        stream_id: '*',
+        target: redisStudioTarget,
+        target_sha256: redisStudioTargetSha,
+        ttl_secs: null,
+        value_sha256: xaddValueSha,
+      },
+      expected_payload: {
+        action: 'xadd',
+        count: null,
+        field: null,
+        index: null,
+        key: 'stream:orders',
+        node_id: NODE_ID,
+        redis_db: 2,
+        score: null,
+        stream_id: '*',
+        target_sha256: redisStudioTargetSha,
+        ttl_secs: null,
+        value_sha256: xaddValueSha,
+      },
+    }),
   ];
 
   return {
@@ -393,8 +489,8 @@ async function buildSelfContainedGoldenVectors(): Promise<GoldenVectorsFile> {
   };
 }
 
-describe('Stage 7 Wave 7B — Canonical 4-Eyes / Step-Up Wire Golden Vector Runner (v01..v10)', () => {
-  it('Class 1: Evaluates all 10 canonical builders (v01..v10) with exact payload, compact UTF-8 canonical JSON, and 64-hex SHA-256 parity', async () => {
+describe('Stage 7/8 — Canonical 4-Eyes / Step-Up Wire Golden Vector Runner (v01..v12)', () => {
+  it('Class 1: Evaluates all 12 canonical builders (v01..v12) with exact payload, compact UTF-8 canonical JSON, and 64-hex SHA-256 parity', async () => {
     const file = await buildSelfContainedGoldenVectors();
     expect(file.schema_version).toBe(1);
     expect(file.vectors.map((v) => v.id)).toEqual([...STAGE7_GOLDEN_VECTOR_IDS]);
@@ -416,6 +512,15 @@ describe('Stage 7 Wave 7B — Canonical 4-Eyes / Step-Up Wire Golden Vector Runn
       // Verify no pretty-printing whitespace between keys/values
       expect(evaluated.canonical_json).not.toMatch(/":\s/);
     }
+
+    // Lock exact Wave 8.3A Rust-generated digests for v11_db_redis_mutate_hset & v12_db_redis_mutate_xadd
+    const byId = new Map(file.vectors.map((v) => [v.id, v]));
+    expect(byId.get('v11_db_redis_mutate_hset')?.expected_sha256_hex).toBe(
+      '54a35c2e468b15e9c1d2a1dc27211b252b30daaf87ca027a27579b4db98a73bf',
+    );
+    expect(byId.get('v12_db_redis_mutate_xadd')?.expected_sha256_hex).toBe(
+      '78a35ed60de70a37b1f4af646296cf9d8b551e25cfbc91120bb4a5a34f3155eb',
+    );
   });
 
   it('Class 1 & 2: canonicalJsonStringify preserves explicit null, omits undefined, and recursively sorts nested object keys in UTF-8 order', () => {
@@ -542,8 +647,11 @@ describe('Stage 7 Wave 7B — Canonical 4-Eyes / Step-Up Wire Golden Vector Runn
 
 const sharedGoldenFixture = rawGoldenFixture as unknown as GoldenVectorsFile;
 
-describe('Stage 7 Wave 7C — Shared Rust-Generated Golden Fixture Parity (v01..v10)', () => {
-  it('Class 1: Shared fixture has schema_version === 1 and all 10 canonical vector IDs with zero silent skips', () => {
+describe('Stage 7/8 — Shared Rust-Generated Golden Fixture Parity (v01..v12)', () => {
+  it('Class 1: Shared fixture has schema_version === 1 and canonical vector IDs (10 pre-merge / 12 post-merge) with zero silent skips', async () => {
+    const selfContained = await buildSelfContainedGoldenVectors();
+    const selfContainedById = new Map(selfContained.vectors.map((v) => [v.id, v]));
+
     expect(sharedGoldenFixture.schema_version).toBe(1);
     expect(sharedGoldenFixture.canonicalization_rules).toEqual({
       object_key_order: 'utf8_lexicographical_recursive',
@@ -551,8 +659,19 @@ describe('Stage 7 Wave 7C — Shared Rust-Generated Golden Fixture Parity (v01..
       null_handling: 'preserve_explicit_null_drop_undefined',
       digest: 'sha256_lowercase_hex_64',
     });
-    expect(sharedGoldenFixture.vectors).toHaveLength(10);
-    expect(sharedGoldenFixture.vectors.map((v) => v.id)).toEqual([...STAGE7_GOLDEN_VECTOR_IDS]);
+    expect(sharedGoldenFixture.vectors.length).toBeGreaterThanOrEqual(10);
+    expect(sharedGoldenFixture.vectors.length).toBeLessThanOrEqual(STAGE7_GOLDEN_VECTOR_IDS.length);
+    const expectedIds = STAGE7_GOLDEN_VECTOR_IDS.slice(0, sharedGoldenFixture.vectors.length);
+    expect(sharedGoldenFixture.vectors.map((v) => v.id)).toEqual([...expectedIds]);
+
+    for (const v of sharedGoldenFixture.vectors) {
+      const registered = selfContainedById.get(v.id);
+      expect(registered, `missing self-contained golden registration for ${v.id}`).toBeDefined();
+      if (v.stage === 'stage8') {
+        expect(v.expected_canonical_json).toBe(registered!.expected_canonical_json);
+        expect(v.expected_sha256_hex).toBe(registered!.expected_sha256_hex);
+      }
+    }
   });
 
   it.each(sharedGoldenFixture.vectors)(

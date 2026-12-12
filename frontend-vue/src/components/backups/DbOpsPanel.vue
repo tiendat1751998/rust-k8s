@@ -17,6 +17,7 @@ import {
   type DbEngine,
 } from '@/api/dbOps';
 import type { HostSummaryDto } from '@/api/hosts';
+import { CAPABILITY, RESOURCE_KIND } from '@/api/iam';
 import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
@@ -32,13 +33,32 @@ import { capitalizeLabel, formatRelativeTime, isAbortError } from '@/utils/forma
 const props = defineProps<{
   hosts: HostSummaryDto[];
   policies: BackupPolicyDto[];
-  isAdmin: boolean;
-  isOperatorOrHigher: boolean;
+  isAdmin?: boolean;
+  isOperatorOrHigher?: boolean;
   workspaceId: string;
 }>();
 
 const auth = useAuthStore();
 const appStore = useAppStore();
+
+const dbConnTarget = (conn: DbConnectionDto) => ({
+  resourceKind: RESOURCE_KIND.DB_CONNECTION,
+  resourceId: conn.id,
+  nodeId: conn.node_id,
+});
+
+const canCreateConn = computed(() => auth.can(CAPABILITY.DB_CONNECTIONS_MANAGE));
+
+function canManageConn(conn: DbConnectionDto): boolean {
+  return auth.can(CAPABILITY.DB_CONNECTIONS_MANAGE, dbConnTarget(conn));
+}
+
+function canReadDb(conn: DbConnectionDto): boolean {
+  return auth.can(
+    conn.db_engine === DB_ENGINE.REDIS ? CAPABILITY.REDIS_READ : CAPABILITY.POSTGRES_READ,
+    dbConnTarget(conn),
+  );
+}
 
 const connections = ref<DbConnectionDto[]>([]);
 const loading = ref(true);
@@ -181,7 +201,7 @@ function handleInspected(connId: string, nextStatus: DbConnectionStatus): void {
 }
 
 async function handleDeleteConn(conn: DbConnectionDto): Promise<void> {
-  if (!props.isAdmin || busyId.value) return;
+  if (!canManageConn(conn) || busyId.value) return;
   if (!auth.canBypassFourEyes) {
     if (deleteTarget.value?.id !== conn.id) {
       deleteTarget.value = conn;
@@ -307,7 +327,7 @@ defineExpose({ refreshAll });
           </button>
         </div>
         <button
-          v-if="isAdmin"
+          v-if="canCreateConn"
           type="button"
           class="btn btn-primary btn-sm"
           data-testid="add-db-conn-btn"
@@ -331,7 +351,7 @@ defineExpose({ refreshAll });
           title="No saved PostgreSQL or Redis connections"
           description="Register a strictly read-only database target to inspect schema health, run bounded queries, or stream logical dumps."
         >
-          <template v-if="isAdmin" #actions>
+          <template v-if="canCreateConn" #actions>
             <button type="button" class="btn btn-primary btn-sm" @click="editingConn = null; modalOpen = true">
               + Add DB Connection
             </button>
@@ -371,13 +391,32 @@ defineExpose({ refreshAll });
       <template #cell-inspected="{ row }">{{ formatRelativeTime(asConn(row).last_inspected_at) }}</template>
       <template #cell-actions="{ row }">
         <div class="row-actions">
-          <button type="button" class="btn btn-primary btn-xs" :data-testid="`open-db-workbench-${asConn(row).id}`" @click="workbenchConn = asConn(row)">
+          <button
+            v-if="canReadDb(asConn(row))"
+            type="button"
+            class="btn btn-primary btn-xs"
+            :data-testid="`open-db-workbench-${asConn(row).id}`"
+            @click="workbenchConn = asConn(row)"
+          >
             Open Workbench
           </button>
-          <button v-if="isAdmin" type="button" class="btn btn-secondary btn-xs" @click="editingConn = asConn(row); modalOpen = true">
+          <button
+            v-if="canManageConn(asConn(row))"
+            type="button"
+            class="btn btn-secondary btn-xs"
+            :data-testid="`edit-db-conn-${asConn(row).id}`"
+            @click="editingConn = asConn(row); modalOpen = true"
+          >
             Edit
           </button>
-          <button v-if="isAdmin" type="button" class="btn btn-danger btn-xs" :data-testid="`delete-db-conn-${asConn(row).id}`" :disabled="busyId === asConn(row).id" @click="handleDeleteConn(asConn(row))">
+          <button
+            v-if="canManageConn(asConn(row))"
+            type="button"
+            class="btn btn-danger btn-xs"
+            :data-testid="`delete-db-conn-${asConn(row).id}`"
+            :disabled="busyId === asConn(row).id"
+            @click="handleDeleteConn(asConn(row))"
+          >
             Delete
           </button>
         </div>

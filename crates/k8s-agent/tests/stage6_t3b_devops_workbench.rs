@@ -1246,7 +1246,7 @@ fn main() {
 "#;
     let pg_dump_bin = compile_rust_shim(tmp.path(), "pg_dump_wb_shim", pg_dump_src);
 
-    // Compile `redis-cli` shim rejecting `KEYS`/`HGETALL`/`SMEMBERS`, handling `SCAN MATCH`, `HSCAN`, `TYPE`/`TTL`/`GET`, and `-x SETEX` via stdin.
+    // Compile `redis-cli` shim rejecting `KEYS`/`HGETALL`/`SMEMBERS`, handling `--no-raw` `SCAN MATCH`, `HSCAN`, `TYPE`/`TTL`/`PTTL`/`MEMORY USAGE`/`GET`, and `-x SETEX` via stdin.
     let redis_src = format!(
         r#"
 use std::io::Read;
@@ -1256,11 +1256,12 @@ fn main() {{
         eprintln!("FORBIDDEN: unbounded KEYS/HGETALL/SMEMBERS must never be used");
         std::process::exit(9);
     }}
+    assert!(args.iter().any(|a| a == "--no-raw"), "redis-cli must be invoked with --no-raw, got {{args:?}}");
     let joined = args.join(" ");
     if joined.contains("SCAN 0 MATCH session:* COUNT 50") {{
-        println!("42");
-        println!("session:1");
-        println!("session:hash");
+        println!("1) \"42\"");
+        println!("2) 1) \"session:1\"");
+        println!("   2) \"session:hash\"");
         return;
     }}
     if joined.ends_with("TYPE session:1") {{
@@ -1271,24 +1272,32 @@ fn main() {{
         println!("hash");
         return;
     }}
-    if joined.contains("TTL session:") {{
-        println!("300");
+    if joined.contains("PTTL session:") {{
+        println!("(integer) 300000");
         return;
     }}
-    if joined.ends_with("GET session:1") {{
-        println!("Bearer {synth_query_tok}");
+    if joined.contains("TTL session:") {{
+        println!("(integer) 300");
+        return;
+    }}
+    if joined.contains("MEMORY USAGE session:") {{
+        println!("(integer) 128");
+        return;
+    }}
+    if joined.ends_with("GET session:1") || joined.contains("GETRANGE session:1 0 65536") {{
+        println!("\"Bearer {synth_query_tok}\"");
         return;
     }}
     if joined.ends_with("HLEN session:hash") {{
-        println!("2");
+        println!("(integer) 2");
         return;
     }}
-    if joined.ends_with("HSCAN session:hash 0 COUNT 50") {{
-        println!("0");
-        println!("user");
-        println!("alice");
-        println!("auth");
-        println!("Bearer {synth_query_tok}");
+    if joined.contains("HSCAN session:hash 0") {{
+        println!("1) \"0\"");
+        println!("2) 1) \"user\"");
+        println!("   2) \"alice\"");
+        println!("   3) \"auth\"");
+        println!("   4) \"Bearer {synth_query_tok}\"");
         return;
     }}
     if joined.contains("-x SETEX session:new 60") {{
@@ -1300,7 +1309,7 @@ fn main() {{
         return;
     }}
     if joined.ends_with("DEL session:new") || joined.ends_with("EXPIRE session:new 120") {{
-        println!("1");
+        println!("(integer) 1");
         return;
     }}
     eprintln!("unhandled redis args: {{joined}}");
@@ -1383,6 +1392,12 @@ fn main() {{
             action: RedisMutateAction::Set,
             value: Some(SecretString::from("hello_val".to_owned())),
             ttl_secs: Some(60),
+            field: None,
+            index: None,
+            count: None,
+            score: None,
+            stream_id: None,
+            stream_fields: None,
         })),
     ] {
         let resp = disp_ro
@@ -1514,6 +1529,13 @@ fn main() {{
                 credentials: DbConnectionCredentials::default(),
                 key: "session:hash".to_owned(),
                 max_items: 50,
+                cursor: 0,
+                list_offset: 0,
+                field_pattern: None,
+                stream_start: None,
+                stream_end: None,
+                stream_reverse: false,
+                zset_use_scan: false,
             })),
             tx.clone(),
             &streams,
@@ -1663,6 +1685,12 @@ fn main() {{
                     action: act,
                     value: val,
                     ttl_secs: ttl,
+                    field: None,
+                    index: None,
+                    count: None,
+                    score: None,
+                    stream_id: None,
+                    stream_fields: None,
                 })),
                 tx.clone(),
                 &streams,

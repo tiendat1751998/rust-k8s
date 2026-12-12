@@ -328,3 +328,7 @@ required-features = ["test-support"]
 [[test]]
 name = "stage8_m2_git_hub_pg16"
 required-features = ["test-support"]
+
+[[test]]
+name = "stage8_m3_db_studio_pg16"
+required-features = ["test-support"]

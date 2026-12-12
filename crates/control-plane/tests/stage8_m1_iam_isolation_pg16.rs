@@ -336,6 +336,7 @@ async fn spawn_iam_agent_peer(
                         applied: true,
                         affected_count: 1,
                         ttl_secs: req.ttl_secs.map(|t| t as i64),
+                        stream_entry_id: None,
                         duration_ms: 2,
                     })
                 }

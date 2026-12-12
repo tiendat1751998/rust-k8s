@@ -20,10 +20,11 @@ use crate::config::db_ops::{
 };
 use crate::docker_ops::truncate_utf8_bytes;
 
+use super::redis_parse::{RedisCliVal, parse_redis_cli_noraw, parse_redis_cli_noraw_truncated};
 use super::staging::{
     DumpSlotGuard, FinalizeDumpOpts, finalize_dump_file, spawn_gzip_sink, unlink_quietly,
 };
-use super::transport::{run_db_command_captured, run_db_command_captured_with_stdin};
+use super::transport::run_db_command_captured_with_stdin;
 use super::{DbExecCtx, elapsed_ms, enforce_query_output_frame_cap, internal_box};
 
 const INSPECT_SCAN_COUNT: &str = "50";
@@ -41,6 +42,7 @@ fn redis_program<'a>(ctx: &'a DbExecCtx<'_>) -> (&'a str, bool) {
 
 fn build_redis_args_with_opts(
     ctx: &DbExecCtx<'_>,
+    no_raw: bool,
     read_last_arg_stdin: bool,
     cmd_tokens: &[String],
 ) -> Vec<String> {
@@ -53,7 +55,11 @@ fn build_redis_args_with_opts(
     } else {
         ctx.effective_host.clone()
     };
-    let mut args = vec![
+    let mut args = Vec::with_capacity(cmd_tokens.len() + 14);
+    if no_raw {
+        args.push("--no-raw".to_owned());
+    }
+    args.extend([
         "--no-auth-warning".to_owned(),
         "-h".to_owned(),
         connect_host,
@@ -61,7 +67,7 @@ fn build_redis_args_with_opts(
         port.to_string(),
         "-n".to_owned(),
         db.to_string(),
-    ];
+    ]);
     if ctx.target.tls_mode.enables_redis_tls() {
         args.push("--tls".to_owned());
         if ctx.target.access_mode == DbAccessMode::HostTcp
@@ -96,59 +102,21 @@ fn build_redis_env(ctx: &DbExecCtx<'_>) -> Vec<(String, Zeroizing<String>)> {
     env
 }
 
-pub(super) async fn run_redis_cmd(
+async fn exec_redis_cli(
     ctx: &DbExecCtx<'_>,
-    cmd_tokens: &[String],
+    args: &[String],
+    stdin_bytes: Option<&[u8]>,
     timeout: Duration,
     max_bytes: usize,
 ) -> Result<(String, bool), Box<AgentResponse>> {
-    let args = build_redis_args_with_opts(ctx, false, cmd_tokens);
-    let env = build_redis_env(ctx);
-    let (primary_bin, allow_valkey_fallback) = redis_program(ctx);
-    match run_db_command_captured(ctx, primary_bin, &args, &env, timeout, max_bytes).await {
-        Ok(out) => Ok((out.stdout, out.truncated)),
-        Err(resp)
-            if allow_valkey_fallback
-                && matches!(
-                    *resp,
-                    AgentResponse::Error {
-                        code: ErrorCode::AgentUnreachable,
-                        ..
-                    }
-                ) =>
-        {
-            let out = run_db_command_captured(
-                ctx,
-                FALLBACK_VALKEY_CLI_BIN,
-                &args,
-                &env,
-                timeout,
-                max_bytes,
-            )
-            .await?;
-            Ok((out.stdout, out.truncated))
-        }
-        Err(resp) => Err(resp),
-    }
-}
-
-/// Runs `redis-cli -x <cmd_tokens...>` piping the final argument strictly over stdin (zero `argv` secret leak).
-pub(super) async fn run_redis_cmd_with_stdin(
-    ctx: &DbExecCtx<'_>,
-    cmd_tokens: &[String],
-    stdin_bytes: &[u8],
-    timeout: Duration,
-    max_bytes: usize,
-) -> Result<(String, bool), Box<AgentResponse>> {
-    let args = build_redis_args_with_opts(ctx, true, cmd_tokens);
     let env = build_redis_env(ctx);
     let (primary_bin, allow_valkey_fallback) = redis_program(ctx);
     match run_db_command_captured_with_stdin(
         ctx,
         primary_bin,
-        &args,
+        args,
         &env,
-        Some(stdin_bytes),
+        stdin_bytes,
         timeout,
         max_bytes,
     )
@@ -168,9 +136,9 @@ pub(super) async fn run_redis_cmd_with_stdin(
             let out = run_db_command_captured_with_stdin(
                 ctx,
                 FALLBACK_VALKEY_CLI_BIN,
-                &args,
+                args,
                 &env,
-                Some(stdin_bytes),
+                stdin_bytes,
                 timeout,
                 max_bytes,
             )
@@ -179,6 +147,128 @@ pub(super) async fn run_redis_cmd_with_stdin(
         }
         Err(resp) => Err(resp),
     }
+}
+
+pub(super) async fn run_redis_cmd(
+    ctx: &DbExecCtx<'_>,
+    cmd_tokens: &[String],
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<(String, bool), Box<AgentResponse>> {
+    let args = build_redis_args_with_opts(ctx, false, false, cmd_tokens);
+    exec_redis_cli(ctx, &args, None, timeout, max_bytes).await
+}
+
+/// Runs `redis-cli --no-raw <cmd_tokens...>` and returns the parsed RESP2/RESP3 AST without trapping `(error)`.
+pub(super) async fn run_redis_noraw_raw(
+    ctx: &DbExecCtx<'_>,
+    cmd_tokens: &[String],
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<(RedisCliVal, bool), Box<AgentResponse>> {
+    let args = build_redis_args_with_opts(ctx, true, false, cmd_tokens);
+    let (stdout, truncated) = exec_redis_cli(ctx, &args, None, timeout, max_bytes).await?;
+    let val = parse_redis_cli_noraw_truncated(&stdout, truncated).map_err(|msg| {
+        Box::new(AgentResponse::Error {
+            code: ErrorCode::UnprocessableEntity,
+            message: truncate_utf8_bytes(&ctx.scrub(&msg), 512),
+        })
+    })?;
+    Ok((val, truncated))
+}
+
+/// Runs `redis-cli --no-raw INFO` handling real `redis-cli`/`valkey-cli` raw multiline `INFO` text
+/// (forced raw even under `--no-raw`), quoted C-string fallback, and `(error)` trapping.
+pub(super) async fn run_redis_noraw_info_text(
+    ctx: &DbExecCtx<'_>,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<String, Box<AgentResponse>> {
+    let args = build_redis_args_with_opts(ctx, true, false, &["INFO".to_owned()]);
+    let (stdout, _) = exec_redis_cli(ctx, &args, None, timeout, max_bytes).await?;
+    let trimmed = stdout.trim_start();
+    if let Some(rest) = trimmed.strip_prefix("(error)") {
+        let msg = rest.trim();
+        return Err(Box::new(AgentResponse::Error {
+            code: ErrorCode::UnprocessableEntity,
+            message: truncate_utf8_bytes(&ctx.scrub(msg), 512),
+        }));
+    }
+    if trimmed.starts_with('"') {
+        let val = parse_redis_cli_noraw(trimmed).map_err(|msg| {
+            Box::new(AgentResponse::Error {
+                code: ErrorCode::UnprocessableEntity,
+                message: truncate_utf8_bytes(&ctx.scrub(&msg), 512),
+            })
+        })?;
+        let val = trap_redis_error(ctx, val)?;
+        return Ok(val.as_str().unwrap_or("").to_owned());
+    }
+    Ok(stdout)
+}
+
+/// Traps `(error) ...` replies from `redis-cli --no-raw` into scrubbed `UnprocessableEntity` errors.
+pub(super) fn trap_redis_error(
+    ctx: &DbExecCtx<'_>,
+    val: RedisCliVal,
+) -> Result<RedisCliVal, Box<AgentResponse>> {
+    if let RedisCliVal::Error(msg) = val {
+        return Err(Box::new(AgentResponse::Error {
+            code: ErrorCode::UnprocessableEntity,
+            message: truncate_utf8_bytes(&ctx.scrub(&msg), 512),
+        }));
+    }
+    Ok(val)
+}
+
+/// Runs `redis-cli --no-raw <cmd_tokens...>`, trapping `(error)` replies cleanly.
+pub(super) async fn run_redis_noraw(
+    ctx: &DbExecCtx<'_>,
+    cmd_tokens: &[String],
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<(RedisCliVal, bool), Box<AgentResponse>> {
+    let (val, truncated) = run_redis_noraw_raw(ctx, cmd_tokens, timeout, max_bytes).await?;
+    Ok((trap_redis_error(ctx, val)?, truncated))
+}
+
+/// Runs `redis-cli --no-raw -x <cmd_tokens...>` piping the final argument strictly over stdin (`0` secret argv bytes).
+pub(super) async fn run_redis_noraw_stdin_x(
+    ctx: &DbExecCtx<'_>,
+    cmd_tokens: &[String],
+    stdin_bytes: &[u8],
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<(RedisCliVal, bool), Box<AgentResponse>> {
+    let args = build_redis_args_with_opts(ctx, true, true, cmd_tokens);
+    let (stdout, truncated) =
+        exec_redis_cli(ctx, &args, Some(stdin_bytes), timeout, max_bytes).await?;
+    let val = parse_redis_cli_noraw(&stdout).map_err(|msg| {
+        Box::new(AgentResponse::Error {
+            code: ErrorCode::UnprocessableEntity,
+            message: truncate_utf8_bytes(&ctx.scrub(&msg), 512),
+        })
+    })?;
+    Ok((trap_redis_error(ctx, val)?, truncated))
+}
+
+/// Runs `redis-cli --no-raw` reading a single strict `sdssplitargs` hex-escaped command line from stdin (`0` secret argv bytes).
+pub(super) async fn run_redis_noraw_stdin_line(
+    ctx: &DbExecCtx<'_>,
+    stdin_line: &[u8],
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<(RedisCliVal, bool), Box<AgentResponse>> {
+    let args = build_redis_args_with_opts(ctx, true, false, &[]);
+    let (stdout, truncated) =
+        exec_redis_cli(ctx, &args, Some(stdin_line), timeout, max_bytes).await?;
+    let val = parse_redis_cli_noraw(&stdout).map_err(|msg| {
+        Box::new(AgentResponse::Error {
+            code: ErrorCode::UnprocessableEntity,
+            message: truncate_utf8_bytes(&ctx.scrub(&msg), 512),
+        })
+    })?;
+    Ok((trap_redis_error(ctx, val)?, truncated))
 }
 
 /// Inspects Redis/Valkey `INFO` sections plus bounded `SCAN 0 COUNT 50` with `TYPE`/`TTL` preview (never `KEYS *`).

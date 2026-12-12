@@ -4,9 +4,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::db_ops::{DbDumpChunkResult, DbDumpPreparedResult, DbInspectSnapshot, DbQueryOutput};
 use crate::db_ops_ext::{
-    DbActivityListResult, DbRestoreCommittedResult, DbRestoreStagedResult, DbSignalSessionResult,
-    DbTableDetailResult, DbTablesListResult, RedisBrowseKeysResult, RedisGetKeyResult,
-    RedisMutateKeyResult,
+    DbActivityListResult, DbExplainResult, DbLocksResult, DbRestoreCommittedResult,
+    DbRestoreStagedResult, DbSignalSessionResult, DbTableDetailResult, DbTablesListResult,
+    RedisBrowseKeysResult, RedisDiagnosticsResult, RedisGetKeyResult, RedisMutateKeyResult,
 };
 use crate::devsecops::{AgentTokenRotatedAck, HostBaselineSnapshot};
 use crate::docker_ops_contracts::{
@@ -196,6 +196,9 @@ pub enum AgentResponse {
     RedisKeysBrowsed(RedisBrowseKeysResult),
     RedisKeyValue(Box<RedisGetKeyResult>),
     RedisKeyMutated(RedisMutateKeyResult),
+    RedisDiagnostics(Box<RedisDiagnosticsResult>),
+    DbExplainResult(Box<DbExplainResult>),
+    DbLocksResult(Box<DbLocksResult>),
     Error {
         code: ErrorCode,
         message: String,
@@ -264,6 +267,9 @@ pub(super) fn validate_rpc_response(resp: &AgentResponse) -> Result<(), DomainEr
         AgentResponse::RedisKeysBrowsed(res) => res.validate(),
         AgentResponse::RedisKeyValue(res) => res.validate(),
         AgentResponse::RedisKeyMutated(res) => res.validate(),
+        AgentResponse::RedisDiagnostics(res) => res.validate(),
+        AgentResponse::DbExplainResult(res) => res.validate(),
+        AgentResponse::DbLocksResult(res) => res.validate(),
         _ => Ok(()),
     }
 }

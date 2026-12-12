@@ -6,6 +6,7 @@ pub mod pg_parse;
 pub mod postgres;
 pub mod redis;
 pub mod redis_browser;
+pub mod redis_parse;
 pub mod restore;
 pub mod sql_guard;
 pub mod staging;
@@ -20,15 +21,15 @@ use std::time::{Duration, Instant};
 
 use common::{
     AgentResponse, DbAccessMode, DbConnectionCredentials, DbDumpDestination, DbDumpPrepareRequest,
-    DbDumpReadChunkRequest, DbEngine, DbInspectRequest, DbInspectTableRequest,
-    DbListActivityRequest, DbListTablesRequest, DbQueryOutput, DbQueryRequest,
-    DbRestoreAbortRequest, DbRestoreBeginRequest, DbRestoreChunkRequest, DbRestoreCommitRequest,
-    DbSignalSessionRequest, DbTargetSpec, ErrorCode, InStreamRedactor, IpCidr,
-    MAX_DB_OPS_RESPONSE_FRAME_BYTES, RedisBrowseKeysRequest, RedisGetKeyRequest,
-    RedisMutateKeyRequest, SecretRefName,
+    DbDumpReadChunkRequest, DbEngine, DbExplainRequest, DbInspectLocksRequest, DbInspectRequest,
+    DbInspectTableRequest, DbListActivityRequest, DbListTablesRequest, DbQueryOutput,
+    DbQueryRequest, DbRestoreAbortRequest, DbRestoreBeginRequest, DbRestoreChunkRequest,
+    DbRestoreCommitRequest, DbSignalSessionRequest, DbTargetSpec, ErrorCode, InStreamRedactor,
+    IpCidr, MAX_DB_OPS_RESPONSE_FRAME_BYTES, RedisBrowseKeysRequest, RedisGetKeyRequest,
+    RedisInspectDiagnosticsRequest, RedisMutateKeyRequest, SecretRefName,
 };
 use secrecy::{ExposeSecret, SecretString};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -46,6 +47,13 @@ use restore::StagedRestoreManager;
 use staging::StagedDumpManager;
 
 const MIN_SCRUB_LEN: usize = 4;
+
+struct PreparedDbCtx {
+    _permit: OwnedSemaphorePermit,
+    creds: DbConnectionCredentials,
+    host: String,
+    resolved_ip: Option<IpAddr>,
+}
 
 /// Bounded, fail-closed PostgreSQL & Redis quick inspection, read-only query, workbench, and streaming dump/restore engine.
 #[derive(Clone)]
@@ -198,28 +206,46 @@ impl DbOpsService {
         self.staged.evict_expired();
     }
 
-    pub async fn inspect(&self, req: DbInspectRequest) -> AgentResponse {
-        if !self.cfg.enabled {
-            return disabled_error();
+    async fn prepare_ctx(
+        &self,
+        require_mutations: bool,
+        valid: Result<(), common::DomainError>,
+        target: &DbTargetSpec,
+        credentials: &DbConnectionCredentials,
+    ) -> Result<PreparedDbCtx, Box<AgentResponse>> {
+        if require_mutations {
+            self.require_mutations_enabled()?;
+        } else if !self.cfg.enabled {
+            return Err(Box::new(disabled_error()));
         }
-        if let Err(err) = req.validate() {
-            return AgentResponse::Error {
+        if let Err(err) = valid {
+            return Err(Box::new(AgentResponse::Error {
                 code: err.error_code(),
                 message: err.to_string(),
-            };
+            }));
         }
-        let (host, resolved_ip) = match validate_db_target_network(&self.cfg, &req.target).await {
-            Ok(pair) => pair,
-            Err(resp) => return *resp,
-        };
+        let (host, resolved_ip) = validate_db_target_network(&self.cfg, target).await?;
+        let creds = self.resolve_credentials(credentials)?;
         let Ok(_permit) = Arc::clone(&self.db_ops_sem).acquire_owned().await else {
-            return internal_resp("db ops semaphore closed");
+            return Err(Box::new(internal_resp("db ops semaphore closed")));
         };
-        let resolved_creds = match self.resolve_credentials(&req.credentials) {
-            Ok(c) => c,
+        Ok(PreparedDbCtx {
+            _permit,
+            creds,
+            host,
+            resolved_ip,
+        })
+    }
+
+    pub async fn inspect(&self, req: DbInspectRequest) -> AgentResponse {
+        let prep = match self
+            .prepare_ctx(false, req.validate(), &req.target, &req.credentials)
+            .await
+        {
+            Ok(v) => v,
             Err(resp) => return *resp,
         };
-        let ctx = DbExecCtx::new(self, &req.target, &resolved_creds, host, resolved_ip);
+        let ctx = DbExecCtx::new(self, &req.target, &prep.creds, prep.host, prep.resolved_ip);
         match req.target.engine {
             DbEngine::Postgres => postgres::inspect_postgres(&ctx).await,
             DbEngine::Redis => redis::inspect_redis(&ctx).await,
@@ -227,27 +253,14 @@ impl DbOpsService {
     }
 
     pub async fn query(&self, req: DbQueryRequest) -> AgentResponse {
-        if !self.cfg.enabled {
-            return disabled_error();
-        }
-        if let Err(err) = req.validate() {
-            return AgentResponse::Error {
-                code: err.error_code(),
-                message: err.to_string(),
-            };
-        }
-        let (host, resolved_ip) = match validate_db_target_network(&self.cfg, &req.target).await {
-            Ok(pair) => pair,
+        let prep = match self
+            .prepare_ctx(false, req.validate(), &req.target, &req.credentials)
+            .await
+        {
+            Ok(v) => v,
             Err(resp) => return *resp,
         };
-        let Ok(_permit) = Arc::clone(&self.db_ops_sem).acquire_owned().await else {
-            return internal_resp("db ops semaphore closed");
-        };
-        let resolved_creds = match self.resolve_credentials(&req.credentials) {
-            Ok(c) => c,
-            Err(resp) => return *resp,
-        };
-        let ctx = DbExecCtx::new(self, &req.target, &resolved_creds, host, resolved_ip);
+        let ctx = DbExecCtx::new(self, &req.target, &prep.creds, prep.host, prep.resolved_ip);
         match req.target.engine {
             DbEngine::Postgres => {
                 postgres::query_postgres(&ctx, req.sql.as_deref().unwrap_or("")).await
@@ -308,102 +321,50 @@ impl DbOpsService {
     }
 
     pub async fn list_tables(&self, req: DbListTablesRequest) -> AgentResponse {
-        if !self.cfg.enabled {
-            return disabled_error();
-        }
-        if let Err(err) = req.validate() {
-            return AgentResponse::Error {
-                code: err.error_code(),
-                message: err.to_string(),
-            };
-        }
-        let (host, resolved_ip) = match validate_db_target_network(&self.cfg, &req.target).await {
-            Ok(pair) => pair,
+        let prep = match self
+            .prepare_ctx(false, req.validate(), &req.target, &req.credentials)
+            .await
+        {
+            Ok(v) => v,
             Err(resp) => return *resp,
         };
-        let resolved_creds = match self.resolve_credentials(&req.credentials) {
-            Ok(c) => c,
-            Err(resp) => return *resp,
-        };
-        let Ok(_permit) = Arc::clone(&self.db_ops_sem).acquire_owned().await else {
-            return internal_resp("db ops semaphore closed");
-        };
-        let ctx = DbExecCtx::new(self, &req.target, &resolved_creds, host, resolved_ip);
+        let ctx = DbExecCtx::new(self, &req.target, &prep.creds, prep.host, prep.resolved_ip);
         pg_inspector::list_tables(&ctx, &req).await
     }
 
     pub async fn inspect_table(&self, req: DbInspectTableRequest) -> AgentResponse {
-        if !self.cfg.enabled {
-            return disabled_error();
-        }
-        if let Err(err) = req.validate() {
-            return AgentResponse::Error {
-                code: err.error_code(),
-                message: err.to_string(),
-            };
-        }
-        let (host, resolved_ip) = match validate_db_target_network(&self.cfg, &req.target).await {
-            Ok(pair) => pair,
+        let prep = match self
+            .prepare_ctx(false, req.validate(), &req.target, &req.credentials)
+            .await
+        {
+            Ok(v) => v,
             Err(resp) => return *resp,
         };
-        let resolved_creds = match self.resolve_credentials(&req.credentials) {
-            Ok(c) => c,
-            Err(resp) => return *resp,
-        };
-        let Ok(_permit) = Arc::clone(&self.db_ops_sem).acquire_owned().await else {
-            return internal_resp("db ops semaphore closed");
-        };
-        let ctx = DbExecCtx::new(self, &req.target, &resolved_creds, host, resolved_ip);
+        let ctx = DbExecCtx::new(self, &req.target, &prep.creds, prep.host, prep.resolved_ip);
         pg_inspector::inspect_table(&ctx, &req).await
     }
 
     pub async fn list_activity(&self, req: DbListActivityRequest) -> AgentResponse {
-        if !self.cfg.enabled {
-            return disabled_error();
-        }
-        if let Err(err) = req.validate() {
-            return AgentResponse::Error {
-                code: err.error_code(),
-                message: err.to_string(),
-            };
-        }
-        let (host, resolved_ip) = match validate_db_target_network(&self.cfg, &req.target).await {
-            Ok(pair) => pair,
+        let prep = match self
+            .prepare_ctx(false, req.validate(), &req.target, &req.credentials)
+            .await
+        {
+            Ok(v) => v,
             Err(resp) => return *resp,
         };
-        let resolved_creds = match self.resolve_credentials(&req.credentials) {
-            Ok(c) => c,
-            Err(resp) => return *resp,
-        };
-        let Ok(_permit) = Arc::clone(&self.db_ops_sem).acquire_owned().await else {
-            return internal_resp("db ops semaphore closed");
-        };
-        let ctx = DbExecCtx::new(self, &req.target, &resolved_creds, host, resolved_ip);
+        let ctx = DbExecCtx::new(self, &req.target, &prep.creds, prep.host, prep.resolved_ip);
         pg_inspector::list_activity(&ctx, &req).await
     }
 
     pub async fn signal_session(&self, req: DbSignalSessionRequest) -> AgentResponse {
-        if let Err(resp) = self.require_mutations_enabled() {
-            return *resp;
-        }
-        if let Err(err) = req.validate() {
-            return AgentResponse::Error {
-                code: err.error_code(),
-                message: err.to_string(),
-            };
-        }
-        let (host, resolved_ip) = match validate_db_target_network(&self.cfg, &req.target).await {
-            Ok(pair) => pair,
+        let prep = match self
+            .prepare_ctx(true, req.validate(), &req.target, &req.credentials)
+            .await
+        {
+            Ok(v) => v,
             Err(resp) => return *resp,
         };
-        let resolved_creds = match self.resolve_credentials(&req.credentials) {
-            Ok(c) => c,
-            Err(resp) => return *resp,
-        };
-        let Ok(_permit) = Arc::clone(&self.db_ops_sem).acquire_owned().await else {
-            return internal_resp("db ops semaphore closed");
-        };
-        let ctx = DbExecCtx::new(self, &req.target, &resolved_creds, host, resolved_ip);
+        let ctx = DbExecCtx::new(self, &req.target, &prep.creds, prep.host, prep.resolved_ip);
         pg_inspector::signal_session(&ctx, &req).await
     }
 
@@ -433,81 +394,86 @@ impl DbOpsService {
     }
 
     pub async fn browse_redis_keys(&self, req: RedisBrowseKeysRequest) -> AgentResponse {
-        if !self.cfg.enabled {
-            return disabled_error();
-        }
-        if let Err(err) = req.validate() {
-            return AgentResponse::Error {
-                code: err.error_code(),
-                message: err.to_string(),
-            };
-        }
-        let (host, resolved_ip) = match validate_db_target_network(&self.cfg, &req.target).await {
-            Ok(pair) => pair,
+        let prep = match self
+            .prepare_ctx(false, req.validate(), &req.target, &req.credentials)
+            .await
+        {
+            Ok(v) => v,
             Err(resp) => return *resp,
         };
-        let resolved_creds = match self.resolve_credentials(&req.credentials) {
-            Ok(c) => c,
-            Err(resp) => return *resp,
-        };
-        let Ok(_permit) = Arc::clone(&self.db_ops_sem).acquire_owned().await else {
-            return internal_resp("db ops semaphore closed");
-        };
-        let ctx = DbExecCtx::new(self, &req.target, &resolved_creds, host, resolved_ip);
+        let ctx = DbExecCtx::new(self, &req.target, &prep.creds, prep.host, prep.resolved_ip);
         redis_browser::browse_keys(&ctx, &req).await
     }
 
     pub async fn get_redis_key(&self, req: RedisGetKeyRequest) -> AgentResponse {
-        if !self.cfg.enabled {
-            return disabled_error();
-        }
-        if let Err(err) = req.validate() {
-            return AgentResponse::Error {
-                code: err.error_code(),
-                message: err.to_string(),
-            };
-        }
-        let (host, resolved_ip) = match validate_db_target_network(&self.cfg, &req.target).await {
-            Ok(pair) => pair,
+        let prep = match self
+            .prepare_ctx(false, req.validate(), &req.target, &req.credentials)
+            .await
+        {
+            Ok(v) => v,
             Err(resp) => return *resp,
         };
-        let resolved_creds = match self.resolve_credentials(&req.credentials) {
-            Ok(c) => c,
-            Err(resp) => return *resp,
-        };
-        let Ok(_permit) = Arc::clone(&self.db_ops_sem).acquire_owned().await else {
-            return internal_resp("db ops semaphore closed");
-        };
-        let ctx = DbExecCtx::new(self, &req.target, &resolved_creds, host, resolved_ip);
+        let ctx = DbExecCtx::new(self, &req.target, &prep.creds, prep.host, prep.resolved_ip);
         redis_browser::get_key(&ctx, &req).await
     }
 
     pub async fn mutate_redis_key(&self, req: RedisMutateKeyRequest) -> AgentResponse {
-        if let Err(resp) = self.require_mutations_enabled() {
-            return *resp;
-        }
-        if let Err(err) = req.validate() {
-            return AgentResponse::Error {
-                code: err.error_code(),
-                message: err.to_string(),
-            };
-        }
-        let (host, resolved_ip) = match validate_db_target_network(&self.cfg, &req.target).await {
-            Ok(pair) => pair,
+        let prep = match self
+            .prepare_ctx(true, req.validate(), &req.target, &req.credentials)
+            .await
+        {
+            Ok(v) => v,
             Err(resp) => return *resp,
         };
-        let resolved_creds = match self.resolve_credentials(&req.credentials) {
-            Ok(c) => c,
-            Err(resp) => return *resp,
-        };
-        let Ok(_permit) = Arc::clone(&self.db_ops_sem).acquire_owned().await else {
-            return internal_resp("db ops semaphore closed");
-        };
-        let mut ctx = DbExecCtx::new(self, &req.target, &resolved_creds, host, resolved_ip);
+        let mut ctx = DbExecCtx::new(self, &req.target, &prep.creds, prep.host, prep.resolved_ip);
         if let Some(ref val) = req.value {
             ctx.add_extra_scrub(val.expose_secret());
         }
+        if let Some(ref fields) = req.stream_fields {
+            for entry in fields {
+                ctx.add_extra_scrub(entry.value.expose_secret());
+            }
+        }
         redis_browser::mutate_key(&ctx, &req).await
+    }
+
+    pub async fn inspect_redis_diagnostics(
+        &self,
+        req: RedisInspectDiagnosticsRequest,
+    ) -> AgentResponse {
+        let prep = match self
+            .prepare_ctx(false, req.validate(), &req.target, &req.credentials)
+            .await
+        {
+            Ok(v) => v,
+            Err(resp) => return *resp,
+        };
+        let ctx = DbExecCtx::new(self, &req.target, &prep.creds, prep.host, prep.resolved_ip);
+        redis_browser::inspect_diagnostics(&ctx, &req).await
+    }
+
+    pub async fn explain_query(&self, req: DbExplainRequest) -> AgentResponse {
+        let prep = match self
+            .prepare_ctx(false, req.validate(), &req.target, &req.credentials)
+            .await
+        {
+            Ok(v) => v,
+            Err(resp) => return *resp,
+        };
+        let ctx = DbExecCtx::new(self, &req.target, &prep.creds, prep.host, prep.resolved_ip);
+        pg_inspector::explain_query(&ctx, &req).await
+    }
+
+    pub async fn inspect_locks(&self, req: DbInspectLocksRequest) -> AgentResponse {
+        let prep = match self
+            .prepare_ctx(false, req.validate(), &req.target, &req.credentials)
+            .await
+        {
+            Ok(v) => v,
+            Err(resp) => return *resp,
+        };
+        let ctx = DbExecCtx::new(self, &req.target, &prep.creds, prep.host, prep.resolved_ip);
+        pg_inspector::inspect_locks(&ctx, &req).await
     }
 
     pub async fn dump_read_chunk(&self, req: DbDumpReadChunkRequest) -> AgentResponse {

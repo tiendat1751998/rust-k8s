@@ -135,6 +135,11 @@ impl AgentDispatcher {
             AgentCommand::RedisBrowseKeys(req) => self.db_ops.browse_redis_keys(*req).await,
             AgentCommand::RedisGetKey(req) => self.db_ops.get_redis_key(*req).await,
             AgentCommand::RedisMutateKey(req) => self.db_ops.mutate_redis_key(*req).await,
+            AgentCommand::RedisInspectDiagnostics(req) => {
+                self.db_ops.inspect_redis_diagnostics(*req).await
+            }
+            AgentCommand::DbExplain(req) => self.db_ops.explain_query(*req).await,
+            AgentCommand::DbInspectLocks(req) => self.db_ops.inspect_locks(*req).await,
             other => return DispatchOutcome::unhandled(other),
         };
         DispatchOutcome::handled(resp)

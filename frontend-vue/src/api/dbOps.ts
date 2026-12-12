@@ -119,6 +119,19 @@ export const REDIS_MUTATE_ACTION = {
   SET: 'set',
   DELETE: 'delete',
   EXPIRE: 'expire',
+  PERSIST: 'persist',
+  HSET: 'hset',
+  HDEL: 'hdel',
+  LPUSH: 'lpush',
+  RPUSH: 'rpush',
+  LSET: 'lset',
+  LREM: 'lrem',
+  SADD: 'sadd',
+  SREM: 'srem',
+  ZADD: 'zadd',
+  ZREM: 'zrem',
+  XADD: 'xadd',
+  XDEL: 'xdel',
 } as const;
 export type RedisMutateAction = (typeof REDIS_MUTATE_ACTION)[keyof typeof REDIS_MUTATE_ACTION];
 
@@ -622,16 +635,31 @@ export interface RedisScoredMemberDto {
   score: string;
 }
 
+export interface RedisStreamFieldDto {
+  field: string;
+  value: string;
+}
+
+export interface RedisStreamEntryDto {
+  id: string;
+  fields: RedisStreamFieldDto[];
+}
+
 export interface RedisGetKeyResult {
   key: string;
   key_type: RedisKeyType;
   exists: boolean;
   ttl_secs: number;
+  pttl_ms?: number | null;
+  memory_bytes?: number | null;
   total_items: number;
   string_value?: string | null;
   list_values: string[];
   hash_entries: Record<string, string>;
   zset_entries: RedisScoredMemberDto[];
+  stream_entries?: RedisStreamEntryDto[];
+  next_cursor?: number;
+  list_offset?: number;
   truncated: boolean;
   duration_ms: number;
 }
@@ -642,6 +670,7 @@ export interface RedisMutateKeyResult {
   applied: boolean;
   affected_count: number;
   ttl_secs?: number | null;
+  stream_entry_id?: string | null;
   duration_ms: number;
 }
 
@@ -1033,7 +1062,18 @@ export function browseHostRedisKeys(
 
 export function getHostRedisKey(
   hostId: string,
-  payload: { connection_id: string; key: string; max_items?: number },
+  payload: {
+    connection_id: string;
+    key: string;
+    max_items?: number;
+    cursor?: number;
+    list_offset?: number;
+    field_pattern?: string | null;
+    stream_start?: string | null;
+    stream_end?: string | null;
+    stream_reverse?: boolean;
+    zset_use_scan?: boolean;
+  },
   signal?: AbortSignal,
 ): Promise<ApiEnvelope<RedisGetKeyResult>> {
   return apiClient.request<RedisGetKeyResult>(
@@ -1054,6 +1094,12 @@ export function mutateHostRedisKey(
     action: RedisMutateAction;
     value?: string;
     ttl_secs?: number;
+    field?: string | null;
+    index?: number | null;
+    count?: number | null;
+    score?: string | null;
+    stream_id?: string | null;
+    stream_fields?: RedisStreamFieldDto[] | null;
   },
   stepUpToken?: string,
   opts: DbOpsCallOptions = {},

@@ -12,9 +12,10 @@ use crate::db_ops::{
     DbDumpPrepareRequest, DbDumpReadChunkRequest, DbInspectRequest, DbQueryRequest,
 };
 use crate::db_ops_ext::{
-    DbInspectTableRequest, DbListActivityRequest, DbListTablesRequest, DbRestoreAbortRequest,
-    DbRestoreBeginRequest, DbRestoreChunkRequest, DbRestoreCommitRequest, DbSignalSessionRequest,
-    RedisBrowseKeysRequest, RedisGetKeyRequest, RedisMutateKeyRequest,
+    DbExplainRequest, DbInspectLocksRequest, DbInspectTableRequest, DbListActivityRequest,
+    DbListTablesRequest, DbRestoreAbortRequest, DbRestoreBeginRequest, DbRestoreChunkRequest,
+    DbRestoreCommitRequest, DbSignalSessionRequest, RedisBrowseKeysRequest, RedisGetKeyRequest,
+    RedisInspectDiagnosticsRequest, RedisMutateKeyRequest,
 };
 use crate::devsecops::{CaptureHostBaselineRequest, RotateAgentTokenRequest};
 use crate::docker_ops_contracts::{
@@ -372,6 +373,9 @@ pub enum AgentCommand {
     RedisBrowseKeys(Box<RedisBrowseKeysRequest>),
     RedisGetKey(Box<RedisGetKeyRequest>),
     RedisMutateKey(Box<RedisMutateKeyRequest>),
+    RedisInspectDiagnostics(Box<RedisInspectDiagnosticsRequest>),
+    DbExplain(Box<DbExplainRequest>),
+    DbInspectLocks(Box<DbInspectLocksRequest>),
 }
 
 const fn default_stream_docker_log_tail() -> u32 {
@@ -694,6 +698,9 @@ enum AgentCommandDef {
     RedisBrowseKeys(Box<RedisBrowseKeysRequest>),
     RedisGetKey(Box<RedisGetKeyRequest>),
     RedisMutateKey(Box<RedisMutateKeyRequest>),
+    RedisInspectDiagnostics(Box<RedisInspectDiagnosticsRequest>),
+    DbExplain(Box<DbExplainRequest>),
+    DbInspectLocks(Box<DbInspectLocksRequest>),
 }
 
 impl<'de> Deserialize<'de> for AgentCommand {

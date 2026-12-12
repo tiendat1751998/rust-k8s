@@ -12,14 +12,16 @@ use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::response::IntoResponse;
 use common::{
-    AgentCommand, AgentResponse, Capability, ClusterId, DEFAULT_DB_TABLE_PREVIEW_ROWS,
-    DbConnectionCredentials, DbEngine, DbInspectTableRequest, DbListActivityRequest,
-    DbListTablesRequest, DbSignalSessionRequest, DbTargetSpec, ErrorCode, NodeId,
-    PgSessionSignalKind,
+    AgentCommand, AgentResponse, Capability, ClusterId, DEFAULT_DB_EXPLAIN_TIMEOUT_MS,
+    DEFAULT_DB_TABLE_PREVIEW_ROWS, DbConnectionCredentials, DbEngine, DbExplainRequest,
+    DbInspectLocksRequest, DbInspectTableRequest, DbListActivityRequest, DbListTablesRequest,
+    DbSignalSessionRequest, DbTargetSpec, ErrorCode, NodeId, PgSessionSignalKind,
+    validate_pg_explain_target_sql,
 };
 use secrecy::ExposeSecret as _;
 use serde::Deserialize;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::AppState;
@@ -74,6 +76,13 @@ pub(crate) async fn resolve_host_db_target_and_creds(
     inline_target: Option<DbTargetSpec>,
     inline_credentials: Option<DbConnectionCredentials>,
 ) -> Result<(DbTargetSpec, DbConnectionCredentials), AppError> {
+    if connection_id.is_some() && inline_target.is_some() {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "specify either connection_id or inline target, not both",
+        ));
+    }
+
     let cluster_id =
         match ensure_host_node_exists_and_cluster(state, ctx.ws.workspace_id, node_id).await {
             Ok(c) => c,
@@ -99,12 +108,6 @@ pub(crate) async fn resolve_host_db_target_and_creds(
         };
 
     let (target, creds) = if let Some(conn_id) = connection_id {
-        if inline_target.is_some() {
-            return Err(AppError::new(
-                ErrorCode::InvalidInput,
-                "specify either connection_id or inline target, not both",
-            ));
-        }
         let (loaded, conn_cluster) =
             match load_db_connection_with_cluster(state, ctx.ws.workspace_id, conn_id).await {
                 Ok(pair) => pair,
@@ -127,10 +130,23 @@ pub(crate) async fn resolve_host_db_target_and_creds(
             cap,
             conn_id,
             Some(loaded.dto.node_id),
-            conn_cluster.or(cluster_id),
+            conn_cluster,
             legacy_min_role,
         )?;
         if loaded.dto.node_id != node_id {
+            if !ctx.policy.allows(
+                cap,
+                PolicyResource::Node {
+                    node_id,
+                    cluster_id,
+                },
+                legacy_min_role,
+            ) {
+                return Err(AppError::new(
+                    ErrorCode::Forbidden,
+                    "insufficient permissions for host database target",
+                ));
+            }
             return Err(AppError::new(
                 ErrorCode::InvalidInput,
                 "db connection belongs to a different host node",
@@ -204,6 +220,7 @@ pub(crate) fn map_host_db_agent_err(
         | ErrorCode::Forbidden
         | ErrorCode::NotFound
         | ErrorCode::Conflict
+        | ErrorCode::UnprocessableEntity
         | ErrorCode::RateLimited
         | ErrorCode::UpstreamTimeout => AppError::new(code, scrubbed),
         _ => AppError::new(ErrorCode::AgentUnreachable, scrubbed),
@@ -575,6 +592,202 @@ pub async fn signal_pg_session(
             tx2.commit().await?;
             Ok(ok_json(&ctx.req_id, res))
         }
+        AgentResponse::Error { code, message } => {
+            Err(map_host_db_agent_err(code, &message, Some(&credentials)))
+        }
+        other => Err(unexpected_resp_err(other)),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostDbExplainRequest {
+    #[serde(default)]
+    pub connection_id: Option<Uuid>,
+    #[serde(default)]
+    pub target: Option<DbTargetSpec>,
+    #[serde(default)]
+    pub credentials: Option<DbConnectionCredentials>,
+    pub sql: String,
+    #[serde(default)]
+    pub analyze: bool,
+    #[serde(default)]
+    pub timeout_ms: Option<u32>,
+}
+
+impl fmt::Debug for HostDbExplainRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HostDbExplainRequest")
+            .field("connection_id", &self.connection_id)
+            .field("target", &self.target)
+            .field("credentials", &"[REDACTED]")
+            .field("sql_bytes", &self.sql.len())
+            .field("analyze", &self.analyze)
+            .field("timeout_ms", &self.timeout_ms)
+            .finish()
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostDbInspectLocksRequest {
+    #[serde(default)]
+    pub connection_id: Option<Uuid>,
+    #[serde(default)]
+    pub target: Option<DbTargetSpec>,
+    #[serde(default)]
+    pub credentials: Option<DbConnectionCredentials>,
+    #[serde(default)]
+    pub only_blocking: bool,
+}
+
+impl fmt::Debug for HostDbInspectLocksRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HostDbInspectLocksRequest")
+            .field("connection_id", &self.connection_id)
+            .field("target", &self.target)
+            .field("credentials", &"[REDACTED]")
+            .field("only_blocking", &self.only_blocking)
+            .finish()
+    }
+}
+
+/// `POST /api/v1/hosts/{id}/db/explain` (`long_ops_router`, `viewer+`, `Capability::PostgresRead`, uniform 403 IAM).
+///
+/// Validates strict read-only target SQL before touching the tunnel and records `db_ops.explain.executed`
+/// with SHA-256 & byte-size metadata ONLY (NEVER logs or audits raw SQL text).
+#[tracing::instrument(skip(state, ctx, payload), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id, node_id = %raw_id))]
+pub async fn explain_pg_query(
+    State(state): State<AppState>,
+    ctx: RequestAuditCtx,
+    Path(raw_id): Path<String>,
+    payload: Result<Json<HostDbExplainRequest>, JsonRejection>,
+) -> Result<impl IntoResponse, AppError> {
+    ctx.policy
+        .require_any_scope(Capability::PostgresRead, WorkspaceRole::Viewer)?;
+    let node_id: NodeId = raw_id.parse()?;
+    let req = map_json_rejection(payload)?;
+    let conn_id = req.connection_id;
+    let (target, credentials) = resolve_host_db_target_and_creds(
+        &state,
+        &ctx,
+        node_id,
+        DbEngine::Postgres,
+        Capability::PostgresRead,
+        WorkspaceRole::Viewer,
+        conn_id,
+        req.target,
+        req.credentials,
+    )
+    .await?;
+
+    let cleaned_sql = validate_pg_explain_target_sql(&req.sql)?;
+    let sql_bytes = cleaned_sql.len();
+    let sql_sha256 = hex::encode(Sha256::digest(cleaned_sql.as_bytes()));
+    let database = target.database.clone();
+
+    let wire = DbExplainRequest {
+        target,
+        credentials: credentials.clone(),
+        sql: cleaned_sql,
+        analyze: req.analyze,
+        timeout_ms: Some(req.timeout_ms.unwrap_or(DEFAULT_DB_EXPLAIN_TIMEOUT_MS)),
+    };
+    wire.validate()?;
+
+    let resp = state
+        .tunnel_hub
+        .dispatch_rpc_in_workspace(
+            ctx.ws.workspace_id,
+            node_id,
+            AgentCommand::DbExplain(Box::new(wire)),
+            state.config.timings.db_ops_query_timeout,
+        )
+        .await?;
+    match resp {
+        AgentResponse::DbExplainResult(res) => {
+            let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
+            record_audit_event(
+                &mut tx,
+                state.audit_chain_key.as_bytes(),
+                AuditEventInsert {
+                    workspace_id: ctx.ws.workspace_id,
+                    actor_user_id: Some(ctx.auth.user_id),
+                    request_id: ctx.req_id.as_uuid(),
+                    step_up: false,
+                    action: "db_ops.explain.executed",
+                    target_type: "host_db",
+                    target_id: &node_id.to_string(),
+                    metadata: json!({
+                        "node_id": node_id,
+                        "connection_id": conn_id,
+                        "database": database,
+                        "analyze": res.analyze,
+                        "sql_bytes": sql_bytes,
+                        "sql_sha256": sql_sha256,
+                        "planning_time_ms": res.planning_time_ms,
+                        "execution_time_ms": res.execution_time_ms,
+                        "total_cost": res.total_cost,
+                        "truncated": res.truncated,
+                        "duration_ms": res.duration_ms,
+                    }),
+                    ip_addr: ctx.ip_addr,
+                },
+            )
+            .await?;
+            tx.commit().await?;
+            Ok(ok_json(&ctx.req_id, *res))
+        }
+        AgentResponse::Error { code, message } => {
+            Err(map_host_db_agent_err(code, &message, Some(&credentials)))
+        }
+        other => Err(unexpected_resp_err(other)),
+    }
+}
+
+/// `POST /api/v1/hosts/{id}/db/locks` (`viewer+`, `Capability::PostgresRead`, uniform 403 IAM).
+#[tracing::instrument(skip(state, ctx, payload), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id, node_id = %raw_id))]
+pub async fn inspect_pg_locks(
+    State(state): State<AppState>,
+    ctx: RequestAuditCtx,
+    Path(raw_id): Path<String>,
+    payload: Result<Json<HostDbInspectLocksRequest>, JsonRejection>,
+) -> Result<impl IntoResponse, AppError> {
+    ctx.policy
+        .require_any_scope(Capability::PostgresRead, WorkspaceRole::Viewer)?;
+    let node_id: NodeId = raw_id.parse()?;
+    let req = map_json_rejection(payload)?;
+    let (target, credentials) = resolve_host_db_target_and_creds(
+        &state,
+        &ctx,
+        node_id,
+        DbEngine::Postgres,
+        Capability::PostgresRead,
+        WorkspaceRole::Viewer,
+        req.connection_id,
+        req.target,
+        req.credentials,
+    )
+    .await?;
+
+    let wire = DbInspectLocksRequest {
+        target,
+        credentials: credentials.clone(),
+        only_blocking: req.only_blocking,
+    };
+    wire.validate()?;
+
+    let resp = state
+        .tunnel_hub
+        .dispatch_rpc_in_workspace(
+            ctx.ws.workspace_id,
+            node_id,
+            AgentCommand::DbInspectLocks(Box::new(wire)),
+            state.config.timings.host_ops_rpc_timeout(),
+        )
+        .await?;
+    match resp {
+        AgentResponse::DbLocksResult(res) => Ok(ok_json(&ctx.req_id, *res)),
         AgentResponse::Error { code, message } => {
             Err(map_host_db_agent_err(code, &message, Some(&credentials)))
         }

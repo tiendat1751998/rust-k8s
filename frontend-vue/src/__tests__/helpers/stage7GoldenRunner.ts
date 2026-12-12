@@ -5,7 +5,9 @@ import {
   type DbAccessMode,
   type DbTargetSha256Input,
   type RedisMutateAction,
+  type RedisStreamFieldDto,
 } from '@/api/dbOps';
+import { buildHostRedisStudioMutateApprovalPayload } from '@/api/dbStudio';
 import {
   buildRecreateContainerBindApprovalPayload,
   computeEnvOverridesSha256,
@@ -49,7 +51,7 @@ export interface GoldenVectorsFile {
 
 export interface GoldenVector {
   id: string;
-  stage: 'stage3' | 'stage5' | 'stage6';
+  stage: 'stage3' | 'stage5' | 'stage6' | 'stage8';
   action_kind: string;
   target_id: string;
   rust_handler_ref: string;
@@ -77,6 +79,8 @@ export const STAGE7_GOLDEN_VECTOR_IDS = [
   'v08_k8s_secret_mutate_merge',
   'v09_helm_install_rendered',
   'v10_db_redis_mutate_set',
+  'v11_db_redis_mutate_hset',
+  'v12_db_redis_mutate_xadd',
 ] as const;
 
 export type Stage7GoldenVectorId = (typeof STAGE7_GOLDEN_VECTOR_IDS)[number];
@@ -371,6 +375,52 @@ async function buildPayloadForVector(v: GoldenVector): Promise<Record<string, un
         action: reqStr(inp, 'action') as RedisMutateAction,
         value_sha256: valueSha256,
         ttl_secs: optNum(inp, 'ttl_secs', 'ttlSecs'),
+        target_sha256: targetSha256,
+      });
+    }
+
+    case 'v11_db_redis_mutate_hset':
+    case 'v12_db_redis_mutate_xadd': {
+      const nodeId = reqStr(inp, 'node_id', 'nodeId');
+      const redisDb = optNum(inp, 'redis_db', 'redisDb');
+      const targetRec = optRecord(inp, 'target');
+      const explicitTargetSha = optStr(inp, 'target_sha256', 'targetSha256');
+      let targetSha256: string;
+      if (targetRec) {
+        const targetInput: DbTargetSha256Input = {
+          node_id: optStr(targetRec, 'node_id', 'nodeId') ?? nodeId,
+          access_mode: reqStr(targetRec, 'access_mode', 'accessMode') as DbAccessMode,
+          container_name: optStr(targetRec, 'container_name', 'containerName'),
+          database: optStr(targetRec, 'database'),
+          host: optStr(targetRec, 'host'),
+          port: optNum(targetRec, 'port'),
+          redis_db: optNum(targetRec, 'redis_db', 'redisDb'),
+        };
+        targetSha256 = await computeDbTargetSha256(targetInput);
+      } else if (explicitTargetSha) {
+        targetSha256 = explicitTargetSha;
+      } else {
+        throw new Error(`${v.id} requires target or target_sha256`);
+      }
+
+      const rawStreamFields = pick(inp, 'stream_fields', 'streamFields');
+      const streamFields = Array.isArray(rawStreamFields)
+        ? (rawStreamFields as RedisStreamFieldDto[])
+        : null;
+
+      return buildHostRedisStudioMutateApprovalPayload({
+        node_id: nodeId,
+        redis_db: redisDb,
+        key: reqStr(inp, 'key'),
+        action: reqStr(inp, 'action') as RedisMutateAction,
+        value: optStr(inp, 'value'),
+        ttl_secs: optNum(inp, 'ttl_secs', 'ttlSecs'),
+        field: optStr(inp, 'field'),
+        index: optNum(inp, 'index'),
+        count: optNum(inp, 'count'),
+        score: optStr(inp, 'score'),
+        stream_id: optStr(inp, 'stream_id', 'streamId'),
+        stream_fields: streamFields,
         target_sha256: targetSha256,
       });
     }

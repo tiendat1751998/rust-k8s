@@ -16,6 +16,7 @@ import {
   type RestoreRunResponse,
 } from '@/api/backups';
 import { listHosts, type HostSummaryDto } from '@/api/hosts';
+import { CAPABILITY } from '@/api/iam';
 import { getWorkspaceSettings, type WorkspaceSettingsDto } from '@/api/settings';
 import { useAuthStore } from '@/stores/authStore';
 import { useAppStore } from '@/stores/appStore';
@@ -64,7 +65,32 @@ const router = useRouter();
 const auth = useAuthStore();
 const app = useAppStore();
 
-const activeTab = ref<BackupsTab>(normalizeBackupsTab(route.query.tab));
+const canReadBackups = computed(() => auth.can(CAPABILITY.BACKUPS_READ));
+const canReadHosts = computed(() => auth.can(CAPABILITY.HOSTS_READ));
+const canReadSettings = computed(() => auth.isAdmin && auth.can(CAPABILITY.SETTINGS_MANAGE));
+const canAccessDbOps = computed(() =>
+  auth.canAny([
+    CAPABILITY.POSTGRES_READ,
+    CAPABILITY.POSTGRES_WRITE,
+    CAPABILITY.REDIS_READ,
+    CAPABILITY.REDIS_WRITE,
+    CAPABILITY.DB_CONNECTIONS_MANAGE,
+  ]),
+);
+const canViewPgHa = computed(() => auth.canAny([CAPABILITY.HOSTS_READ, CAPABILITY.POSTGRES_READ]));
+
+function resolveAllowedTab(raw: unknown): BackupsTab {
+  const normalized = normalizeBackupsTab(raw);
+  if (!canReadBackups.value && canAccessDbOps.value) {
+    return BACKUPS_TAB.DB_OPS;
+  }
+  if (normalized === BACKUPS_TAB.DB_OPS && !canAccessDbOps.value && canReadBackups.value) {
+    return BACKUPS_TAB.SNAPSHOTS;
+  }
+  return normalized;
+}
+
+const activeTab = ref<BackupsTab>(resolveAllowedTab(route.query.tab));
 const dbOpsRef = ref<InstanceType<typeof DbOpsPanel> | null>(null);
 const runs = ref<BackupRunDto[]>([]);
 const runsCursor = ref<string | null>(null);
@@ -112,8 +138,22 @@ function upsertRunInList(nextRun: BackupRunDto): void {
 watch(
   () => route.query.tab,
   (q) => {
-    activeTab.value = normalizeBackupsTab(q);
+    activeTab.value = resolveAllowedTab(q);
   },
+);
+
+watch(
+  [canReadBackups, canAccessDbOps],
+  ([readsBackups, hasDbOps]) => {
+    const allowed = resolveAllowedTab(activeTab.value);
+    if (allowed !== activeTab.value) {
+      activeTab.value = allowed;
+    }
+    if (!readsBackups && hasDbOps && route.query.tab !== BACKUPS_TAB.DB_OPS) {
+      void router.replace({ query: { ...route.query, tab: BACKUPS_TAB.DB_OPS } });
+    }
+  },
+  { immediate: true },
 );
 
 const hostNames = computed(() => {
@@ -233,12 +273,20 @@ const summaryItems = computed<SummaryStripItem[]>(() => {
   ];
 });
 
-const tabs = computed(() => [
-  { id: BACKUPS_TAB.SNAPSHOTS, label: 'Snapshots', count: runs.value.length },
-  { id: BACKUPS_TAB.POLICIES, label: 'Policies', count: policies.value.length },
-  { id: BACKUPS_TAB.STORAGE, label: 'Storage & X25519 Keys' },
-  { id: BACKUPS_TAB.DB_OPS, label: 'Database Ops' },
-]);
+const tabs = computed(() => {
+  const items: Array<{ id: BackupsTab; label: string; count?: number }> = [];
+  if (canReadBackups.value) {
+    items.push(
+      { id: BACKUPS_TAB.SNAPSHOTS, label: 'Snapshots', count: runs.value.length },
+      { id: BACKUPS_TAB.POLICIES, label: 'Policies', count: policies.value.length },
+      { id: BACKUPS_TAB.STORAGE, label: 'Storage & X25519 Keys' },
+    );
+  }
+  if (canAccessDbOps.value) {
+    items.push({ id: BACKUPS_TAB.DB_OPS, label: 'Database Ops' });
+  }
+  return items;
+});
 
 const isDbOpsTab = computed(() => activeTab.value === BACKUPS_TAB.DB_OPS);
 
@@ -251,6 +299,7 @@ function handleSyncOrRefresh(): void {
 }
 
 async function refreshStorageSummaryOnly(): Promise<void> {
+  if (!canReadBackups.value) return;
   const reqWs = auth.workspaceId;
   const reqSignal = controller?.signal;
   try {
@@ -265,7 +314,7 @@ async function refreshStorageSummaryOnly(): Promise<void> {
 }
 
 async function refreshRunsOnly(): Promise<void> {
-  if (pollInFlight) return;
+  if (!canReadBackups.value || pollInFlight) return;
   const reqWs = auth.workspaceId;
   const reqController = controller;
   pollInFlight = true;
@@ -291,21 +340,38 @@ async function loadAll(): Promise<void> {
   const reqController = new AbortController();
   controller = reqController;
   const reqWs = auth.workspaceId;
-  loading.value = true;
   errorMessage.value = null;
+
+  if (!canReadBackups.value && !canReadHosts.value && !canReadSettings.value) {
+    runs.value = [];
+    policies.value = [];
+    storageSummary.value = null;
+    hosts.value = [];
+    settings.value = null;
+    loading.value = false;
+    return;
+  }
+
+  loading.value = true;
   try {
     const [runRes, polRes, sumRes, hostRes, setRes] = await Promise.all([
-      listBackupRuns({ limit: 100 }, reqController.signal),
-      listBackupPolicies({ limit: 100 }, reqController.signal),
-      getBackupStorageSummary(reqController.signal).catch(() => null),
-      listHosts({ limit: 100 }, reqController.signal).catch(() => null),
-      auth.isAdmin ? getWorkspaceSettings(reqController.signal).catch(() => null) : Promise.resolve(null),
+      canReadBackups.value ? listBackupRuns({ limit: 100 }, reqController.signal) : Promise.resolve(null),
+      canReadBackups.value ? listBackupPolicies({ limit: 100 }, reqController.signal) : Promise.resolve(null),
+      canReadBackups.value ? getBackupStorageSummary(reqController.signal).catch(() => null) : Promise.resolve(null),
+      canReadHosts.value ? listHosts({ limit: 100 }, reqController.signal).catch(() => null) : Promise.resolve(null),
+      canReadSettings.value ? getWorkspaceSettings(reqController.signal).catch(() => null) : Promise.resolve(null),
     ]);
     if (reqController.signal.aborted || auth.workspaceId !== reqWs) return;
-    runs.value = Array.isArray(runRes.data) ? runRes.data : [];
-    runsCursor.value = runRes.meta.next_cursor ?? null;
-    runsHasMore.value = Boolean(runRes.meta.has_more);
-    policies.value = Array.isArray(polRes.data) ? polRes.data : [];
+    if (runRes) {
+      runs.value = Array.isArray(runRes.data) ? runRes.data : [];
+      runsCursor.value = runRes.meta.next_cursor ?? null;
+      runsHasMore.value = Boolean(runRes.meta.has_more);
+    } else {
+      runs.value = [];
+      runsCursor.value = null;
+      runsHasMore.value = false;
+    }
+    policies.value = polRes && Array.isArray(polRes.data) ? polRes.data : [];
     storageSummary.value = sumRes && isValidStorageSummary(sumRes.data) ? sumRes.data : null;
     if (hostRes?.data) hosts.value = hostRes.data;
     settings.value = setRes?.data ?? null;
@@ -349,7 +415,7 @@ watch(
 );
 
 async function loadMoreRuns(): Promise<void> {
-  if (!runsCursor.value) return;
+  if (!canReadBackups.value || !runsCursor.value) return;
   try {
     const res = await listBackupRuns({ cursor: runsCursor.value, limit: 100 });
     runs.value = [...runs.value, ...(res.data ?? [])];
@@ -491,6 +557,7 @@ onUnmounted(() => {
     <PageHeader title="Backups">
       <template #actions>
         <router-link
+          v-if="canViewPgHa"
           to="/hosts?tab=pg-ha"
           class="btn btn-secondary btn-sm"
           data-testid="backups-pg-ha-link"
@@ -499,7 +566,7 @@ onUnmounted(() => {
           <span>PG HA Replication</span>
         </router-link>
         <button
-          v-if="auth.isAdmin && activeTab === 'policies'"
+          v-if="auth.isAdmin && canReadBackups && activeTab === BACKUPS_TAB.POLICIES"
           type="button"
           class="btn btn-primary btn-sm"
           data-testid="new-policy-btn"

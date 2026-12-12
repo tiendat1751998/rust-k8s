@@ -7,6 +7,7 @@ pub mod compose_guard;
 mod compose_yaml_parser;
 pub mod db_ops;
 pub mod db_ops_ext;
+mod db_ops_ext_wire;
 pub mod devsecops;
 pub mod docker_ops_contracts;
 mod docker_ops_wire;
@@ -132,25 +133,36 @@ pub use db_ops::{
     MAX_DB_OPS_RESPONSE_FRAME_BYTES, MAX_DB_QUERY_BYTES, MAX_DB_QUERY_OUTPUT_BYTES,
     MAX_DB_QUERY_ROWS, MAX_DB_STAGED_DUMPS, MAX_REDIS_COLLECTION_ITEMS, MAX_REDIS_DUMP_KEYS,
     MAX_REDIS_SCAN_COUNT, MAX_REDIS_SLOWLOG_COUNT, PgActiveQueryDto, PgTableStatDto,
-    RedisKeyPreviewDto, RedisReadOnlyCommand, ValidatedPgReadOnlySql, validate_pg_readonly_sql,
-    validate_redis_readonly_command,
+    RedisKeyPreviewDto, RedisReadOnlyCommand, ValidatedPgReadOnlySql,
+    validate_pg_explain_target_sql, validate_pg_readonly_sql, validate_redis_readonly_command,
 };
 pub use db_ops_ext::{
     DB_RESTORE_CHUNK_BYTES, DB_RESTORE_EXEC_TIMEOUT_SECS, DB_RESTORE_SESSION_TTL_SECS,
-    DEFAULT_DB_TABLE_PREVIEW_ROWS, DEFAULT_REDIS_BROWSE_COUNT, DbActivityListResult,
-    DbInspectTableRequest, DbListActivityRequest, DbListTablesRequest, DbRestoreAbortRequest,
-    DbRestoreBeginRequest, DbRestoreChunkRequest, DbRestoreCommitRequest, DbRestoreCommittedResult,
-    DbRestoreStagedResult, DbSignalSessionRequest, DbSignalSessionResult, DbTableDetailResult,
-    DbTablesListResult, MAX_DB_ACTIVITY_ROWS, MAX_DB_LIST_TABLES, MAX_DB_RESTORE_BYTES,
-    MAX_DB_RESTORE_CHUNK_B64_LEN, MAX_DB_RESTORE_OUTPUT_BYTES, MAX_DB_RESTORE_SESSIONS,
-    MAX_DB_TABLE_PREVIEW_ROWS, MAX_PG_IDENTIFIER_LEN, MAX_REDIS_BROWSE_COUNT, MAX_REDIS_GET_ITEMS,
-    MAX_REDIS_GET_VALUE_BYTES, MAX_REDIS_KEY_BYTES, MAX_REDIS_MUTATE_VALUE_BYTES,
-    MAX_REDIS_TTL_SECS, MAX_STREAM_DB_DUMP_BYTES, MIN_DB_RESTORE_EXEC_TIMEOUT_SECS,
-    PgSessionActivityDto, PgSessionSignalKind, PgTableColumnDto, PgTableIndexDto,
-    PgTableListEntryDto, RedisBrowseKeysRequest, RedisBrowseKeysResult, RedisGetKeyRequest,
-    RedisGetKeyResult, RedisKeyType, RedisMutateAction, RedisMutateKeyRequest,
-    RedisMutateKeyResult, RedisScoredMemberDto, quote_pg_identifier, validate_pg_identifier,
-    validate_redis_key, validate_redis_match_pattern,
+    DEFAULT_DB_EXPLAIN_TIMEOUT_MS, DEFAULT_DB_TABLE_PREVIEW_ROWS, DEFAULT_REDIS_BROWSE_COUNT,
+    DEFAULT_REDIS_SLOWLOG_COUNT, DbActivityListResult, DbExplainRequest, DbExplainResult,
+    DbInspectLocksRequest, DbInspectTableRequest, DbListActivityRequest, DbListTablesRequest,
+    DbLocksResult, DbRestoreAbortRequest, DbRestoreBeginRequest, DbRestoreChunkRequest,
+    DbRestoreCommitRequest, DbRestoreCommittedResult, DbRestoreStagedResult,
+    DbSignalSessionRequest, DbSignalSessionResult, DbTableDetailResult, DbTablesListResult,
+    MAX_DB_ACTIVITY_ROWS, MAX_DB_EXPLAIN_JSON_BYTES, MAX_DB_EXPLAIN_JSON_DEPTH,
+    MAX_DB_EXPLAIN_TIMEOUT_MS, MAX_DB_LIST_TABLES, MAX_DB_LOCKS_QUERY_PREVIEW_BYTES,
+    MAX_DB_LOCKS_ROWS, MAX_DB_RESTORE_BYTES, MAX_DB_RESTORE_CHUNK_B64_LEN,
+    MAX_DB_RESTORE_OUTPUT_BYTES, MAX_DB_RESTORE_SESSIONS, MAX_DB_TABLE_PREVIEW_ROWS,
+    MAX_PG_IDENTIFIER_LEN, MAX_REDIS_BROWSE_COUNT, MAX_REDIS_DIAGNOSTICS_SLOWLOG_COUNT,
+    MAX_REDIS_FIELD_BYTES, MAX_REDIS_GET_ITEMS, MAX_REDIS_GET_VALUE_BYTES, MAX_REDIS_KEY_BYTES,
+    MAX_REDIS_LIST_OFFSET, MAX_REDIS_LREM_COUNT_ABS, MAX_REDIS_LSET_INDEX_ABS,
+    MAX_REDIS_MUTATE_VALUE_BYTES, MAX_REDIS_SCORE_LEN, MAX_REDIS_STREAM_ENTRY_FIELDS,
+    MAX_REDIS_STREAM_FIELD_BYTES, MAX_REDIS_STREAM_ID_LEN, MAX_REDIS_STREAM_MUTATION_FIELDS,
+    MAX_REDIS_TTL_SECS, MAX_STREAM_DB_DUMP_BYTES, MIN_DB_EXPLAIN_TIMEOUT_MS,
+    MIN_DB_RESTORE_EXEC_TIMEOUT_SECS, PgLockSessionDto, PgSessionActivityDto, PgSessionSignalKind,
+    PgTableColumnDto, PgTableIndexDto, PgTableListEntryDto, RedisBrowseKeysRequest,
+    RedisBrowseKeysResult, RedisDiagnosticsResult, RedisGetKeyRequest, RedisGetKeyResult,
+    RedisInspectDiagnosticsRequest, RedisKeyType, RedisMutateAction, RedisMutateKeyRequest,
+    RedisMutateKeyResult, RedisScoredMemberDto, RedisSlowlogEntryDto, RedisStreamEntryDto,
+    RedisStreamFieldDto, RedisStreamMutationField, check_json_max_depth, quote_pg_identifier,
+    validate_pg_identifier, validate_redis_field_name, validate_redis_key,
+    validate_redis_match_pattern, validate_redis_score, validate_redis_stream_bound,
+    validate_redis_stream_id,
 };
 pub use devsecops::{
     AgentTokenRotatedAck, CaptureHostBaselineRequest, HostBaselineSnapshot,

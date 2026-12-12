@@ -353,6 +353,107 @@
       "stage": "stage6",
       "target_id": "11111111-1111-4111-8111-111111111101:cache:feature-flags",
       "ts_builder_fn": "buildHostRedisMutateApprovalPayload"
+    },
+    {
+      "action_kind": "db_ops.redis.mutate",
+      "builder_inputs": {
+        "action": "hset",
+        "count": null,
+        "field": "plan_tier",
+        "index": null,
+        "key": "session:profile:42",
+        "node_id": "11111111-1111-4111-8111-111111111101",
+        "redis_db": 2,
+        "score": null,
+        "stream_id": null,
+        "target": {
+          "access_mode": "docker_container",
+          "container_name": "redis-cache-01",
+          "engine": "redis",
+          "redis_db": 2,
+          "tls_mode": "disable"
+        },
+        "target_sha256": "6b276d87aa0052895da0ee5a40bf956aee9e25bc91a75cf37f07a04f98bb2769",
+        "ttl_secs": null,
+        "value": "enterprise",
+        "value_sha256": "9b97ac5e767e5393cd0eed09a8e51b6f3775eba38f792593ea016e8ba9e996b0"
+      },
+      "expected_canonical_json": "{\"action\":\"hset\",\"count\":null,\"field\":\"plan_tier\",\"index\":null,\"key\":\"session:profile:42\",\"node_id\":\"11111111-1111-4111-8111-111111111101\",\"redis_db\":2,\"score\":null,\"stream_id\":null,\"target_sha256\":\"6b276d87aa0052895da0ee5a40bf956aee9e25bc91a75cf37f07a04f98bb2769\",\"ttl_secs\":null,\"value_sha256\":\"9b97ac5e767e5393cd0eed09a8e51b6f3775eba38f792593ea016e8ba9e996b0\"}",
+      "expected_payload": {
+        "action": "hset",
+        "count": null,
+        "field": "plan_tier",
+        "index": null,
+        "key": "session:profile:42",
+        "node_id": "11111111-1111-4111-8111-111111111101",
+        "redis_db": 2,
+        "score": null,
+        "stream_id": null,
+        "target_sha256": "6b276d87aa0052895da0ee5a40bf956aee9e25bc91a75cf37f07a04f98bb2769",
+        "ttl_secs": null,
+        "value_sha256": "9b97ac5e767e5393cd0eed09a8e51b6f3775eba38f792593ea016e8ba9e996b0"
+      },
+      "expected_sha256_hex": "54a35c2e468b15e9c1d2a1dc27211b252b30daaf87ca027a27579b4db98a73bf",
+      "id": "v11_db_redis_mutate_hset",
+      "rust_handler_ref": "crates/control-plane/src/db_ops/redis_browser.rs::mutate_redis_key",
+      "stage": "stage8",
+      "target_id": "11111111-1111-4111-8111-111111111101:session:profile:42",
+      "ts_builder_fn": "buildHostRedisStudioMutateApprovalPayload"
+    },
+    {
+      "action_kind": "db_ops.redis.mutate",
+      "builder_inputs": {
+        "action": "xadd",
+        "count": null,
+        "field": null,
+        "index": null,
+        "key": "stream:orders",
+        "node_id": "11111111-1111-4111-8111-111111111101",
+        "redis_db": 2,
+        "score": null,
+        "stream_fields": [
+          {
+            "field": "event",
+            "value": "order_created"
+          },
+          {
+            "field": "amount",
+            "value": "4999"
+          }
+        ],
+        "stream_id": "*",
+        "target": {
+          "access_mode": "docker_container",
+          "container_name": "redis-cache-01",
+          "engine": "redis",
+          "redis_db": 2,
+          "tls_mode": "disable"
+        },
+        "target_sha256": "6b276d87aa0052895da0ee5a40bf956aee9e25bc91a75cf37f07a04f98bb2769",
+        "ttl_secs": null,
+        "value_sha256": "058ffa1329960f56babab2c97295b278faddffb2643ad13ae9002560f15cac98"
+      },
+      "expected_canonical_json": "{\"action\":\"xadd\",\"count\":null,\"field\":null,\"index\":null,\"key\":\"stream:orders\",\"node_id\":\"11111111-1111-4111-8111-111111111101\",\"redis_db\":2,\"score\":null,\"stream_id\":\"*\",\"target_sha256\":\"6b276d87aa0052895da0ee5a40bf956aee9e25bc91a75cf37f07a04f98bb2769\",\"ttl_secs\":null,\"value_sha256\":\"058ffa1329960f56babab2c97295b278faddffb2643ad13ae9002560f15cac98\"}",
+      "expected_payload": {
+        "action": "xadd",
+        "count": null,
+        "field": null,
+        "index": null,
+        "key": "stream:orders",
+        "node_id": "11111111-1111-4111-8111-111111111101",
+        "redis_db": 2,
+        "score": null,
+        "stream_id": "*",
+        "target_sha256": "6b276d87aa0052895da0ee5a40bf956aee9e25bc91a75cf37f07a04f98bb2769",
+        "ttl_secs": null,
+        "value_sha256": "058ffa1329960f56babab2c97295b278faddffb2643ad13ae9002560f15cac98"
+      },
+      "expected_sha256_hex": "78a35ed60de70a37b1f4af646296cf9d8b551e25cfbc91120bb4a5a34f3155eb",
+      "id": "v12_db_redis_mutate_xadd",
+      "rust_handler_ref": "crates/control-plane/src/db_ops/redis_browser.rs::mutate_redis_key",
+      "stage": "stage8",
+      "target_id": "11111111-1111-4111-8111-111111111101:stream:orders",
+      "ts_builder_fn": "buildHostRedisStudioMutateApprovalPayload"
     }
   ]
 }

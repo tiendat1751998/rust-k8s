@@ -37,7 +37,7 @@ use crate::auth::StepUpVerified;
 use crate::error::AppError;
 use crate::workloads::rbac_scope::RequestAuditCtx;
 
-const MIN_SCRUB_LEN: usize = 4;
+pub(crate) const MIN_SCRUB_LEN: usize = 4;
 const DEFAULT_PG_PORT: u16 = 5432;
 const DEFAULT_REDIS_PORT: u16 = 6379;
 
@@ -687,6 +687,10 @@ pub fn router() -> Router<AppState> {
             post(pg_inspector::signal_pg_session),
         )
         .route(
+            "/api/v1/hosts/{id}/db/locks",
+            post(pg_inspector::inspect_pg_locks),
+        )
+        .route(
             "/api/v1/hosts/{id}/db/restore/begin",
             post(restore::begin_pg_restore),
         )
@@ -710,9 +714,13 @@ pub fn router() -> Router<AppState> {
             "/api/v1/hosts/{id}/db/redis/mutate",
             post(redis_browser::mutate_redis_key).layer(DefaultBodyLimit::max(128 * 1024)),
         )
+        .route(
+            "/api/v1/hosts/{id}/db/redis/diagnostics",
+            post(redis_browser::inspect_redis_diagnostics),
+        )
 }
 
-/// Long-ops (`300s`-timeout) routes for live inspect, read-only query, chunked dump, and restore commit.
+/// Long-ops (`300s`-timeout) routes for live inspect, read-only query, explain, chunked dump, and restore commit.
 pub fn long_ops_router() -> Router<AppState> {
     Router::new()
         .route(
@@ -726,6 +734,10 @@ pub fn long_ops_router() -> Router<AppState> {
         .route(
             "/api/v1/db-ops/connections/{id}/dump",
             post(dump::dump_connection),
+        )
+        .route(
+            "/api/v1/hosts/{id}/db/explain",
+            post(pg_inspector::explain_pg_query),
         )
         .route(
             "/api/v1/hosts/{id}/db/restore/commit",

@@ -1,8 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-//! Stage 7 Permanent Contract Gate — 10 Canonical 4-Eyes/Step-Up Wire Golden Vectors + PG16 Round-Trip.
+//! Stage 7 Permanent Contract Gate — 12 Canonical 4-Eyes/Step-Up Wire Golden Vectors + PG16 Round-Trip.
 //!
-//! Locks 1:1 FE<->BE JSON canonicalization and SHA-256 parity across all 10 high-risk mutations,
+//! Locks 1:1 FE<->BE JSON canonicalization and SHA-256 parity across all 12 high-risk mutations,
 //! verified strictly against real Rust `canonical_payload_sha256` and live PG16 `change_requests`
 //! (create -> peer approve -> single-use atomic consume + cross-workspace + 1-byte tamper + dual-task
 //! concurrent consume race proving strictly 1 winner).
@@ -18,7 +18,8 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use common::{
     ClusterId, ContainerPortBinding, DbAccessMode, DbEngine, DbTargetSpec, DbTlsMode,
     DockerPortProtocol, DockerRestartPolicy, FirewallDirection, FirewallProtocol,
-    FirewallRuleAction, NodeId, RedisMutateAction, UserId, WorkspaceId, sha256_hex,
+    FirewallRuleAction, NodeId, RedisMutateAction, RedisStreamMutationField, UserId, WorkspaceId,
+    sha256_hex,
 };
 use control_plane::approvals::{
     ACTION_DOCKER_CONTAINER_BIND_MOUNT, ACTION_DOCKER_CONTAINER_REMOVE, ACTION_HELM_INSTALL,
@@ -31,6 +32,9 @@ use control_plane::auth::rbac::X_WORKSPACE_ID_HEADER;
 use control_plane::build_router;
 use control_plane::db::begin_workspace_tx;
 use control_plane::db_ops::compute_db_target_sha256;
+use control_plane::db_ops::redis_browser::{
+    build_redis_mutate_approval_payload, compute_redis_mutate_value_sha256,
+};
 use control_plane::workloads::k8s_explorer::K8sExplorerKind;
 use control_plane::workloads::k8s_secrets::{SecretUpdateMode, compute_entries_sha256};
 use pg_test_helpers::{
@@ -38,6 +42,7 @@ use pg_test_helpers::{
     teardown_lifo,
 };
 use reqwest::Client;
+use secrecy::SecretString;
 use serde_json::{Value, json};
 use stage6_t3b_support::{
     build_s6b_test_state, create_and_approve_four_eyes, create_test_session_jwt, setup_ws_and_user,
@@ -441,6 +446,110 @@ fn build_canonical_golden_fixture() -> Value {
         }),
     );
 
+    // v11: DB Redis Mutate (HSET) — Stage 8.3 12-key canonical payload locking field & value_sha256
+    let hset_val = SecretString::from("enterprise".to_owned());
+    let hset_val_sha =
+        compute_redis_mutate_value_sha256(RedisMutateAction::Hset, Some(&hset_val), None)
+            .unwrap()
+            .unwrap();
+    let v11_payload = build_redis_mutate_approval_payload(
+        node_1,
+        Some(2),
+        "session:profile:42",
+        RedisMutateAction::Hset,
+        Some(&hset_val_sha),
+        None,
+        &redis_target_sha,
+        Some("plan_tier"),
+        None,
+        None,
+        None,
+        None,
+    );
+    let v11 = build_vector(
+        "v11_db_redis_mutate_hset",
+        "stage8",
+        ACTION_REDIS_MUTATE,
+        &format!("{node_1}:session:profile:42"),
+        "crates/control-plane/src/db_ops/redis_browser.rs::mutate_redis_key",
+        "buildHostRedisStudioMutateApprovalPayload",
+        json!({
+            "node_id": node_1,
+            "target": &redis_target,
+            "redis_db": 2,
+            "key": "session:profile:42",
+            "action": RedisMutateAction::Hset,
+            "field": "plan_tier",
+            "value": "enterprise",
+            "value_sha256": &hset_val_sha,
+            "ttl_secs": null,
+            "index": null,
+            "count": null,
+            "score": null,
+            "stream_id": null,
+            "target_sha256": &redis_target_sha,
+        }),
+        v11_payload,
+    );
+
+    // v12: DB Redis Mutate (XADD) — Stage 8.3 12-key canonical payload locking stream_id & compact JSON pairs sha256
+    let xadd_fields = vec![
+        RedisStreamMutationField {
+            field: "event".to_owned(),
+            value: SecretString::from("order_created".to_owned()),
+        },
+        RedisStreamMutationField {
+            field: "amount".to_owned(),
+            value: SecretString::from("4999".to_owned()),
+        },
+    ];
+    let xadd_val_sha =
+        compute_redis_mutate_value_sha256(RedisMutateAction::Xadd, None, Some(&xadd_fields))
+            .unwrap()
+            .unwrap();
+    let v12_payload = build_redis_mutate_approval_payload(
+        node_1,
+        Some(2),
+        "stream:orders",
+        RedisMutateAction::Xadd,
+        Some(&xadd_val_sha),
+        None,
+        &redis_target_sha,
+        None,
+        None,
+        None,
+        None,
+        Some("*"),
+    );
+    let v12 = build_vector(
+        "v12_db_redis_mutate_xadd",
+        "stage8",
+        ACTION_REDIS_MUTATE,
+        &format!("{node_1}:stream:orders"),
+        "crates/control-plane/src/db_ops/redis_browser.rs::mutate_redis_key",
+        "buildHostRedisStudioMutateApprovalPayload",
+        json!({
+            "node_id": node_1,
+            "target": &redis_target,
+            "redis_db": 2,
+            "key": "stream:orders",
+            "action": RedisMutateAction::Xadd,
+            "field": null,
+            "index": null,
+            "count": null,
+            "score": null,
+            "stream_id": "*",
+            "stream_fields": [
+                { "field": "event", "value": "order_created" },
+                { "field": "amount", "value": "4999" },
+            ],
+            "value_sha256": &xadd_val_sha,
+            "ttl_secs": null,
+            "target_sha256": &redis_target_sha,
+        }),
+        v12_payload,
+    );
+
     json!({
         "schema_version": 1,
         "canonicalization_rules": {
@@ -449,7 +558,7 @@ fn build_canonical_golden_fixture() -> Value {
             "null_handling": "preserve_explicit_null_drop_undefined",
             "digest": "sha256_lowercase_hex_64",
         },
-        "vectors": [v01, v02, v03, v04, v05, v06, v07, v08, v09, v10],
+        "vectors": [v01, v02, v03, v04, v05, v06, v07, v08, v09, v10, v11, v12],
     })
 }
 
@@ -470,7 +579,7 @@ fn stage7_wire_golden_fixture_matches_canonical_rust_digests() {
     let vectors = on_disk["vectors"]
         .as_array()
         .expect("vectors must be an array");
-    assert_eq!(vectors.len(), 10, "expected exactly 10 golden vectors");
+    assert_eq!(vectors.len(), 12, "expected exactly 12 golden vectors");
 
     for vec_entry in vectors {
         let id = vec_entry["id"].as_str().unwrap();
@@ -506,7 +615,7 @@ async fn stage7_wire_golden_pg16_create_approve_consume_tamper_rls_and_concurren
         serde_json::from_str(&fs::read_to_string(&path).expect("golden fixture must exist"))
             .expect("valid golden fixture JSON");
     let vectors = fixture["vectors"].as_array().unwrap();
-    assert_eq!(vectors.len(), 10);
+    assert_eq!(vectors.len(), 12);
 
     let ws_a = WorkspaceId::new_v4();
     let ws_b = WorkspaceId::new_v4();
@@ -544,7 +653,7 @@ async fn stage7_wire_golden_pg16_create_approve_consume_tamper_rls_and_concurren
             let a1_jwt = create_test_session_jwt(&mig, &state, ws_a, admin1).await;
             let a2_jwt = create_test_session_jwt(&mig, &state, ws_a, admin2).await;
 
-            // Class 1: All 10 vectors round-trip through real HTTP create -> approve -> PG16 atomic consume
+            // Class 1: All 12 vectors round-trip through real HTTP create -> approve -> PG16 atomic consume
             for vec_entry in vectors {
                 let id = vec_entry["id"].as_str().unwrap();
                 let action_kind = vec_entry["action_kind"].as_str().unwrap();

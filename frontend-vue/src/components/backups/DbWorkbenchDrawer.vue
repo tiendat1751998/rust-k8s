@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onUnmounted, ref, useId, watch } from 'vue';
+import { computed, onBeforeUnmount, ref, useId, watch } from 'vue';
 import { APPROVAL_UUID_REGEX } from '@/api/approvals';
 import type { BackupPolicyDto } from '@/api/backups';
 import {
@@ -27,6 +27,7 @@ import {
   type DbQueryOutput,
   type RedisReadOnlyCommand,
 } from '@/api/dbOps';
+import { CAPABILITY, RESOURCE_KIND } from '@/api/iam';
 import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
@@ -34,9 +35,11 @@ import CopyButton from '@/components/common/CopyButton.vue';
 import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
 import SlideOverDrawer from '@/components/common/SlideOverDrawer.vue';
 import PgTableExplorer from '@/components/backups/db/PgTableExplorer.vue';
-import PgActivityPanel from '@/components/backups/db/PgActivityPanel.vue';
+import PgMultiTabSqlStudio from '@/components/backups/db/PgMultiTabSqlStudio.vue';
+import PgLocksInspector from '@/components/backups/db/PgLocksInspector.vue';
 import PgRestoreModal from '@/components/backups/db/PgRestoreModal.vue';
-import RedisKeyBrowser from '@/components/backups/db/RedisKeyBrowser.vue';
+import RedisKeyStudioPanel from '@/components/backups/db/RedisKeyStudioPanel.vue';
+import RedisDiagnosticsPanel from '@/components/backups/db/RedisDiagnosticsPanel.vue';
 import { formatBytes, isAbortError } from '@/utils/format';
 
 const SUBTAB = {
@@ -44,35 +47,18 @@ const SUBTAB = {
   TABLES: 'tables',
   ACTIVITY: 'activity',
   REDIS_KEYS: 'redis_keys',
+  REDIS_DIAGNOSTICS: 'redis_diagnostics',
   CONSOLE: 'console',
   DUMP: 'dump',
 } as const;
 type WorkbenchSubTab = (typeof SUBTAB)[keyof typeof SUBTAB];
 
-const PG_SAMPLE_CHIPS: readonly { id: string; label: string; sql: string }[] = [
-  {
-    id: 'tables',
-    label: 'Tables',
-    sql: 'SELECT schemaname, relname, n_live_tup FROM pg_stat_user_tables ORDER BY n_live_tup DESC LIMIT 50',
-  },
-  {
-    id: 'size',
-    label: 'DB Size',
-    sql: 'SELECT current_database() AS db, pg_size_pretty(pg_database_size(current_database())) AS size',
-  },
-  {
-    id: 'queries',
-    label: 'Active Queries',
-    sql: "SELECT pid, usename, state, left(query, 120) AS query FROM pg_stat_activity WHERE state <> 'idle' LIMIT 25",
-  },
-];
-
 const props = defineProps<{
   open: boolean;
   connection: DbConnectionDto | null;
   policies: BackupPolicyDto[];
-  isAdmin: boolean;
-  isOperatorOrHigher: boolean;
+  isAdmin?: boolean;
+  isOperatorOrHigher?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -83,7 +69,6 @@ const emit = defineEmits<{
 const auth = useAuthStore();
 const appStore = useAppStore();
 const uid = useId();
-const sqlInputId = `db-sql-${uid}`;
 const redisCmdId = `db-rcmd-${uid}`;
 const redisArgsId = `db-rargs-${uid}`;
 const s3UriId = `db-s3uri-${uid}`;
@@ -98,7 +83,6 @@ type DumpMode = (typeof DUMP_MODE)[keyof typeof DUMP_MODE];
 const activeSubTab = ref<WorkbenchSubTab>(SUBTAB.OVERVIEW);
 const snapshot = ref<DbInspectSnapshot | null>(null);
 const queryOutput = ref<DbQueryOutput | null>(null);
-const sqlDraft = ref(PG_SAMPLE_CHIPS[0].sql);
 const redisCmd = ref<RedisReadOnlyCommand>(REDIS_CMD.PING);
 const redisArgsDraft = ref('');
 const dumpMode = ref<DumpMode>(DUMP_MODE.DOWNLOAD);
@@ -130,6 +114,39 @@ let dumpCtrl: AbortController | null = null;
 let awaitingStepUp = false;
 
 const targetSha256 = ref<string | null>(null);
+
+const connTarget = computed(() =>
+  props.connection
+    ? {
+        resourceKind: RESOURCE_KIND.DB_CONNECTION,
+        resourceId: props.connection.id,
+        nodeId: props.connection.node_id,
+      }
+    : undefined,
+);
+
+const isPostgres = computed(() => props.connection?.db_engine === DB_ENGINE.POSTGRES);
+const isRedis = computed(() => props.connection?.db_engine === DB_ENGINE.REDIS);
+
+const canReadDb = computed(() => {
+  if (!props.connection || !connTarget.value) return false;
+  return auth.can(
+    props.connection.db_engine === DB_ENGINE.REDIS
+      ? CAPABILITY.REDIS_READ
+      : CAPABILITY.POSTGRES_READ,
+    connTarget.value,
+  );
+});
+
+const canWriteDb = computed(() => {
+  if (!props.connection || !connTarget.value) return false;
+  return auth.can(
+    props.connection.db_engine === DB_ENGINE.REDIS
+      ? CAPABILITY.REDIS_WRITE
+      : CAPABILITY.POSTGRES_WRITE,
+    connTarget.value,
+  );
+});
 
 watch(
   () =>
@@ -165,8 +182,18 @@ watch(
   { immediate: true },
 );
 
-const isPostgres = computed(() => props.connection?.db_engine === DB_ENGINE.POSTGRES);
-const isRedis = computed(() => props.connection?.db_engine === DB_ENGINE.REDIS);
+watch(canReadDb, (readable) => {
+  if (!readable && activeSubTab.value !== SUBTAB.OVERVIEW) {
+    activeSubTab.value = SUBTAB.OVERVIEW;
+  }
+});
+
+watch(canWriteDb, (writable) => {
+  if (!writable && activeSubTab.value === SUBTAB.DUMP) {
+    activeSubTab.value = SUBTAB.OVERVIEW;
+  }
+});
+
 const defaultS3Uri = computed(() =>
   props.connection ? resolveDefaultDumpS3Uri(props.policies, props.connection.node_id) : null,
 );
@@ -200,7 +227,7 @@ const dumpTargetId = computed(() =>
 );
 
 const dumpApprovalPayload = computed<Record<string, unknown> | null>(() => {
-  if (!props.connection || !props.isAdmin) return null;
+  if (!props.connection || !canWriteDb.value) return null;
   if (dumpMode.value === DUMP_MODE.STREAM) {
     if (!targetSha256.value) return null;
     return buildHostDbStreamDumpApprovalPayload(props.connection, targetSha256.value);
@@ -255,7 +282,6 @@ watch(
     restoreModalOpen.value = false;
     activeSubTab.value = SUBTAB.OVERVIEW;
     if (isOpen && props.connection) {
-      sqlDraft.value = PG_SAMPLE_CHIPS[0].sql;
       redisCmd.value = REDIS_CMD.PING;
       redisArgsDraft.value = '';
     }
@@ -264,10 +290,9 @@ watch(
 );
 
 onBeforeUnmount(() => abortAllAsync());
-onUnmounted(() => abortAllAsync());
 
 async function handleInspect(): Promise<void> {
-  if (!props.connection || inspecting.value) return;
+  if (!props.connection || inspecting.value || !canReadDb.value) return;
   const connId = props.connection.id;
   const myEpoch = drawerEpoch;
   inspecting.value = true;
@@ -288,8 +313,8 @@ async function handleInspect(): Promise<void> {
   }
 }
 
-async function handleRunQuery(): Promise<void> {
-  if (!props.connection || querying.value || !props.isOperatorOrHigher) return;
+async function handleRunRedisConsole(): Promise<void> {
+  if (!props.connection || !isRedis.value || querying.value || !canReadDb.value) return;
   const connId = props.connection.id;
   const myEpoch = drawerEpoch;
   querying.value = true;
@@ -298,15 +323,16 @@ async function handleRunQuery(): Promise<void> {
   const ctrl = new AbortController();
   queryCtrl = ctrl;
   try {
-    const body = isPostgres.value
-      ? { sql: sqlDraft.value }
-      : { redis_command: redisCmd.value, redis_args: parseRedisArgsLine(redisArgsDraft.value) };
+    const body = {
+      redis_command: redisCmd.value,
+      redis_args: parseRedisArgsLine(redisArgsDraft.value),
+    };
     const res = await queryDbConnection(connId, body, ctrl.signal);
     if (!isCurrent(myEpoch, connId) || ctrl.signal.aborted) return;
     queryOutput.value = res.data;
   } catch (err) {
     if (isAbortError(err) || !isCurrent(myEpoch, connId)) return;
-    queryError.value = err instanceof Error ? err.message : 'Read-only query failed.';
+    queryError.value = err instanceof Error ? err.message : 'Read-only Redis command failed.';
   } finally {
     if (myEpoch === drawerEpoch) querying.value = false;
   }
@@ -332,8 +358,8 @@ async function handleStartDump(): Promise<void> {
     return;
   }
   if (!props.connection || dumping.value) return;
-  if (!props.isAdmin) {
-    dumpError.value = 'Workspace Admin role is required to trigger logical database dumps.';
+  if (!canWriteDb.value) {
+    dumpError.value = 'Database write capability is required to trigger logical database dumps.';
     return;
   }
   if (!auth.canBypassFourEyes && !APPROVAL_UUID_REGEX.test(dumpApprovalId.value.trim())) {
@@ -414,8 +440,8 @@ async function handleStartDump(): Promise<void> {
 async function handleStreamPgDump(): Promise<void> {
   if (!props.connection || !isPostgres.value || streamingDump.value || dumping.value) return;
   dumpMode.value = DUMP_MODE.STREAM;
-  if (!props.isAdmin) {
-    dumpError.value = 'Workspace Admin role is required to stream logical database dumps.';
+  if (!canWriteDb.value) {
+    dumpError.value = 'PostgreSQL write capability is required to stream logical database dumps.';
     return;
   }
   if (!auth.canBypassFourEyes && !APPROVAL_UUID_REGEX.test(dumpApprovalId.value.trim())) {
@@ -474,38 +500,121 @@ async function handleStreamPgDump(): Promise<void> {
 <template>
   <SlideOverDrawer
     :open="open"
-    :title="connection ? `${connection.name} · Workbench` : 'Database Workbench'"
+    :title="connection ? `${connection.name} · Studio Workbench` : 'Database Workbench'"
     :subtitle="connection ? `${dbEngineLabel(connection.db_engine)} · ${dbAccessModeLabel(connection.access_mode)} · ${connection.container_name || `${connection.host}:${connection.port}`}` : ''"
-    width="min(960px, 100vw)"
+    width="min(1140px, 100vw)"
     @close="emit('close')"
   >
     <div v-if="connection" class="wb-stack">
       <div class="subtab-bar" role="tablist" aria-label="Database workbench sections">
-        <button type="button" role="tab" class="subtab-btn" :aria-selected="activeSubTab === SUBTAB.OVERVIEW" data-testid="db-subtab-overview" @click="activeSubTab = SUBTAB.OVERVIEW">
-          Overview &amp; Schema
+        <button
+          type="button"
+          role="tab"
+          class="subtab-btn"
+          :aria-selected="activeSubTab === SUBTAB.OVERVIEW"
+          data-testid="db-subtab-overview"
+          @click="activeSubTab = SUBTAB.OVERVIEW"
+        >
+          Overview
         </button>
-        <button v-if="isPostgres" type="button" role="tab" class="subtab-btn" :aria-selected="activeSubTab === SUBTAB.TABLES" data-testid="db-subtab-tables" @click="activeSubTab = SUBTAB.TABLES">
+
+        <!-- PostgreSQL 16 Deep Studio Subtabs -->
+        <button
+          v-if="isPostgres && canReadDb"
+          type="button"
+          role="tab"
+          class="subtab-btn"
+          :aria-selected="activeSubTab === SUBTAB.CONSOLE"
+          data-testid="db-subtab-console"
+          @click="activeSubTab = SUBTAB.CONSOLE"
+        >
+          SQL &amp; EXPLAIN Studio
+        </button>
+        <button
+          v-if="isPostgres && canReadDb"
+          type="button"
+          role="tab"
+          class="subtab-btn"
+          :aria-selected="activeSubTab === SUBTAB.TABLES"
+          data-testid="db-subtab-tables"
+          @click="activeSubTab = SUBTAB.TABLES"
+        >
           Table Explorer
         </button>
-        <button v-if="isPostgres" type="button" role="tab" class="subtab-btn" :aria-selected="activeSubTab === SUBTAB.ACTIVITY" data-testid="db-subtab-activity" @click="activeSubTab = SUBTAB.ACTIVITY">
-          Active Sessions
+        <button
+          v-if="isPostgres && canReadDb"
+          type="button"
+          role="tab"
+          class="subtab-btn"
+          :aria-selected="activeSubTab === SUBTAB.ACTIVITY"
+          data-testid="db-subtab-activity"
+          @click="activeSubTab = SUBTAB.ACTIVITY"
+        >
+          Locks &amp; Activity
         </button>
-        <button v-if="isRedis" type="button" role="tab" class="subtab-btn" :aria-selected="activeSubTab === SUBTAB.REDIS_KEYS" data-testid="db-subtab-redis-keys" @click="activeSubTab = SUBTAB.REDIS_KEYS">
-          Key Browser
+
+        <!-- Redis 8 Deep Studio Subtabs -->
+        <button
+          v-if="isRedis && canReadDb"
+          type="button"
+          role="tab"
+          class="subtab-btn"
+          :aria-selected="activeSubTab === SUBTAB.REDIS_KEYS"
+          data-testid="db-subtab-redis-keys"
+          @click="activeSubTab = SUBTAB.REDIS_KEYS"
+        >
+          Redis 8 Studio
         </button>
-        <button type="button" role="tab" class="subtab-btn" :aria-selected="activeSubTab === SUBTAB.CONSOLE" data-testid="db-subtab-console" @click="activeSubTab = SUBTAB.CONSOLE">
+        <button
+          v-if="isRedis && canReadDb"
+          type="button"
+          role="tab"
+          class="subtab-btn"
+          :aria-selected="activeSubTab === SUBTAB.REDIS_DIAGNOSTICS"
+          data-testid="db-subtab-redis-diagnostics"
+          @click="activeSubTab = SUBTAB.REDIS_DIAGNOSTICS"
+        >
+          Diagnostics &amp; Slowlog
+        </button>
+        <button
+          v-if="isRedis && canReadDb"
+          type="button"
+          role="tab"
+          class="subtab-btn"
+          :aria-selected="activeSubTab === SUBTAB.CONSOLE"
+          data-testid="db-subtab-console"
+          @click="activeSubTab = SUBTAB.CONSOLE"
+        >
           Read-Only Console
         </button>
-        <button v-if="isAdmin" type="button" role="tab" class="subtab-btn" :aria-selected="activeSubTab === SUBTAB.DUMP" data-testid="db-subtab-dump" @click="activeSubTab = SUBTAB.DUMP">
+
+        <button
+          v-if="canWriteDb"
+          type="button"
+          role="tab"
+          class="subtab-btn"
+          :aria-selected="activeSubTab === SUBTAB.DUMP"
+          data-testid="db-subtab-dump"
+          @click="activeSubTab = SUBTAB.DUMP"
+        >
           {{ isPostgres ? 'Dump & Restore' : 'Logical Dump' }}
         </button>
       </div>
 
-      <!-- SUBTAB 1: OVERVIEW & SCHEMA -->
+      <!-- SUBTAB: OVERVIEW -->
       <section v-if="activeSubTab === SUBTAB.OVERVIEW" class="section-stack">
         <div class="toolbar-row">
-          <span class="badge badge-emerald"><BaseIcon name="lock" :size="12" /><span>Strict Read-Only</span></span>
-          <button type="button" class="btn btn-primary btn-xs" data-testid="db-inspect-now-btn" :disabled="inspecting" @click="handleInspect">
+          <div class="chip-row">
+            <span class="badge badge-emerald"><BaseIcon name="lock" :size="12" /><span>Strict Read-Only Default</span></span>
+            <span v-if="canWriteDb" class="badge badge-sky font-mono">Write Governance Enabled</span>
+          </div>
+          <button
+            type="button"
+            class="btn btn-primary btn-xs"
+            data-testid="db-inspect-now-btn"
+            :disabled="inspecting || !canReadDb"
+            @click="handleInspect"
+          >
             <span v-if="inspecting" class="spinner" aria-hidden="true" />
             <BaseIcon v-else name="activity" :size="13" />
             <span>Inspect Now</span>
@@ -594,66 +703,80 @@ async function handleStreamPgDump(): Promise<void> {
         </template>
       </section>
 
+      <!-- SUBTAB: PG MULTI-TAB SQL & EXPLAIN STUDIO -->
+      <section v-else-if="activeSubTab === SUBTAB.CONSOLE && isPostgres && canReadDb" class="section-stack">
+        <PgMultiTabSqlStudio
+          :connection="connection"
+          :can-read-db="canReadDb"
+          :workspace-id="auth.workspaceId"
+          :open="open"
+        />
+      </section>
+
       <!-- SUBTAB: PG TABLE EXPLORER -->
-      <section v-else-if="activeSubTab === SUBTAB.TABLES && isPostgres" class="section-stack">
+      <section v-else-if="activeSubTab === SUBTAB.TABLES && isPostgres && canReadDb" class="section-stack">
         <PgTableExplorer :connection="connection" />
       </section>
 
-      <!-- SUBTAB: PG ACTIVE SESSIONS -->
-      <section v-else-if="activeSubTab === SUBTAB.ACTIVITY && isPostgres" class="section-stack">
-        <PgActivityPanel :connection="connection" :is-admin="isAdmin" />
+      <!-- SUBTAB: PG LOCKS & ACTIVITY -->
+      <section v-else-if="activeSubTab === SUBTAB.ACTIVITY && isPostgres && canReadDb" class="section-stack">
+        <PgLocksInspector :connection="connection" :can-write-db="canWriteDb" :open="open" />
       </section>
 
-      <!-- SUBTAB: REDIS KEY BROWSER -->
-      <section v-else-if="activeSubTab === SUBTAB.REDIS_KEYS && isRedis" class="section-stack">
-        <RedisKeyBrowser :connection="connection" :is-admin="isAdmin" />
+      <!-- SUBTAB: REDIS 8 DEEP STUDIO -->
+      <section v-else-if="activeSubTab === SUBTAB.REDIS_KEYS && isRedis && canReadDb" class="section-stack">
+        <RedisKeyStudioPanel :connection="connection" :can-write-db="canWriteDb" :open="open" />
       </section>
 
-      <!-- SUBTAB 2: READ-ONLY CONSOLE -->
-      <section v-else-if="activeSubTab === SUBTAB.CONSOLE" class="section-stack">
-        <div v-if="!isOperatorOrHigher" class="card pad-card">
-          Operator or Admin role is required to execute read-only console queries.
+      <!-- SUBTAB: REDIS DIAGNOSTICS & SLOWLOG -->
+      <section v-else-if="activeSubTab === SUBTAB.REDIS_DIAGNOSTICS && isRedis && canReadDb" class="section-stack">
+        <RedisDiagnosticsPanel :connection="connection" />
+      </section>
+
+      <!-- SUBTAB: REDIS READ-ONLY CONSOLE (19 ALLOWLISTED VERBS) -->
+      <section v-else-if="activeSubTab === SUBTAB.CONSOLE && isRedis && canReadDb" class="section-stack">
+        <div v-if="!canReadDb" class="card pad-card">
+          Redis read capability (<code>redis:read</code>) is required to execute read-only console commands.
         </div>
 
-        <template v-if="isPostgres">
-          <div class="chip-row">
-            <button
-              v-for="chip in PG_SAMPLE_CHIPS"
-              :key="chip.id"
-              type="button"
-              class="btn btn-secondary btn-xs"
-              :data-testid="`pg-chip-${chip.id}`"
-              @click="sqlDraft = chip.sql"
+        <div class="form-grid-2">
+          <div class="field-group">
+            <label :for="redisCmdId" class="field-label">Allowlisted Read-Only Command (19 Verbs)</label>
+            <select
+              :id="redisCmdId"
+              v-model="redisCmd"
+              class="select font-mono"
+              data-testid="redis-cmd-select"
+              :disabled="querying || !canReadDb"
             >
-              {{ chip.label }}
-            </button>
+              <option v-for="cmd in REDIS_READONLY_COMMANDS" :key="cmd.value" :value="cmd.value">{{ cmd.label }}</option>
+            </select>
           </div>
           <div class="field-group">
-            <label :for="sqlInputId" class="field-label">Read-Only PostgreSQL Statement (SELECT / WITH / EXPLAIN / SHOW)</label>
-            <textarea :id="sqlInputId" v-model="sqlDraft" class="textarea font-mono" rows="4" data-testid="pg-sql-textarea" :disabled="querying || !isOperatorOrHigher" />
+            <label :for="redisArgsId" class="field-label">Arguments</label>
+            <input
+              :id="redisArgsId"
+              v-model="redisArgsDraft"
+              type="text"
+              class="input font-mono"
+              :placeholder="activeRedisCmdMeta.argsHint"
+              data-testid="redis-args-input"
+              :disabled="querying || !canReadDb"
+            />
           </div>
-        </template>
-
-        <template v-else>
-          <div class="form-grid-2">
-            <div class="field-group">
-              <label :for="redisCmdId" class="field-label">Allowlisted Read-Only Command (19 Verbs)</label>
-              <select :id="redisCmdId" v-model="redisCmd" class="select font-mono" data-testid="redis-cmd-select" :disabled="querying || !isOperatorOrHigher">
-                <option v-for="cmd in REDIS_READONLY_COMMANDS" :key="cmd.value" :value="cmd.value">{{ cmd.label }}</option>
-              </select>
-            </div>
-            <div class="field-group">
-              <label :for="redisArgsId" class="field-label">Arguments</label>
-              <input :id="redisArgsId" v-model="redisArgsDraft" type="text" class="input font-mono" :placeholder="activeRedisCmdMeta.argsHint" data-testid="redis-args-input" :disabled="querying || !isOperatorOrHigher" />
-            </div>
-          </div>
-        </template>
+        </div>
 
         <div class="toolbar-row">
-          <span class="sub-copy">Bounded output: max 200 rows / 256 KiB; strict read-only transaction enforced server-side.</span>
-          <button type="button" class="btn btn-primary btn-xs" data-testid="db-run-query-btn" :disabled="querying || !isOperatorOrHigher" @click="handleRunQuery">
+          <span class="sub-copy">Bounded output: max 200 items / 256 KiB; strict allowlist enforced server-side.</span>
+          <button
+            type="button"
+            class="btn btn-primary btn-xs"
+            data-testid="db-run-query-btn"
+            :disabled="querying || !canReadDb"
+            @click="handleRunRedisConsole"
+          >
             <span v-if="querying" class="spinner" aria-hidden="true" />
-            <span>{{ isPostgres ? 'Run Read-Only Query' : 'Execute' }}</span>
+            <span>Execute</span>
           </button>
         </div>
 
@@ -663,28 +786,16 @@ async function handleStreamPgDump(): Promise<void> {
 
         <div v-if="queryOutput" class="section-stack" data-testid="db-query-result">
           <div class="chip-row">
-            <span class="badge badge-neutral font-mono">{{ queryOutput.row_count }} rows</span>
+            <span class="badge badge-neutral font-mono">{{ queryOutput.row_count }} items</span>
             <span class="badge badge-neutral font-mono">{{ queryOutput.duration_ms }} ms</span>
             <span v-if="queryOutput.truncated" class="badge badge-amber">Truncated</span>
           </div>
-          <div v-if="queryOutput.columns.length > 0" class="table-scroll-wrapper">
-            <table class="operational-table">
-              <thead>
-                <tr><th v-for="col in queryOutput.columns" :key="col" scope="col">{{ col }}</th></tr>
-              </thead>
-              <tbody>
-                <tr v-for="(r, rIdx) in queryOutput.rows" :key="rIdx">
-                  <td v-for="(cell, cIdx) in r" :key="cIdx" class="font-mono">{{ cell ?? 'NULL' }}</td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-          <pre v-else class="output-pre font-mono">{{ queryOutput.raw_output ?? '(empty output)' }}</pre>
+          <pre class="output-pre font-mono">{{ queryOutput.raw_output ?? '(empty output)' }}</pre>
         </div>
       </section>
 
-      <!-- SUBTAB 3: LOGICAL DUMP (ADMIN-ONLY) -->
-      <section v-else-if="isAdmin" class="section-stack">
+      <!-- SUBTAB: LOGICAL DUMP & RESTORE (canWriteDb) -->
+      <section v-else-if="activeSubTab === SUBTAB.DUMP && canWriteDb" class="section-stack">
         <div class="card pad-card">
           <span class="field-label">Logical Dump Destination</span>
           <div class="radio-row">
@@ -776,7 +887,7 @@ async function handleStreamPgDump(): Promise<void> {
     </div>
 
     <PgRestoreModal
-      v-if="isAdmin && isPostgres"
+      v-if="canWriteDb && isPostgres"
       :open="restoreModalOpen"
       :connection="connection"
       @close="restoreModalOpen = false"
@@ -787,8 +898,8 @@ async function handleStreamPgDump(): Promise<void> {
 <style scoped>
 .wb-stack, .section-stack { display: flex; flex-direction: column; gap: 12px; }
 .subtab-bar { display: flex; gap: 8px; border-bottom: 1px solid var(--color-border-subtle); padding-bottom: 8px; flex-wrap: wrap; }
-.subtab-btn { height: 32px; padding: 0 12px; border-radius: var(--rounded-md); border: 1px solid transparent; background: transparent; color: var(--text-secondary); font-size: var(--text-caption); font-weight: 500; }
-.subtab-btn:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+.subtab-btn { height: 32px; padding: 0 12px; border-radius: var(--rounded-md); border: 1px solid transparent; background: transparent; color: var(--text-secondary); font-size: var(--text-caption); font-weight: 500; cursor: pointer; }
+.subtab-btn:focus-visible { outline: var(--focus-ring-width) solid var(--focus-ring); outline-offset: 2px; }
 .subtab-btn[aria-selected="true"] { background-color: var(--bg-card); border-color: var(--color-border-strong); color: var(--text-primary); font-weight: 600; }
 .toolbar-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .chip-row, .radio-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
@@ -798,14 +909,13 @@ async function handleStreamPgDump(): Promise<void> {
 .kpi-lbl { font-size: 11px; color: var(--text-muted); text-transform: uppercase; }
 .kpi-val { font-size: var(--text-body-sm); color: var(--text-primary); word-break: break-word; }
 .pad-card { padding: 14px; display: flex; flex-direction: column; gap: 8px; }
-.muted-empty { color: var(--text-secondary); font-size: var(--text-body-sm); }
-.form-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
-.query-item { display: flex; flex-direction: column; gap: 4px; padding: 8px; border-radius: var(--rounded-sm); background-color: var(--bg-field); font-size: 12px; }
-.output-pre { margin: 0; padding: 12px; border-radius: var(--rounded-md); background-color: var(--bg-terminal); border: 1px solid var(--color-border-subtle); color: var(--text-secondary); font-size: 12px; max-height: 280px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
-.summary-meta { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--text-secondary); word-break: break-all; }
+.muted-empty, .sub-copy { font-size: var(--text-caption); color: var(--text-muted); margin: 0; }
+.form-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.query-item { display: flex; flex-direction: column; gap: 4px; padding: 8px; border-radius: var(--rounded-sm); background-color: var(--bg-field); border: 1px solid var(--color-border-subtle); font-size: 11px; }
+.output-pre { margin: 0; padding: 10px; border-radius: var(--rounded-md); background-color: var(--bg-terminal); border: 1px solid var(--color-border-subtle); font-size: 12px; max-height: 240px; overflow: auto; white-space: pre-wrap; }
+.summary-meta { display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
 .sha-row { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.sub-copy { font-size: 11px; color: var(--text-muted); }
-.empty-cell { text-align: center; color: var(--text-muted); padding: 18px 12px; }
+.empty-cell { text-align: center; color: var(--text-muted); padding: 16px 12px; }
 @media (max-width: 767.98px) {
   .form-grid-2 { grid-template-columns: 1fr; }
   .subtab-btn { min-height: 44px; }

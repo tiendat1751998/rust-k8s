@@ -25,15 +25,17 @@ use chrono::{Duration as ChronoDuration, Utc};
 use common::{
     AgentCommand, AgentResponse, ChmodHostPathResult, ComposeActionKind, ComposeDeployStatus,
     ComposeStackActionResult, ContainerLiveStatsDto, CopyHostPathResult, DbActivityListResult,
-    DbRestoreCommittedResult, DbRestoreStagedResult, DbSignalSessionResult, DbTableDetailResult,
-    DbTablesListResult, DockerContainerLiveStatsSnapshot, DockerNetworkDetailDto,
-    DockerNetworkEndpointDto, DockerNetworkIpamPoolDto, DockerVolumeUsageItem,
-    DockerVolumeUsageReport, ErrorCode, FrameKind, HostArchiveExtractedResult, HostArchiveResult,
-    HostFileChunk, HostFileEntryKind, HostFileSearchHit, HostFileSearchResult, MoveHostPathResult,
-    NodeHealthSummary, NodeId, PgSessionActivityDto, PgTableColumnDto, PgTableListEntryDto,
-    RecreateContainerResult, RedisBrowseKeysResult, RedisGetKeyResult, RedisKeyPreviewDto,
-    RedisKeyType, RedisMutateKeyResult, RpcResponse, StreamOutputChunk, TUNNEL_PROTOCOL_VERSION,
-    TunnelFrame, TunnelHeartbeat, UserId, WorkspaceId, sha256_hex,
+    DbExplainResult, DbLocksResult, DbRestoreCommittedResult, DbRestoreStagedResult,
+    DbSignalSessionResult, DbTableDetailResult, DbTablesListResult,
+    DockerContainerLiveStatsSnapshot, DockerNetworkDetailDto, DockerNetworkEndpointDto,
+    DockerNetworkIpamPoolDto, DockerVolumeUsageItem, DockerVolumeUsageReport, ErrorCode, FrameKind,
+    HostArchiveExtractedResult, HostArchiveResult, HostFileChunk, HostFileEntryKind,
+    HostFileSearchHit, HostFileSearchResult, MoveHostPathResult, NodeHealthSummary, NodeId,
+    PgLockSessionDto, PgSessionActivityDto, PgTableColumnDto, PgTableListEntryDto,
+    RecreateContainerResult, RedisBrowseKeysResult, RedisDiagnosticsResult, RedisGetKeyResult,
+    RedisKeyPreviewDto, RedisKeyType, RedisMutateAction, RedisMutateKeyResult,
+    RedisSlowlogEntryDto, RpcResponse, StreamOutputChunk, TUNNEL_PROTOCOL_VERSION, TunnelFrame,
+    TunnelHeartbeat, UserId, WorkspaceId, sha256_hex,
 };
 use control_plane::AppState;
 use control_plane::auth::rbac::X_WORKSPACE_ID_HEADER;
@@ -655,25 +657,111 @@ fn handle_peer_rpc(cmd: AgentCommand, trace: &Arc<Mutex<PeerTrace>>) -> AgentRes
                 key_type: RedisKeyType::String,
                 exists: true,
                 ttl_secs: 600,
+                pttl_ms: Some(600_000),
+                memory_bytes: Some(128),
                 total_items: 1,
+                next_cursor: 0,
+                list_offset: req.list_offset,
                 string_value: Some("active".to_owned()),
                 list_values: Vec::new(),
                 hash_entries: BTreeMap::new(),
                 zset_entries: Vec::new(),
+                stream_entries: Vec::new(),
                 truncated: false,
                 duration_ms: 2,
             }))
         }
         AgentCommand::RedisMutateKey(req) => {
             g.commands.push("RedisMutateKey".to_owned());
+            let stream_entry_id = if req.action == RedisMutateAction::Xadd {
+                Some("1700000000000-0".to_owned())
+            } else {
+                None
+            };
             AgentResponse::RedisKeyMutated(RedisMutateKeyResult {
                 key: req.key,
                 action: req.action,
                 applied: true,
                 affected_count: 1,
                 ttl_secs: req.ttl_secs.map(|t| t as i64),
+                stream_entry_id,
                 duration_ms: 3,
             })
+        }
+        AgentCommand::RedisInspectDiagnostics(req) => {
+            g.commands.push("RedisInspectDiagnostics".to_owned());
+            AgentResponse::RedisDiagnostics(Box::new(RedisDiagnosticsResult {
+                server_version: "8.0.0".to_owned(),
+                uptime_secs: 86_400,
+                used_memory_bytes: 2_097_152,
+                used_memory_peak_bytes: 4_194_304,
+                used_memory_rss_bytes: 5_242_880,
+                maxmemory_bytes: 67_108_864,
+                mem_fragmentation_ratio: Some("1.25".to_owned()),
+                connected_clients: 12,
+                blocked_clients: 0,
+                instantaneous_ops_per_sec: 450,
+                keyspace_hits: 10_000,
+                keyspace_misses: 500,
+                evicted_keys: 0,
+                expired_keys: 42,
+                total_keys: 320,
+                slowlog_entries: vec![RedisSlowlogEntryDto {
+                    id: 1,
+                    timestamp_unix: 1_700_000_000,
+                    duration_us: 12_500,
+                    command_preview: format!("GET session:hot (limit={})", req.slowlog_count),
+                    client_addr: Some("127.0.0.1:45120".to_owned()),
+                    client_name: Some("api".to_owned()),
+                }],
+                slowlog_truncated: false,
+                captured_at: Utc::now(),
+                duration_ms: 4,
+            }))
+        }
+        AgentCommand::DbExplain(req) => {
+            g.commands.push("DbExplain".to_owned());
+            AgentResponse::DbExplainResult(Box::new(DbExplainResult {
+                analyze: req.analyze,
+                planning_time_ms: Some(0.15),
+                execution_time_ms: req.analyze.then_some(0.42),
+                total_cost: Some(12.5),
+                plan_json: json!([{
+                    "Plan": { "Node Type": "Result", "Total Cost": 12.5 },
+                    "Planning Time": 0.15
+                }]),
+                truncated: false,
+                duration_ms: 5,
+            }))
+        }
+        AgentCommand::DbInspectLocks(req) => {
+            g.commands.push("DbInspectLocks".to_owned());
+            let locks = vec![PgLockSessionDto {
+                pid: 4002,
+                usename: Some("app_user".to_owned()),
+                datname: Some("appdb".to_owned()),
+                state: Some("active".to_owned()),
+                wait_event_type: Some("Lock".to_owned()),
+                wait_event: Some("transactionid".to_owned()),
+                blocking_pids: vec![4001],
+                duration_ms: 900,
+                query_preview: "UPDATE orders SET status = 'paid' WHERE id = 1".to_owned(),
+                lock_mode: Some("ShareLock".to_owned()),
+                lock_type: Some("transactionid".to_owned()),
+                granted: false,
+                relation_name: Some("public.orders".to_owned()),
+                is_current_backend: false,
+                is_blocker: false,
+            }];
+            let _ = req.only_blocking;
+            AgentResponse::DbLocksResult(Box::new(DbLocksResult {
+                locks,
+                waiting_count: 1,
+                blocking_root_pids: vec![4001],
+                truncated: false,
+                captured_at: Utc::now(),
+                duration_ms: 4,
+            }))
         }
         other => AgentResponse::Error {
             code: ErrorCode::InvalidInput,

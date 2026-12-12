@@ -14,11 +14,13 @@ use crate::db_ops::{
     DbDumpDestination, DbEngine, serialize_wire_db_dump_prepare, serialize_wire_db_inspect,
     serialize_wire_db_query,
 };
-use crate::db_ops_ext::{
-    serialize_wire_db_inspect_table, serialize_wire_db_list_activity,
-    serialize_wire_db_list_tables, serialize_wire_db_restore_begin,
-    serialize_wire_db_signal_session, serialize_wire_redis_browse_keys,
-    serialize_wire_redis_get_key, serialize_wire_redis_mutate_key, serialize_wire_stream_db_dump,
+use crate::db_ops_ext_wire::{
+    serialize_wire_db_explain, serialize_wire_db_inspect_locks, serialize_wire_db_inspect_table,
+    serialize_wire_db_list_activity, serialize_wire_db_list_tables,
+    serialize_wire_db_restore_begin, serialize_wire_db_signal_session,
+    serialize_wire_redis_browse_keys, serialize_wire_redis_get_key,
+    serialize_wire_redis_inspect_diagnostics, serialize_wire_redis_mutate_key,
+    serialize_wire_stream_db_dump,
 };
 use crate::docker_ops_contracts::{
     is_valid_container_exec_user, serialize_wire_compose_stack_action,
@@ -158,6 +160,11 @@ impl serde::Serialize for WireCmd<'_> {
             AgentCommand::RedisBrowseKeys(req) => serialize_wire_redis_browse_keys(req, serializer),
             AgentCommand::RedisGetKey(req) => serialize_wire_redis_get_key(req, serializer),
             AgentCommand::RedisMutateKey(req) => serialize_wire_redis_mutate_key(req, serializer),
+            AgentCommand::RedisInspectDiagnostics(req) => {
+                serialize_wire_redis_inspect_diagnostics(req, serializer)
+            }
+            AgentCommand::DbExplain(req) => serialize_wire_db_explain(req, serializer),
+            AgentCommand::DbInspectLocks(req) => serialize_wire_db_inspect_locks(req, serializer),
             other => other.serialize(serializer),
         }
     }
@@ -544,6 +551,9 @@ pub(super) fn validate_agent_command(cmd: &AgentCommand) -> Result<(), DomainErr
         AgentCommand::RedisBrowseKeys(r) => return r.validate(),
         AgentCommand::RedisGetKey(r) => return r.validate(),
         AgentCommand::RedisMutateKey(r) => return r.validate(),
+        AgentCommand::RedisInspectDiagnostics(r) => return r.validate(),
+        AgentCommand::DbExplain(r) => return r.validate(),
+        AgentCommand::DbInspectLocks(r) => return r.validate(),
         AgentCommand::ShipLogArchives { s3_uri } => {
             crate::s3::parse_s3_uri_parts(s3_uri, false).map_err(bad_in)?;
             return Ok(());

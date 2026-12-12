@@ -89,6 +89,11 @@ fn is_forbidden_pg_function(name_lower: &str) -> bool {
         "pg_drop_replication_slot",
         "pg_notify",
         "crosstab",
+        "pg_stat_statements_reset",
+        "pg_log_backend_memory_contexts",
+        "pg_log_standby_snapshot",
+        "pg_export_snapshot",
+        "pg_sync_replication_slots",
     ];
     const PREFIXES: &[&str] = &[
         "dblink",
@@ -102,11 +107,12 @@ fn is_forbidden_pg_function(name_lower: &str) -> bool {
         "pg_logical_slot_",
         "pg_backup_",
         "pg_wal_replay_",
+        "pg_stat_reset",
     ];
     EXACT.contains(&name_lower)
         || PREFIXES.iter().any(|p| name_lower.starts_with(p))
         || name_lower.contains("_to_xml")
-        || (name_lower.starts_with("pg_create_") && name_lower.ends_with("_replication_slot"))
+        || name_lower.ends_with("_replication_slot")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,6 +190,160 @@ pub fn validate_pg_readonly_sql(sql: &str) -> Result<ValidatedPgReadOnlySql, Dom
         cleaned_sql,
         wrappable_in_subquery,
     })
+}
+
+/// Strict target-SQL validator for `EXPLAIN ([ANALYZE, ]BUFFERS, FORMAT JSON) <sql>`.
+///
+/// Requires `validate_pg_readonly_sql` with `wrappable_in_subquery == true` (`SELECT`/`WITH`/`TABLE`/`VALUES`
+/// only, rejecting `EXPLAIN`, `SHOW`, DDL/DML, writable CTEs, `FOR UPDATE`/`SHARE`, and dangerous functions)
+/// and additionally rejects bare `\r`, `psql` variable interpolations (`:'...'`, `:"..."`, `:VAR`), and
+/// odd-backslash escapes inside standard `'...'` string literals.
+pub fn validate_pg_explain_target_sql(sql: &str) -> Result<String, DomainError> {
+    let validated = validate_pg_readonly_sql(sql)?;
+    if !validated.wrappable_in_subquery {
+        return Err(bad_in(
+            "EXPLAIN target SQL must start with SELECT, WITH, TABLE, or VALUES",
+        ));
+    }
+    validate_pg_explain_psql_parity(sql)?;
+    Ok(validated.cleaned_sql)
+}
+
+fn validate_pg_explain_psql_parity(sql: &str) -> Result<(), DomainError> {
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    let mut prev_ident_char = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\r' {
+            if bytes.get(i + 1) != Some(&b'\n') {
+                return Err(bad_in(
+                    "bare carriage return (\\r without \\n) is forbidden in EXPLAIN SQL",
+                ));
+            }
+            prev_ident_char = false;
+            i += 2;
+            continue;
+        }
+        if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                if bytes[i] == b'\r' {
+                    if bytes.get(i + 1) != Some(&b'\n') {
+                        return Err(bad_in(
+                            "bare carriage return (\\r without \\n) is forbidden in EXPLAIN SQL",
+                        ));
+                    }
+                    i += 2;
+                    break;
+                }
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'\n' {
+                i += 1;
+            }
+            prev_ident_char = false;
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let start = i;
+            let end = skip_nested_block_comment(bytes, start)?;
+            let mut k = start + 2;
+            while k < end {
+                if bytes[k] == b'\r' && bytes.get(k + 1) != Some(&b'\n') {
+                    return Err(bad_in(
+                        "bare carriage return (\\r without \\n) is forbidden in EXPLAIN SQL",
+                    ));
+                }
+                k += 1;
+            }
+            prev_ident_char = false;
+            i = end;
+            continue;
+        }
+        let is_e_str =
+            !prev_ident_char && matches!(b, b'e' | b'E') && bytes.get(i + 1) == Some(&b'\'');
+        if is_e_str {
+            i = skip_single_quoted(bytes, i, true)?;
+            prev_ident_char = false;
+            continue;
+        }
+        if b == b'\'' {
+            i = skip_standard_single_quoted_strict(bytes, i)?;
+            prev_ident_char = false;
+            continue;
+        }
+        if b == b'"' {
+            let (next_i, _) = read_double_quoted(bytes, i)?;
+            i = next_i;
+            prev_ident_char = false;
+            continue;
+        }
+        if b == b'$'
+            && !prev_ident_char
+            && let Some((tag_end, tag)) = parse_dollar_tag(bytes, i)?
+        {
+            i = skip_dollar_quoted(bytes, tag_end, tag)?;
+            prev_ident_char = false;
+            continue;
+        }
+        if b == b':' {
+            match bytes.get(i + 1) {
+                Some(b':' | b'=') => {
+                    prev_ident_char = false;
+                    i += 2;
+                    continue;
+                }
+                Some(b'\'' | b'"') => {
+                    return Err(bad_in(
+                        "psql quoted variable interpolation (:'...' / :\"...\") is forbidden in EXPLAIN SQL",
+                    ));
+                }
+                Some(&next) if next.is_ascii_alphabetic() || next == b'_' || next >= 0x80 => {
+                    return Err(bad_in(
+                        "psql variable interpolation (:VAR) is forbidden in EXPLAIN SQL",
+                    ));
+                }
+                _ => {
+                    prev_ident_char = false;
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+        prev_ident_char = b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80;
+        i += 1;
+    }
+    Ok(())
+}
+
+fn skip_standard_single_quoted_strict(bytes: &[u8], start: usize) -> Result<usize, DomainError> {
+    let mut i = start + 1;
+    let mut odd_backslashes = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            odd_backslashes = !odd_backslashes;
+            i += 1;
+            continue;
+        }
+        if b == b'\'' {
+            if odd_backslashes {
+                return Err(bad_in(
+                    "ambiguous odd-backslash escape before quote is forbidden in EXPLAIN SQL",
+                ));
+            }
+            if bytes.get(i + 1) == Some(&b'\'') {
+                i += 2;
+                continue;
+            }
+            return Ok(i + 1);
+        }
+        odd_backslashes = false;
+        i += 1;
+    }
+    Err(bad_in("unterminated SQL string literal"))
 }
 
 fn is_pg_whitespace(b: u8) -> bool {
@@ -804,5 +964,67 @@ mod tests {
             validate_redis_readonly_command(RedisReadOnlyCommand::SlowlogGet, &["51".into()])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn pg_explain_target_sql_enforces_strict_readonly_and_psql_parity() {
+        for ok_sql in [
+            "SELECT id, name::text FROM users WHERE status = '12:30:00' ;",
+            "WITH cte AS (SELECT 1 AS n) SELECT * FROM cte",
+            "TABLE public.widgets",
+            "VALUES (1, 'a''b')",
+            "SELECT arr[1:2], fn(arg := 42) FROM items",
+            "SELECT 'ok\\\\' AS trailing_even_bs",
+            "SELECT 1\r\nFROM dual",
+        ] {
+            let cleaned = validate_pg_explain_target_sql(ok_sql).unwrap();
+            assert!(!cleaned.ends_with(';'));
+        }
+        for bad_sql in [
+            "EXPLAIN SELECT 1",
+            "EXPLAIN (ANALYZE) SELECT 1",
+            "SHOW server_version",
+            "INSERT INTO t VALUES (1)",
+            "UPDATE t SET a = 1",
+            "DELETE FROM t",
+            "DROP TABLE t",
+            "CALL my_proc()",
+            "DO $$ BEGIN END $$",
+            "COPY t TO STDOUT",
+            "SET statement_timeout = 0",
+            "BEGIN",
+            "COMMIT",
+            "ROLLBACK",
+            "WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d",
+            "SELECT * FROM t FOR UPDATE",
+            "SELECT * FROM t FOR SHARE",
+            "SELECT pg_read_file('/etc/passwd')",
+            "SELECT pg_stat_reset()",
+            "SELECT pg_stat_reset_shared('bgwriter')",
+            "SELECT pg_stat_statements_reset()",
+            "SELECT pg_log_backend_memory_contexts(pg_backend_pid())",
+            "SELECT pg_log_standby_snapshot()",
+            "SELECT pg_export_snapshot()",
+            "SELECT pg_sync_replication_slots()",
+            "SELECT pg_copy_physical_replication_slot('s1', 's2')",
+            "SELECT pg_copy_logical_replication_slot('s1', 's2')",
+            "SELECT dblink('host=127.0.0.1', 'SELECT 1')",
+            "SELECT lo_import('/etc/passwd')",
+            "SELECT 1\rFROM t",
+            "SELECT 1 -- comment\rSELECT 2",
+            "SELECT :'var'",
+            "SELECT :\"ident\"",
+            "SELECT :USER",
+            "SELECT :custom_var",
+            "SELECT 'odd_backslash\\'",
+            "SELECT 'three_bs\\\\\\'",
+            "SELECT 1; SELECT 2",
+            "SELECT 1 \\! id",
+        ] {
+            assert!(
+                validate_pg_explain_target_sql(bad_sql).is_err(),
+                "validate_pg_explain_target_sql must reject: {bad_sql:?}"
+            );
+        }
     }
 }

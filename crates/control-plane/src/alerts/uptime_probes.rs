@@ -15,7 +15,7 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use chrono::{DateTime, Utc};
 use common::ssrf::{IpCidr, is_blocked_domain, validate_http_or_https_url_with_allowed_private};
-use common::{ErrorCode, WorkspaceId};
+use common::{Capability, ErrorCode, WorkspaceId};
 use reqwest::{Client, Method, Url, redirect};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -27,6 +27,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::alerts::channels::{is_disallowed_ip, strip_ipv6_brackets};
 use crate::alerts::rules::map_json_rejection;
+use crate::auth::policy::PolicyEngine;
 use crate::auth::profile::ClientIp;
 use crate::auth::{AuthUser, WorkspaceContext, WorkspaceRole};
 use crate::config::DEFAULT_UPTIME_POLLER_TICK;
@@ -34,6 +35,7 @@ use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
 use crate::http::middleware::RequestId;
 use crate::http::ok_json;
+use crate::workloads::rbac_scope::RequestAuditCtx;
 
 const MAX_PROBE_NAME_LEN: usize = 128;
 const MAX_PROBE_URL_LEN: usize = 2048;
@@ -488,8 +490,9 @@ pub async fn list_uptime_probes(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
+    policy.require_workspace(Capability::AlertsRead, WorkspaceRole::Viewer)?;
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     let rows = sqlx::query(&format!(
         "SELECT {PROBE_COLUMNS} FROM http_uptime_probes \
@@ -516,9 +519,10 @@ pub async fn create_uptime_probe(
     ClientIp(ip_addr): ClientIp,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     payload: Result<Json<CreateUptimeProbeRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Operator)?;
+    policy.require_workspace(Capability::AlertsWrite, WorkspaceRole::Operator)?;
     let req = map_json_rejection(payload)?;
     let (name, url) = validate_probe_fields(
         &req.name,
@@ -587,17 +591,22 @@ pub async fn create_uptime_probe(
 }
 
 /// `PATCH /api/v1/alerts/uptime-probes/{id}` (`operator+`).
-#[tracing::instrument(skip(state, payload), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id, probe_id = %id))]
+#[tracing::instrument(skip(state, ctx, payload), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id, probe_id = %id))]
 pub async fn update_uptime_probe(
     State(state): State<AppState>,
-    req_id: RequestId,
-    ClientIp(ip_addr): ClientIp,
-    auth: AuthUser,
-    ws: WorkspaceContext,
+    ctx: RequestAuditCtx,
     Path(id): Path<Uuid>,
     payload: Result<Json<UpdateUptimeProbeRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Operator)?;
+    let RequestAuditCtx {
+        req_id,
+        ip_addr,
+        auth,
+        ws,
+        policy,
+        ..
+    } = ctx;
+    policy.require_workspace(Capability::AlertsWrite, WorkspaceRole::Operator)?;
     let req = map_json_rejection(payload)?;
 
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
@@ -683,9 +692,10 @@ pub async fn delete_uptime_probe(
     ClientIp(ip_addr): ClientIp,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Operator)?;
+    policy.require_workspace(Capability::AlertsWrite, WorkspaceRole::Operator)?;
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     let Some(name): Option<String> = sqlx::query_scalar(
         "DELETE FROM http_uptime_probes WHERE id = $1 AND workspace_id = $2 RETURNING name",
@@ -729,9 +739,10 @@ pub async fn run_uptime_probe_now(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Operator)?;
+    policy.require_workspace(Capability::AlertsWrite, WorkspaceRole::Operator)?;
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     let Some(row) = sqlx::query(&format!(
         "SELECT {PROBE_COLUMNS} FROM http_uptime_probes WHERE id = $1 AND workspace_id = $2"

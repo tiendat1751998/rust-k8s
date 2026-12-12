@@ -9,7 +9,7 @@ use axum::response::IntoResponse;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
-use common::{ErrorCode, UserId, WorkspaceId};
+use common::{Capability, ErrorCode, UserId, WorkspaceId};
 use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -26,6 +26,7 @@ use crate::approvals::{
     ACTION_MEMBER_BIND_TELEGRAM, ApprovalActionStatus, canonical_payload_sha256,
     consume_mandatory_four_eyes_defer_audit_in_tx_with_governance,
 };
+use crate::auth::policy::PolicyEngine;
 use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
@@ -195,8 +196,9 @@ pub async fn list_telegram_members(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
+    policy.require_workspace(Capability::SettingsManage, WorkspaceRole::Viewer)?;
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     let rows = sqlx::query(
         "SELECT m.user_id, u.email, u.display_name, m.role, u.is_active, m.telegram_user_id, m.created_at \
@@ -238,9 +240,10 @@ pub async fn bind_telegram_member(
         ip_addr,
         auth,
         ws,
+        policy,
         headers,
     } = ctx;
-    ws.require(WorkspaceRole::Admin)?;
+    policy.require_workspace(Capability::SettingsManage, WorkspaceRole::Admin)?;
     let req = map_json_rejection(payload)?;
     if let Some(tg_id) = req.telegram_user_id
         && tg_id <= 0

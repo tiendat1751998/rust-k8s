@@ -7,7 +7,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::Utc;
-use common::{ErrorCode, UserId, WorkspaceId};
+use common::{ErrorCode, UserId, WorkspaceId, WorkspaceRole};
 use ed25519_dalek::pkcs8::{DecodePrivateKey, DecodePublicKey};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use hkdf::Hkdf;
@@ -87,6 +87,8 @@ struct WsTicketMetadata {
     is_superadmin: bool,
     #[serde(default)]
     target_id: Option<String>,
+    #[serde(default)]
+    api_key_max_role: Option<WorkspaceRole>,
 }
 
 /// Decoded single-use WebSocket ticket claims including Solo DevOps admin authorization flag.
@@ -96,6 +98,21 @@ pub struct ConsumedWsTicket {
     pub step_up_verified: bool,
     pub solo_admin_authorized: bool,
     pub target_id: Option<String>,
+    pub api_key_max_role: Option<WorkspaceRole>,
+}
+
+/// Parameters for issuing a single-use scoped WebSocket ticket with API-key role ceiling preservation.
+pub struct WsTicketIssueParams<'a> {
+    pub user_id: UserId,
+    pub is_superadmin: bool,
+    pub workspace_id: WorkspaceId,
+    pub session_id: Option<Uuid>,
+    pub scope: WsScope,
+    pub step_up_verified: bool,
+    pub solo_admin_authorized: bool,
+    pub target_id: Option<&'a str>,
+    pub api_key_max_role: Option<WorkspaceRole>,
+    pub ttl_secs: u64,
 }
 
 fn sign_jwt(keys: &JwtKeys, claims: &JwtClaims) -> Result<String, AppError> {
@@ -442,11 +459,36 @@ pub async fn issue_ws_ticket_with_governance(
     target_id: Option<&str>,
     ttl_secs: u64,
 ) -> Result<String, AppError> {
-    let normalized_target = target_id
+    issue_ws_ticket_with_params(
+        state,
+        WsTicketIssueParams {
+            user_id,
+            is_superadmin,
+            workspace_id,
+            session_id,
+            scope,
+            step_up_verified,
+            solo_admin_authorized,
+            target_id,
+            api_key_max_role: None,
+            ttl_secs,
+        },
+    )
+    .await
+}
+
+/// Issues a single-use WebSocket ticket preserving `api_key_max_role` ceiling across WS upgrade.
+#[tracing::instrument(skip(state, params), fields(user_id = %params.user_id, workspace_id = %params.workspace_id, scope = ?params.scope, step_up_verified = params.step_up_verified, ttl_secs = params.ttl_secs))]
+pub async fn issue_ws_ticket_with_params(
+    state: &AppState,
+    params: WsTicketIssueParams<'_>,
+) -> Result<String, AppError> {
+    let normalized_target = params
+        .target_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    if matches!(scope, WsScope::Exec | WsScope::Pty) && normalized_target.is_none() {
+    if matches!(params.scope, WsScope::Exec | WsScope::Pty) && normalized_target.is_none() {
         return Err(AppError::new(
             ErrorCode::InvalidInput,
             "target_id is required when issuing exec or pty WebSocket ticket",
@@ -455,11 +497,12 @@ pub async fn issue_ws_ticket_with_governance(
 
     let ticket = generate_opaque_token("wst_");
     let metadata = serde_json::to_value(WsTicketMetadata {
-        scope,
-        step_up_verified,
-        solo_admin_authorized,
-        is_superadmin,
+        scope: params.scope,
+        step_up_verified: params.step_up_verified,
+        solo_admin_authorized: params.solo_admin_authorized,
+        is_superadmin: params.is_superadmin,
         target_id: normalized_target,
+        api_key_max_role: params.api_key_max_role,
     })
     .map_err(|err| {
         tracing::error!(error = %err, "failed to serialize ws-ticket metadata");
@@ -467,14 +510,18 @@ pub async fn issue_ws_ticket_with_governance(
     })?;
 
     let payload = EphemeralTokenPayload::ws_ticket(
-        user_id,
-        workspace_id,
-        session_id.unwrap_or_else(Uuid::nil),
+        params.user_id,
+        params.workspace_id,
+        params.session_id.unwrap_or_else(Uuid::nil),
         metadata,
     );
     state
         .ephemeral_tokens
-        .insert_async(&ticket, payload, Duration::from_secs(ttl_secs.max(1)))
+        .insert_async(
+            &ticket,
+            payload,
+            Duration::from_secs(params.ttl_secs.max(1)),
+        )
         .await?;
     Ok(ticket)
 }
@@ -546,6 +593,7 @@ pub async fn consume_ws_ticket_detailed(
         step_up_verified: meta.step_up_verified,
         solo_admin_authorized: meta.solo_admin_authorized,
         target_id: meta.target_id,
+        api_key_max_role: meta.api_key_max_role,
     })
 }
 

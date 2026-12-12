@@ -6,13 +6,13 @@ use core::str::FromStr;
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use chrono::{DateTime, Utc};
 use common::k8s_rescue::is_permanently_denied_systemd_unit;
 use common::{
-    AgentCommand, DomainError, ErrorCode, NodeId, PageCursor, PlaybookId, PolicyId, RuleId,
-    SystemdAction, ValidatedUnitName, WorkspaceId, clamp_limit,
+    AgentCommand, Capability, DomainError, ErrorCode, NodeId, PageCursor, PlaybookId, PolicyId,
+    RuleId, SystemdAction, ValidatedUnitName, WorkspaceId, clamp_limit,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{Postgres, QueryBuilder, Row};
@@ -24,6 +24,7 @@ use crate::approvals::{
     ACTION_PLAYBOOK_TRIGGER, canonical_payload_sha256,
     consume_four_eyes_defer_audit_in_tx_with_governance,
 };
+use crate::auth::policy::PolicyEngine;
 use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{AuthUser, WorkspaceContext, WorkspaceRole};
 use crate::automation::dispatch::execute_playbook_command;
@@ -34,6 +35,7 @@ use crate::error::AppError;
 use crate::http::middleware::RequestId;
 use crate::http::{ok_json, paginated_json};
 use crate::inventory::hosts::escape_ilike_pattern;
+use crate::workloads::rbac_scope::RequestAuditCtx;
 
 /// `GET /api/v1/automation/playbooks` (`viewer+`).
 #[tracing::instrument(skip(state, query), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id))]
@@ -42,9 +44,10 @@ pub async fn list_playbooks(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Query(query): Query<ListPlaybooksQuery>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
+    policy.require_workspace(Capability::AutomationRead, WorkspaceRole::Viewer)?;
     let limit = clamp_limit(query.limit)?;
     let trigger_kind = query
         .trigger_kind
@@ -130,9 +133,10 @@ pub async fn get_playbook(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Path(raw_id): Path<String>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
+    policy.require_workspace(Capability::AutomationRead, WorkspaceRole::Viewer)?;
     let playbook_id: PlaybookId = raw_id.parse()?;
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     let sql = format!(
@@ -156,9 +160,10 @@ pub async fn create_playbook(
     ClientIp(ip_addr): ClientIp,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     payload: Result<Json<CreatePlaybookRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Admin)?;
+    policy.require_workspace(Capability::AutomationWrite, WorkspaceRole::Admin)?;
     let req = map_json_rejection(payload)?;
     let _pre_validated = validate_create_playbook_request_with_default(
         &req,
@@ -218,18 +223,23 @@ pub async fn create_playbook(
     Ok((StatusCode::CREATED, ok_json(&req_id, dto)))
 }
 
-/// `PUT /api/v1/automation/playbooks/{id}` (`admin`).
-#[tracing::instrument(skip(state, payload), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id, playbook_id = %raw_id))]
+/// `PUT /api/v1/automation/playbooks/{id}` (`automation:write` / `admin`).
+#[tracing::instrument(skip(state, ctx, payload), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id, playbook_id = %raw_id))]
 pub async fn update_playbook(
     State(state): State<AppState>,
-    req_id: RequestId,
-    ClientIp(ip_addr): ClientIp,
-    auth: AuthUser,
-    ws: WorkspaceContext,
+    ctx: RequestAuditCtx,
     Path(raw_id): Path<String>,
     payload: Result<Json<UpdatePlaybookRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Admin)?;
+    let RequestAuditCtx {
+        req_id,
+        ip_addr,
+        auth,
+        ws,
+        policy,
+        ..
+    } = ctx;
+    policy.require_workspace(Capability::AutomationWrite, WorkspaceRole::Admin)?;
     let playbook_id: PlaybookId = raw_id.parse()?;
     let req = map_json_rejection(payload)?;
 
@@ -342,9 +352,10 @@ pub async fn delete_playbook(
     ClientIp(ip_addr): ClientIp,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Path(raw_id): Path<String>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Admin)?;
+    policy.require_workspace(Capability::AutomationWrite, WorkspaceRole::Admin)?;
     let playbook_id: PlaybookId = raw_id.parse()?;
 
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
@@ -387,18 +398,22 @@ pub async fn delete_playbook(
     ))
 }
 
-/// `POST /api/v1/automation/playbooks/{id}/trigger` (`operator+`) — Executes typed command outside DB TX.
-#[tracing::instrument(skip(state, headers), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id, playbook_id = %raw_id))]
+/// `POST /api/v1/automation/playbooks/{id}/trigger` (`automation:write` / `operator+`) — Executes typed command outside DB TX.
+#[tracing::instrument(skip(state, ctx), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id, playbook_id = %raw_id))]
 pub async fn trigger_playbook(
     State(state): State<AppState>,
-    req_id: RequestId,
-    ClientIp(ip_addr): ClientIp,
-    auth: AuthUser,
-    ws: WorkspaceContext,
-    headers: HeaderMap,
+    ctx: RequestAuditCtx,
     Path(raw_id): Path<String>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Operator)?;
+    let RequestAuditCtx {
+        req_id,
+        ip_addr,
+        auth,
+        ws,
+        policy,
+        headers,
+    } = ctx;
+    policy.require_workspace(Capability::AutomationWrite, WorkspaceRole::Operator)?;
     let playbook_id: PlaybookId = raw_id.parse()?;
 
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;

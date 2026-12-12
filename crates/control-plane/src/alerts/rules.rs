@@ -7,11 +7,13 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use chrono::{DateTime, Utc};
 use common::{
-    ClusterId, DomainError, ErrorCode, NodeId, PageCursor, RuleId, WorkspaceId, clamp_limit,
+    Capability, ClusterId, DomainError, ErrorCode, NodeId, PageCursor, RuleId, WorkspaceId,
+    clamp_limit,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use sqlx::{Postgres, QueryBuilder, Row};
 
+use crate::auth::policy::PolicyEngine;
 use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{AuthUser, WorkspaceContext, WorkspaceRole};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
@@ -19,6 +21,7 @@ use crate::error::AppError;
 use crate::http::middleware::RequestId;
 use crate::http::{ok_json, paginated_json};
 use crate::inventory::hosts::escape_ilike_pattern;
+use crate::workloads::rbac_scope::RequestAuditCtx;
 use crate::{AlertSeverity, AppState};
 
 use super::channels::validate_notify_channels;
@@ -54,9 +57,10 @@ pub async fn list_rules(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Query(query): Query<ListRulesQuery>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
+    policy.require_workspace(Capability::AlertsRead, WorkspaceRole::Viewer)?;
     let limit = clamp_limit(query.limit)?;
     let severity = query
         .severity
@@ -152,9 +156,10 @@ pub async fn get_rule(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Path(raw_id): Path<String>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
+    policy.require_workspace(Capability::AlertsRead, WorkspaceRole::Viewer)?;
     let rule_id: RuleId = raw_id.parse()?;
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     let row = sqlx::query(
@@ -182,9 +187,10 @@ pub async fn create_rule(
     ClientIp(ip_addr): ClientIp,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     payload: Result<Json<CreateAlertRuleRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Operator)?;
+    policy.require_workspace(Capability::AlertsWrite, WorkspaceRole::Operator)?;
     let req = map_json_rejection(payload)?;
     let mut v = validate_rule_input(
         &req.name,
@@ -256,17 +262,22 @@ pub async fn create_rule(
 }
 
 /// `PUT /api/v1/alerts/rules/{id}` (`operator+`).
-#[tracing::instrument(skip(state, payload), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id, rule_id = %raw_id))]
+#[tracing::instrument(skip(state, ctx, payload), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id, rule_id = %raw_id))]
 pub async fn update_rule(
     State(state): State<AppState>,
-    req_id: RequestId,
-    ClientIp(ip_addr): ClientIp,
-    auth: AuthUser,
-    ws: WorkspaceContext,
+    ctx: RequestAuditCtx,
     Path(raw_id): Path<String>,
     payload: Result<Json<UpdateAlertRuleRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Operator)?;
+    let RequestAuditCtx {
+        req_id,
+        ip_addr,
+        auth,
+        ws,
+        policy,
+        ..
+    } = ctx;
+    policy.require_workspace(Capability::AlertsWrite, WorkspaceRole::Operator)?;
     let rule_id: RuleId = raw_id.parse()?;
     let req = map_json_rejection(payload)?;
 
@@ -391,9 +402,10 @@ pub async fn delete_rule(
     ClientIp(ip_addr): ClientIp,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Path(raw_id): Path<String>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Operator)?;
+    policy.require_workspace(Capability::AlertsWrite, WorkspaceRole::Operator)?;
     let rule_id: RuleId = raw_id.parse()?;
 
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
@@ -443,17 +455,22 @@ pub struct MuteAlertRuleRequest {
 }
 
 /// `POST /api/v1/alerts/rules/{id}/mute` (`operator+`) — Sets or clears `alert_rules.silenced_until`.
-#[tracing::instrument(skip(state, payload), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id, rule_id = %raw_id))]
+#[tracing::instrument(skip(state, ctx, payload), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id, rule_id = %raw_id))]
 pub async fn mute_rule(
     State(state): State<AppState>,
-    req_id: RequestId,
-    ClientIp(ip_addr): ClientIp,
-    auth: AuthUser,
-    ws: WorkspaceContext,
+    ctx: RequestAuditCtx,
     Path(raw_id): Path<String>,
     payload: Result<Json<MuteAlertRuleRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Operator)?;
+    let RequestAuditCtx {
+        req_id,
+        ip_addr,
+        auth,
+        ws,
+        policy,
+        ..
+    } = ctx;
+    policy.require_workspace(Capability::AlertsWrite, WorkspaceRole::Operator)?;
     let rule_id: RuleId = raw_id.parse()?;
     let req = map_json_rejection(payload)?;
     let next_silenced_until = match req.duration_minutes {
@@ -524,9 +541,10 @@ pub async fn dry_run_rule(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     payload: Result<Json<CreateAlertRuleRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Operator)?;
+    policy.require_workspace(Capability::AlertsWrite, WorkspaceRole::Operator)?;
     let req = map_json_rejection(payload)?;
     let v = validate_rule_input(
         &req.name,

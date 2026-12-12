@@ -9,7 +9,7 @@ use axum::extract::rejection::JsonRejection;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use common::{ErrorCode, UserId, WorkspaceId};
+use common::{Capability, ErrorCode, UserId, WorkspaceId};
 use rand::RngCore;
 use rand::rngs::OsRng;
 use secrecy::{ExposeSecret, SecretString};
@@ -35,25 +35,35 @@ use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
 use crate::http::middleware::RequestId;
 use crate::http::ok_json;
+use crate::workloads::rbac_scope::RequestAuditCtx;
 
 const INVITE_TOKEN_PREFIX: &str = "k8si_";
 const INVITE_SECRET_HEX_LEN: usize = 64;
 const MIN_INVITE_TTL_SECS: i64 = 60;
 const MAX_INVITE_TTL_SECS: i64 = 30 * 86_400;
 
-/// `POST /api/v1/members/invite` (`admin`) — Always returns `202 Accepted` without probing `users` or leaking PII.
-#[tracing::instrument(skip(state, headers, payload), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id))]
+/// `POST /api/v1/members/invite` (`iam:manage` / `admin`) — Always returns `202 Accepted` without probing `users` or leaking PII.
+#[tracing::instrument(skip(state, ctx, payload), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id))]
 pub async fn invite_member(
     State(state): State<AppState>,
-    req_id: RequestId,
-    ClientIp(ip_addr): ClientIp,
-    auth: AuthUser,
-    ws: WorkspaceContext,
-    headers: HeaderMap,
+    ctx: RequestAuditCtx,
     payload: Result<Json<InviteMemberRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Admin)?;
+    let RequestAuditCtx {
+        req_id,
+        ip_addr,
+        auth,
+        ws,
+        policy: iam_policy,
+        headers,
+    } = ctx;
+    iam_policy.require_workspace(Capability::IamManage, WorkspaceRole::Admin)?;
     let req = map_json_rejection(payload)?;
+    if req.role != WorkspaceRole::Viewer {
+        iam_policy.require_workspace_admin()?;
+    } else {
+        iam_policy.require_delegatable_legacy_role(WorkspaceRole::Viewer)?;
+    }
     let email = normalize_invite_email(&req.email)?;
     let policy =
         load_effective_workspace_policy(&state.pool, &state.config, ws.workspace_id).await?;

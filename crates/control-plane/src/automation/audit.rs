@@ -3,12 +3,13 @@
 use axum::extract::{Query, State};
 use axum::response::IntoResponse;
 use chrono::{DateTime, Utc};
-use common::{DomainError, ErrorCode, PageCursor, UserId, WorkspaceId, clamp_limit};
+use common::{Capability, DomainError, ErrorCode, PageCursor, UserId, WorkspaceId, clamp_limit};
 use serde::{Deserialize, Serialize};
 use sqlx::{Postgres, QueryBuilder, Row};
 use uuid::Uuid;
 
 use crate::AppState;
+use crate::auth::policy::PolicyEngine;
 use crate::auth::rbac::{AuthUser, WorkspaceContext, WorkspaceRole};
 use crate::db::{
     begin_workspace_repeatable_read_tx, begin_workspace_tx, verify_workspace_audit_chain,
@@ -239,9 +240,10 @@ pub async fn list_audit_events(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Query(query): Query<ListAuditQuery>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Admin)?;
+    policy.require_workspace(Capability::AuditRead, WorkspaceRole::Admin)?;
     let limit = clamp_limit(query.limit)?;
     let filters = parse_audit_filters(&query)?;
 
@@ -315,8 +317,9 @@ pub async fn verify_audit_chain(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Admin)?;
+    policy.require_workspace(Capability::AuditRead, WorkspaceRole::Admin)?;
     let mut tx = begin_workspace_repeatable_read_tx(&state.pool, ws.workspace_id).await?;
     let report =
         verify_workspace_audit_chain(&mut tx, state.audit_chain_key.as_bytes(), ws.workspace_id)

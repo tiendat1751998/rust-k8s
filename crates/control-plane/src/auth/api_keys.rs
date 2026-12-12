@@ -6,7 +6,9 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use common::{ErrorCode, IpCidr, MAX_TOKEN_GRACE_SECS, MIN_TOKEN_GRACE_SECS, UserId, WorkspaceId};
+use common::{
+    Capability, ErrorCode, IpCidr, MAX_TOKEN_GRACE_SECS, MIN_TOKEN_GRACE_SECS, UserId, WorkspaceId,
+};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use sqlx::types::ipnet::IpNet;
@@ -18,6 +20,7 @@ use crate::approvals::{
     ACTION_APIKEY_CREATE, ACTION_APIKEY_ROTATE, canonical_payload_sha256,
     consume_four_eyes_defer_audit_in_tx_with_governance,
 };
+use crate::auth::policy::PolicyEngine;
 use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{
     AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole, generate_opaque_token, sha256_hex,
@@ -97,8 +100,9 @@ pub async fn list_api_keys(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Admin)?;
+    policy.require_workspace(Capability::IamManage, WorkspaceRole::Admin)?;
 
     let rows = sqlx::query(
         "SELECT id, user_id, workspace_id, token_hash, label, max_role, allowed_cidrs, \
@@ -152,7 +156,8 @@ pub async fn create_api_key(
     ctx: RequestAuditCtx,
     payload_res: Result<Json<CreateApiKeyRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_workspace(Capability::IamManage, WorkspaceRole::Admin)?;
     if ctx.auth.session_id.is_none() {
         return Err(AppError::new(
             ErrorCode::Forbidden,
@@ -350,9 +355,10 @@ pub async fn revoke_api_key(
     ClientIp(ip_addr): ClientIp,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Admin)?;
+    policy.require_workspace(Capability::IamManage, WorkspaceRole::Admin)?;
 
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     let existing: Option<(Uuid, Option<DateTime<Utc>>)> = sqlx::query_as(
@@ -483,7 +489,8 @@ pub async fn rotate_api_key(
     Path(id): Path<Uuid>,
     payload_res: Result<Json<RotateApiKeyRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_workspace(Capability::IamManage, WorkspaceRole::Admin)?;
     let target_binding = id.to_string();
 
     let peeked = StepUpVerified::peek_with_governance(

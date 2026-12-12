@@ -9,7 +9,7 @@ use axum::extract::{Extension, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use chrono::Utc;
-use common::{ErrorCode, GovernanceMode, NodeId};
+use common::{Capability, ErrorCode, GovernanceMode, NodeId};
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -17,8 +17,9 @@ use sqlx::Row;
 use subtle::ConstantTimeEq;
 
 use crate::auth::AuthRuntime;
-use crate::auth::jwt::{WsScope, issue_ws_ticket_with_governance};
+use crate::auth::jwt::{WsScope, WsTicketIssueParams, issue_ws_ticket_with_params};
 use crate::auth::lockout::record_failed_auth_audit;
+use crate::auth::policy::PolicyEngine;
 use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{
     AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole, X_STEP_UP_TOKEN_HEADER,
@@ -84,6 +85,7 @@ fn verify_step_up_payload(
     payload: &EphemeralTokenPayload,
     user_id: common::UserId,
     workspace_id: common::WorkspaceId,
+    expected_session_id: Option<Option<uuid::Uuid>>,
     expected_binding: Option<(&str, &str)>,
 ) -> Result<StepUpVerified, AppError> {
     if payload.user_id != user_id || payload.workspace_id != workspace_id {
@@ -91,6 +93,20 @@ fn verify_step_up_payload(
             ErrorCode::StepUpRequired,
             "step-up token does not match current user or workspace",
         ));
+    }
+    if let Some(caller_session_id) = expected_session_id {
+        let Some(sid) = caller_session_id else {
+            return Err(AppError::new(
+                ErrorCode::Forbidden,
+                "interactive user session required to present a step-up token",
+            ));
+        };
+        if payload.session_id != sid {
+            return Err(AppError::new(
+                ErrorCode::Forbidden,
+                "step-up token is bound to a different session",
+            ));
+        }
     }
 
     let bound_hex = payload
@@ -255,7 +271,13 @@ impl StepUpVerified {
                         "step-up token missing, expired, or already used",
                     )
                 })?;
-            verify_step_up_payload(&payload, auth.user_id, ws.workspace_id, expected_binding)
+            verify_step_up_payload(
+                &payload,
+                auth.user_id,
+                ws.workspace_id,
+                Some(auth.session_id),
+                expected_binding,
+            )
         } else {
             Ok(Self {
                 user_id: auth.user_id,
@@ -328,20 +350,22 @@ impl StepUpVerified {
         .await?;
         if requires_totp_step_up(inputs) {
             if consume {
-                Self::consume_for_action_from_headers(
+                Self::consume_for_session_action_from_headers(
                     &state.ephemeral_tokens,
                     headers,
                     auth.user_id,
                     ws.workspace_id,
+                    auth.session_id,
                     expected_binding,
                 )
                 .await
             } else {
-                Self::peek_for_action_from_headers(
+                Self::peek_for_session_action_from_headers(
                     &state.ephemeral_tokens,
                     headers,
                     auth.user_id,
                     ws.workspace_id,
+                    auth.session_id,
                     expected_binding,
                 )
                 .await
@@ -353,6 +377,62 @@ impl StepUpVerified {
                 used_totp: false,
             })
         }
+    }
+
+    /// Non-destructively validates `X-Step-Up-Token` bound to caller `session_id`.
+    pub async fn peek_for_session_action_from_headers(
+        store: &EphemeralTokenStore,
+        headers: &HeaderMap,
+        user_id: common::UserId,
+        workspace_id: common::WorkspaceId,
+        session_id: Option<uuid::Uuid>,
+        expected_binding: Option<(&str, &str)>,
+    ) -> Result<Self, AppError> {
+        let raw_token = extract_step_up_token(headers)?;
+        let payload = store
+            .peek_async(raw_token, EphemeralTokenKind::StepUp)
+            .await
+            .ok_or_else(|| {
+                AppError::new(
+                    ErrorCode::StepUpRequired,
+                    "step-up token missing, expired, or already used",
+                )
+            })?;
+        verify_step_up_payload(
+            &payload,
+            user_id,
+            workspace_id,
+            Some(session_id),
+            expected_binding,
+        )
+    }
+
+    /// Atomically consumes `X-Step-Up-Token` bound to caller `session_id`.
+    pub async fn consume_for_session_action_from_headers(
+        store: &EphemeralTokenStore,
+        headers: &HeaderMap,
+        user_id: common::UserId,
+        workspace_id: common::WorkspaceId,
+        session_id: Option<uuid::Uuid>,
+        expected_binding: Option<(&str, &str)>,
+    ) -> Result<Self, AppError> {
+        let raw_token = extract_step_up_token(headers)?;
+        let payload = store
+            .consume_async(raw_token, EphemeralTokenKind::StepUp)
+            .await
+            .ok_or_else(|| {
+                AppError::new(
+                    ErrorCode::StepUpRequired,
+                    "step-up token missing, expired, or already used",
+                )
+            })?;
+        verify_step_up_payload(
+            &payload,
+            user_id,
+            workspace_id,
+            Some(session_id),
+            expected_binding,
+        )
     }
 
     /// Non-destructively validates `X-Step-Up-Token` before DB precondition/uniqueness checks.
@@ -373,7 +453,7 @@ impl StepUpVerified {
                     "step-up token missing, expired, or already used",
                 )
             })?;
-        verify_step_up_payload(&payload, user_id, workspace_id, expected_binding)
+        verify_step_up_payload(&payload, user_id, workspace_id, None, expected_binding)
     }
 
     /// Atomically consumes `X-Step-Up-Token` and enforces exact SHA-256 `(action, target_id)` match when bound.
@@ -394,7 +474,7 @@ impl StepUpVerified {
                     "step-up token missing, expired, or already used",
                 )
             })?;
-        verify_step_up_payload(&payload, user_id, workspace_id, expected_binding)
+        verify_step_up_payload(&payload, user_id, workspace_id, None, expected_binding)
     }
 }
 
@@ -579,22 +659,39 @@ pub async fn ws_ticket(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    iam_policy: PolicyEngine,
     headers: HeaderMap,
     Json(payload): Json<WsTicketRequest>,
 ) -> Result<impl IntoResponse, AppError> {
     let (step_up_verified, solo_admin_authorized, target_id) = match payload.scope {
         WsScope::Logs => {
-            ws.require(WorkspaceRole::Viewer)?;
             let target_id = payload
                 .target_id
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
+            if let Some(ref tid) = target_id
+                && let Ok(node_id) = tid.parse::<NodeId>()
+            {
+                iam_policy
+                    .require_node_lookup(
+                        &state,
+                        Capability::LogsRead,
+                        node_id,
+                        WorkspaceRole::Viewer,
+                    )
+                    .await?;
+            } else {
+                iam_policy.require_any_scope(Capability::LogsRead, WorkspaceRole::Viewer)?;
+            }
             (false, false, target_id)
         }
         WsScope::Exec => {
-            ws.require(WorkspaceRole::Operator)?;
+            iam_policy.require_any_of_scopes(&[
+                (Capability::DockerExec, WorkspaceRole::Operator),
+                (Capability::K8sExec, WorkspaceRole::Operator),
+            ])?;
             let tid = payload
                 .target_id
                 .as_deref()
@@ -618,7 +715,6 @@ pub async fn ws_ticket(
             (verified.used_totp, !verified.used_totp, Some(tid))
         }
         WsScope::Pty => {
-            ws.require(WorkspaceRole::Admin)?;
             let tid = payload
                 .target_id
                 .as_deref()
@@ -632,13 +728,14 @@ pub async fn ws_ticket(
                 })?
                 .to_owned();
             let node_id: NodeId = tid.parse()?;
-            crate::workloads::rbac_scope::check_docker_node_scope(
-                &state,
-                ws.workspace_id,
-                &auth,
-                node_id,
-            )
-            .await?;
+            iam_policy
+                .require_node_lookup(
+                    &state,
+                    Capability::HostShellPty,
+                    node_id,
+                    WorkspaceRole::Admin,
+                )
+                .await?;
             let verified = StepUpVerified::consume_with_governance(
                 &state,
                 &headers,
@@ -653,17 +750,20 @@ pub async fn ws_ticket(
 
     let policy = load_effective_workspace_policy_for_state(&state, ws.workspace_id).await?;
     let ws_ticket_ttl_secs = policy.ws_ticket_ttl_secs;
-    let ticket = issue_ws_ticket_with_governance(
+    let ticket = issue_ws_ticket_with_params(
         &state,
-        auth.user_id,
-        auth.is_superadmin,
-        ws.workspace_id,
-        auth.ws_session_id(),
-        payload.scope,
-        step_up_verified,
-        solo_admin_authorized,
-        target_id.as_deref(),
-        ws_ticket_ttl_secs,
+        WsTicketIssueParams {
+            user_id: auth.user_id,
+            is_superadmin: auth.is_superadmin,
+            workspace_id: ws.workspace_id,
+            session_id: auth.ws_session_id(),
+            scope: payload.scope,
+            step_up_verified,
+            solo_admin_authorized,
+            target_id: target_id.as_deref(),
+            api_key_max_role: iam_policy.api_key_max_role(),
+            ttl_secs: ws_ticket_ttl_secs,
+        },
     )
     .await?;
 

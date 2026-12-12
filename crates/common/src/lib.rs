@@ -17,6 +17,7 @@ pub mod governance;
 pub mod host_files;
 pub mod host_files_ext;
 pub mod host_telemetry;
+pub mod iam;
 pub mod ids;
 pub mod k8s_discovery;
 pub mod k8s_relay;
@@ -197,6 +198,16 @@ pub use host_files_ext::{
     MAX_HOST_SEARCH_RESULTS, MAX_HOST_SEARCH_SNIPPET_BYTES, MAX_HOST_SEARCH_VISITED,
     MoveHostPathRequest, MoveHostPathResult, SearchHostFilesRequest,
     validate_archive_member_rel_path, validate_chmod_host_mode,
+};
+pub use iam::{
+    Capability, CreateIamRoleRequest, DeleteIamRoleResponse, EffectivePermissionsDto, GrantEffect,
+    IamResourceGrantDto, IamResourceGrantInput, IamRoleDto, IamRoleSummaryDto,
+    MAX_IAM_GRANTS_PER_MEMBER, MAX_IAM_RESOURCE_ID_LEN, MAX_IAM_ROLE_CAPABILITIES,
+    MAX_IAM_ROLE_DESC_LEN, MAX_IAM_ROLE_NAME_LEN, MAX_IAM_ROLE_SLUG_LEN, MAX_IAM_ROLES_PER_MEMBER,
+    MAX_IAM_ROLES_PER_WORKSPACE, MemberIamPolicyDto, NormalizedIamGrant, ResourceKind,
+    UpdateIamRoleRequest, UpdateMemberIamPolicyRequest, WorkspaceRole, validate_iam_capabilities,
+    validate_iam_grant_input, validate_iam_role_description, validate_iam_role_name,
+    validate_iam_role_slug, validate_member_policy_inputs,
 };
 pub use ids::{
     BackupRunId, ClusterId, IncidentId, NodeId, PlaybookId, PolicyId, RuleId, UserId, WorkspaceId,

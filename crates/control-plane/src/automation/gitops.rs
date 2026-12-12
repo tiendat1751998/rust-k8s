@@ -12,7 +12,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use chrono::{DateTime, Utc};
-use common::{ErrorCode, PlaybookId, UserId, WorkspaceId};
+use common::{Capability, ErrorCode, PlaybookId, UserId, WorkspaceId};
 use hmac::{Hmac, Mac};
 use rand::RngCore;
 use rand::rngs::OsRng;
@@ -27,8 +27,10 @@ use crate::AppState;
 use crate::alerts::notifiers::dispatch_telegram_approval_prompt;
 use crate::alerts::rules::map_json_rejection;
 use crate::approvals::{
-    ACTION_GITOPS_SYNC, consume_mandatory_four_eyes_defer_audit_in_tx_with_governance,
+    ACTION_GITOPS_DELETE_WEBHOOK, ACTION_GITOPS_SYNC, canonical_payload_sha256,
+    consume_mandatory_four_eyes_defer_audit_in_tx_with_governance,
 };
+use crate::auth::policy::{PolicyEngine, PolicyResource};
 use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
 use crate::automation::dispatch::execute_playbook_command;
@@ -41,7 +43,7 @@ use crate::error::AppError;
 use crate::http::middleware::RequestId;
 use crate::http::ok_json;
 use crate::http::probes::GitopsRejectReason;
-use crate::workloads::rbac_scope::RequestAuditCtx;
+use crate::workloads::rbac_scope::{RequestAuditCtx, consume_governance_gates_on_tx};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -232,26 +234,51 @@ fn decode_sha256_hex_32(raw: &str) -> Result<[u8; 32], AppError> {
     Ok(out)
 }
 
-async fn verify_active_admin_creator_in_tx(
+async fn verify_active_gitops_creator_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     workspace_id: WorkspaceId,
     created_by: UserId,
+    webhook_id: Uuid,
+    target_kind: &str,
+    target_id: Uuid,
 ) -> Result<bool, AppError> {
-    let ok: bool = sqlx::query_scalar(
-        "SELECT EXISTS(\
-            SELECT 1 FROM workspace_members m \
-            JOIN users u ON u.id = m.user_id \
-            WHERE m.workspace_id = $1 \
-              AND m.user_id = $2 \
-              AND m.role = 'admin' \
-              AND u.is_active = true\
-        )",
+    let user_row = sqlx::query("SELECT is_active, is_superadmin FROM users WHERE id = $1")
+        .bind(created_by.as_uuid())
+        .fetch_optional(&mut **tx)
+        .await?;
+    let Some(user_row) = user_row else {
+        return Ok(false);
+    };
+    let is_active: bool = user_row.try_get("is_active")?;
+    let is_superadmin: bool = user_row.try_get("is_superadmin")?;
+    if !is_active {
+        return Ok(false);
+    }
+    let Some(policy) =
+        PolicyEngine::load_in_tx(tx, workspace_id, created_by, is_superadmin, None).await?
+    else {
+        return Ok(false);
+    };
+    if !policy.allows(
+        Capability::GithubManage,
+        PolicyResource::GitProvider {
+            provider_id: webhook_id,
+        },
+        WorkspaceRole::Admin,
+    ) {
+        return Ok(false);
+    }
+    Ok(require_gitops_target_authority_in_tx(
+        tx,
+        &policy,
+        workspace_id,
+        target_kind,
+        target_id,
+        WorkspaceRole::Admin,
+        false,
     )
-    .bind(workspace_id.as_uuid())
-    .bind(created_by.as_uuid())
-    .fetch_one(&mut **tx)
-    .await?;
-    Ok(ok)
+    .await
+    .is_ok())
 }
 
 async fn load_preapproved_playbook_in_tx(
@@ -468,42 +495,130 @@ fn map_webhook_row(
     })
 }
 
-async fn verify_gitops_target_exists_in_tx(
+fn precheck_gitops_target_domain(
+    policy: &PolicyEngine,
+    target_kind: &str,
+    target_id: Uuid,
+    legacy_min_role: WorkspaceRole,
+) -> Result<(), AppError> {
+    match target_kind {
+        "docker_stack" => policy.require_any_scope(Capability::DockerWrite, legacy_min_role),
+        "k8s_cluster" => policy.require_cluster(
+            Capability::K8sWrite,
+            Some(common::ClusterId::from_uuid(target_id)),
+            None,
+            legacy_min_role,
+        ),
+        "playbook" => policy.require_workspace(Capability::AutomationWrite, legacy_min_role),
+        _ => Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "unsupported GitOps target_kind",
+        )),
+    }
+}
+
+async fn require_gitops_target_authority_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    policy: &PolicyEngine,
     workspace_id: WorkspaceId,
     target_kind: &str,
     target_id: Uuid,
+    legacy_min_role: WorkspaceRole,
+    verify_exists: bool,
 ) -> Result<(), AppError> {
-    let query = match target_kind {
+    match target_kind {
         "docker_stack" => {
-            "SELECT EXISTS(SELECT 1 FROM docker_stacks WHERE id = $1 AND workspace_id = $2)"
+            policy.require_any_scope(Capability::DockerWrite, legacy_min_role)?;
+            let row = sqlx::query(
+                "SELECT s.node_id, n.cluster_id \
+                 FROM docker_stacks s \
+                 LEFT JOIN nodes n ON n.id = s.node_id AND n.workspace_id = s.workspace_id \
+                 WHERE s.id = $1 AND s.workspace_id = $2",
+            )
+            .bind(target_id)
+            .bind(workspace_id.as_uuid())
+            .fetch_optional(&mut **tx)
+            .await?;
+            let Some(row) = row else {
+                if !verify_exists {
+                    return Ok(());
+                }
+                if !policy.allows(
+                    Capability::DockerWrite,
+                    PolicyResource::Workspace,
+                    legacy_min_role,
+                ) {
+                    return Err(AppError::new(
+                        ErrorCode::Forbidden,
+                        "insufficient permissions for GitOps docker_stack target",
+                    ));
+                }
+                return Err(AppError::new(
+                    ErrorCode::NotFound,
+                    "GitOps webhook target resource not found in workspace",
+                ));
+            };
+            let node_id = common::NodeId::from_uuid(row.try_get("node_id")?);
+            let cluster_id = row
+                .try_get::<Option<Uuid>, _>("cluster_id")?
+                .map(common::ClusterId::from_uuid);
+            let sid = target_id.to_string();
+            policy.require_docker_stack(
+                Capability::DockerWrite,
+                &sid,
+                Some(node_id),
+                cluster_id,
+                legacy_min_role,
+            )
         }
         "k8s_cluster" => {
-            "SELECT EXISTS(SELECT 1 FROM clusters WHERE id = $1 AND workspace_id = $2 AND kind = 'kubernetes')"
+            policy.require_cluster(
+                Capability::K8sWrite,
+                Some(common::ClusterId::from_uuid(target_id)),
+                None,
+                legacy_min_role,
+            )?;
+            if verify_exists {
+                let exists: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM clusters WHERE id = $1 AND workspace_id = $2 AND kind = 'kubernetes')",
+                )
+                .bind(target_id)
+                .bind(workspace_id.as_uuid())
+                .fetch_one(&mut **tx)
+                .await?;
+                if !exists {
+                    return Err(AppError::new(
+                        ErrorCode::NotFound,
+                        "GitOps webhook target resource not found in workspace",
+                    ));
+                }
+            }
+            Ok(())
         }
         "playbook" => {
-            "SELECT EXISTS(SELECT 1 FROM automation_playbooks WHERE id = $1 AND workspace_id = $2)"
+            policy.require_workspace(Capability::AutomationWrite, legacy_min_role)?;
+            if verify_exists {
+                let exists: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM automation_playbooks WHERE id = $1 AND workspace_id = $2)",
+                )
+                .bind(target_id)
+                .bind(workspace_id.as_uuid())
+                .fetch_one(&mut **tx)
+                .await?;
+                if !exists {
+                    return Err(AppError::new(
+                        ErrorCode::NotFound,
+                        "GitOps webhook target resource not found in workspace",
+                    ));
+                }
+            }
+            Ok(())
         }
-        _ => {
-            return Err(AppError::new(
-                ErrorCode::InvalidInput,
-                "unsupported GitOps target_kind",
-            ));
-        }
-    };
-
-    let exists: bool = sqlx::query_scalar(query)
-        .bind(target_id)
-        .bind(workspace_id.as_uuid())
-        .fetch_one(&mut **tx)
-        .await?;
-    if !exists {
-        return Err(AppError::new(
-            ErrorCode::NotFound,
-            "GitOps webhook target resource not found in workspace",
-        ));
+        _ => Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "unsupported GitOps target_kind",
+        )),
     }
-    Ok(())
 }
 
 /// `GET /api/v1/automation/gitops/webhooks` (`viewer+`; omits encrypted HMAC secret).
@@ -513,8 +628,9 @@ pub async fn list_webhooks(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
+    policy.require_any_scope(Capability::GithubManage, WorkspaceRole::Viewer)?;
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     let rows = sqlx::query(
         "SELECT id, workspace_id, name, target_kind, target_id, require_approval, is_enabled, \
@@ -531,26 +647,40 @@ pub async fn list_webhooks(
 
     let mut out = Vec::with_capacity(rows.len());
     for row in &rows {
-        out.push(map_webhook_row(row, None)?);
+        let dto = map_webhook_row(row, None)?;
+        if policy.allows(
+            Capability::GithubManage,
+            PolicyResource::GitProvider {
+                provider_id: dto.id,
+            },
+            WorkspaceRole::Viewer,
+        ) {
+            out.push(dto);
+        }
     }
     Ok(ok_json(&req_id, out))
 }
 
-/// `POST /api/v1/automation/gitops/webhooks` (`admin` + Step-Up `gitops.create_webhook`).
-#[tracing::instrument(skip(state, headers, payload), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id))]
+/// `POST /api/v1/automation/gitops/webhooks` (`github:manage` / `admin` + Step-Up `gitops.create_webhook`).
+#[tracing::instrument(skip(state, ctx, payload), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id))]
 pub async fn create_webhook(
     State(state): State<AppState>,
-    req_id: RequestId,
-    ClientIp(ip_addr): ClientIp,
-    auth: AuthUser,
-    ws: WorkspaceContext,
-    headers: HeaderMap,
+    ctx: RequestAuditCtx,
     payload: Result<Json<CreateGitopsWebhookRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Admin)?;
+    let RequestAuditCtx {
+        req_id,
+        ip_addr,
+        auth,
+        ws,
+        policy,
+        headers,
+    } = ctx;
+    policy.require_workspace(Capability::GithubManage, WorkspaceRole::Admin)?;
     let req = map_json_rejection(payload)?;
     let name = validate_webhook_name(&req.name)?;
     let target_kind = validate_target_kind(&req.target_kind)?;
+    precheck_gitops_target_domain(&policy, target_kind, req.target_id, WorkspaceRole::Admin)?;
 
     StepUpVerified::peek_with_governance(
         &state,
@@ -572,7 +702,16 @@ pub async fn create_webhook(
         .await?;
 
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
-    verify_gitops_target_exists_in_tx(&mut tx, ws.workspace_id, target_kind, req.target_id).await?;
+    require_gitops_target_authority_in_tx(
+        &mut tx,
+        &policy,
+        ws.workspace_id,
+        target_kind,
+        req.target_id,
+        WorkspaceRole::Admin,
+        true,
+    )
+    .await?;
 
     let row = sqlx::query(
         "INSERT INTO gitops_webhook_endpoints \
@@ -630,52 +769,111 @@ pub async fn create_webhook(
     Ok((StatusCode::CREATED, ok_json(&req_id, dto)))
 }
 
-/// `DELETE /api/v1/automation/gitops/webhooks/{id}` (`admin`).
-#[tracing::instrument(skip(state), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id, webhook_id = %id))]
+/// `DELETE /api/v1/automation/gitops/webhooks/{id}` (`github:manage` + target-domain write + Step-Up + workspace 4-Eyes).
+#[tracing::instrument(skip(state, ctx), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id, webhook_id = %id))]
 pub async fn delete_webhook(
     State(state): State<AppState>,
-    req_id: RequestId,
-    ClientIp(ip_addr): ClientIp,
-    auth: AuthUser,
-    ws: WorkspaceContext,
+    ctx: RequestAuditCtx,
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Admin)?;
-    let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
-    let deleted_name: Option<String> = sqlx::query_scalar(
-        "DELETE FROM gitops_webhook_endpoints WHERE id = $1 AND workspace_id = $2 RETURNING name",
+    ctx.policy
+        .require_git_provider(Capability::GithubManage, id, WorkspaceRole::Admin)?;
+    let target_str = id.to_string();
+    let peeked = StepUpVerified::peek_with_governance(
+        &state,
+        &ctx.headers,
+        &ctx.auth,
+        ctx.ws,
+        Some((ACTION_GITOPS_DELETE_WEBHOOK, &target_str)),
     )
-    .bind(id)
-    .bind(ws.workspace_id.as_uuid())
-    .fetch_optional(&mut *tx)
     .await?;
 
-    let Some(name) = deleted_name else {
+    let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
+    let existing = sqlx::query(
+        "SELECT name, target_kind, target_id FROM gitops_webhook_endpoints \
+         WHERE id = $1 AND workspace_id = $2 FOR UPDATE",
+    )
+    .bind(id)
+    .bind(ctx.ws.workspace_id.as_uuid())
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(existing) = existing else {
+        tx.rollback().await?;
+        if !ctx.policy.allows(
+            Capability::GithubManage,
+            PolicyResource::Workspace,
+            WorkspaceRole::Admin,
+        ) {
+            return Err(AppError::new(
+                ErrorCode::Forbidden,
+                "insufficient permissions for GitOps webhook",
+            ));
+        }
         return Err(AppError::new(
             ErrorCode::NotFound,
             "GitOps webhook endpoint not found",
         ));
     };
+    let name: String = existing.try_get("name")?;
+    let target_kind: String = existing.try_get("target_kind")?;
+    let target_id: Uuid = existing.try_get("target_id")?;
+    require_gitops_target_authority_in_tx(
+        &mut tx,
+        &ctx.policy,
+        ctx.ws.workspace_id,
+        &target_kind,
+        target_id,
+        WorkspaceRole::Admin,
+        false,
+    )
+    .await?;
 
+    let payload_sha256 = canonical_payload_sha256(&json!({
+        "target_id": target_id,
+        "target_kind": &target_kind,
+        "webhook_id": id,
+    }));
+    let (used_totp, approval_audit) = consume_governance_gates_on_tx(
+        &mut tx,
+        &state,
+        &ctx,
+        ACTION_GITOPS_DELETE_WEBHOOK,
+        &target_str,
+        Some((ACTION_GITOPS_DELETE_WEBHOOK, &payload_sha256)),
+        peeked.used_totp,
+    )
+    .await?;
+
+    sqlx::query("DELETE FROM gitops_webhook_endpoints WHERE id = $1 AND workspace_id = $2")
+        .bind(id)
+        .bind(ctx.ws.workspace_id.as_uuid())
+        .execute(&mut *tx)
+        .await?;
+
+    if let Some(audit) = approval_audit {
+        audit
+            .record(&mut tx, state.audit_chain_key.as_bytes())
+            .await?;
+    }
     record_audit_event(
         &mut tx,
         state.audit_chain_key.as_bytes(),
         AuditEventInsert {
-            workspace_id: ws.workspace_id,
-            actor_user_id: Some(auth.user_id),
-            request_id: req_id.as_uuid(),
-            step_up: false,
+            workspace_id: ctx.ws.workspace_id,
+            actor_user_id: Some(ctx.auth.user_id),
+            request_id: ctx.req_id.as_uuid(),
+            step_up: used_totp,
             action: "gitops.webhook.deleted",
             target_type: "gitops_webhook",
-            target_id: &id.to_string(),
-            metadata: json!({ "name": name }),
-            ip_addr,
+            target_id: &target_str,
+            metadata: json!({ "name": name, "target_kind": target_kind, "target_id": target_id }),
+            ip_addr: ctx.ip_addr,
         },
     )
     .await?;
     tx.commit().await?;
 
-    Ok(ok_json(&req_id, json!({ "deleted": true, "id": id })))
+    Ok(ok_json(&ctx.req_id, json!({ "deleted": true, "id": id })))
 }
 
 /// Unauthenticated `POST /api/v1/automation/gitops/webhooks/{workspace_id}/{id}/ingest` (`HMAC-SHA256`).
@@ -884,18 +1082,27 @@ pub async fn ingest_webhook(
             ));
         }
 
-        if !verify_active_admin_creator_in_tx(&mut tx, ws_id, created_by).await? {
+        if !verify_active_gitops_creator_in_tx(
+            &mut tx,
+            ws_id,
+            created_by,
+            id,
+            &target_kind,
+            target_id,
+        )
+        .await?
+        {
             record_rejected_unapproved_in_tx(
                 &mut tx,
                 ws_id,
                 id,
-                "webhook creator is no longer an active workspace admin",
+                "webhook creator lacks active GitOps and target permissions",
             )
             .await?;
             tx.commit().await?;
             return Err(AppError::new(
                 ErrorCode::Forbidden,
-                "webhook creator is no longer an active workspace admin",
+                "webhook creator lacks active GitOps and target permissions",
             ));
         }
 
@@ -1136,9 +1343,10 @@ pub async fn execute_webhook(
         ip_addr,
         auth,
         ws,
+        policy,
         headers,
     } = ctx;
-    ws.require(WorkspaceRole::Operator)?;
+    policy.require_git_provider(Capability::GithubManage, id, WorkspaceRole::Operator)?;
     if body.len() > MAX_GITOPS_INGEST_BODY_BYTES {
         return Err(AppError::new(
             ErrorCode::InvalidInput,
@@ -1170,14 +1378,41 @@ pub async fn execute_webhook(
     .bind(id)
     .bind(ws.workspace_id.as_uuid())
     .fetch_optional(&mut *tx)
-    .await?
-    .ok_or_else(|| AppError::new(ErrorCode::NotFound, "GitOps webhook endpoint not found"))?;
+    .await?;
+    let Some(row) = row else {
+        tx.rollback().await?;
+        if !policy.allows(
+            Capability::GithubManage,
+            PolicyResource::Workspace,
+            WorkspaceRole::Operator,
+        ) {
+            return Err(AppError::new(
+                ErrorCode::Forbidden,
+                "insufficient permissions for GitOps webhook",
+            ));
+        }
+        return Err(AppError::new(
+            ErrorCode::NotFound,
+            "GitOps webhook endpoint not found",
+        ));
+    };
 
     let name: String = row.try_get("name")?;
     let target_kind: String = row.try_get("target_kind")?;
     let target_id: Uuid = row.try_get("target_id")?;
     let is_enabled: bool = row.try_get("is_enabled")?;
     let created_by = UserId::from_uuid(row.try_get("created_by")?);
+
+    require_gitops_target_authority_in_tx(
+        &mut tx,
+        &policy,
+        ws.workspace_id,
+        &target_kind,
+        target_id,
+        WorkspaceRole::Operator,
+        false,
+    )
+    .await?;
 
     if !is_enabled {
         return Err(AppError::new(
@@ -1186,18 +1421,27 @@ pub async fn execute_webhook(
         ));
     }
 
-    if !verify_active_admin_creator_in_tx(&mut tx, ws.workspace_id, created_by).await? {
+    if !verify_active_gitops_creator_in_tx(
+        &mut tx,
+        ws.workspace_id,
+        created_by,
+        id,
+        &target_kind,
+        target_id,
+    )
+    .await?
+    {
         record_rejected_unapproved_in_tx(
             &mut tx,
             ws.workspace_id,
             id,
-            "webhook creator is no longer an active workspace admin",
+            "webhook creator lacks active GitOps and target permissions",
         )
         .await?;
         tx.commit().await?;
         return Err(AppError::new(
             ErrorCode::Forbidden,
-            "webhook creator is no longer an active workspace admin",
+            "webhook creator lacks active GitOps and target permissions",
         ));
     }
 

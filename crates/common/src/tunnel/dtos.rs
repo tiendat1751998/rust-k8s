@@ -4,14 +4,9 @@ use core::fmt;
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 
-use crate::backup_contracts::{BackupDriver, BackupDriverOptions, validate_backup_exec_params};
-use crate::docker_stacks::{
-    DockerStackSpec, EphemeralRegistryAuth, is_reserved_network_name, is_valid_docker_name,
-    validate_ephemeral_registry_auth, validate_network_driver, validate_volume_driver,
-};
 use crate::error::DomainError;
 use crate::ids::{BackupRunId, NodeId};
 
@@ -400,120 +395,4 @@ pub enum SystemdAction {
 pub enum BackupDestKind {
     S3Worm,
     LocalNfs,
-}
-
-pub(super) fn check_time_range(
-    since: &Option<DateTime<Utc>>,
-    until: &Option<DateTime<Utc>>,
-) -> Result<(), DomainError> {
-    if let (Some(s), Some(u)) = (since, until)
-        && u < s
-    {
-        return Err(bad_in("until must be >= since"));
-    }
-    Ok(())
-}
-
-pub(super) fn is_hex64(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-pub(super) fn validate_backup_fields(
-    driver: BackupDriver,
-    target: &str,
-    pub_key: &str,
-    dest_uri: &str,
-    bwlimit_kbps: Option<u32>,
-    timeout_secs: Option<u32>,
-    driver_options: &BackupDriverOptions,
-) -> Result<(), DomainError> {
-    if blank(target) || blank(pub_key) || blank(dest_uri) {
-        return Err(bad_in("backup fields empty"));
-    }
-    validate_backup_exec_params(driver, bwlimit_kbps, timeout_secs, driver_options)
-}
-
-pub(super) fn validate_restore_core(
-    target: &str,
-    artifact_uri: &str,
-    priv_key: &SecretString,
-    presigned: &Option<SecretString>,
-    sha: Option<&str>,
-) -> Result<(), DomainError> {
-    let bad_url = presigned.as_ref().is_some_and(|s| {
-        let v = s.expose_secret().trim();
-        v.is_empty() || (!v.starts_with("https://") && !v.starts_with("http://"))
-    });
-    if blank(target)
-        || blank(artifact_uri)
-        || blank(priv_key.expose_secret())
-        || bad_url
-        || sha.is_some_and(|h| !is_hex64(h))
-    {
-        return Err(bad_in("restore fields empty or invalid"));
-    }
-    Ok(())
-}
-
-pub(super) fn validate_docker_stack_deploy(
-    stack_name: &str,
-    spec_sha256: &str,
-    spec: &DockerStackSpec,
-    registries: &[EphemeralRegistryAuth],
-) -> Result<(), DomainError> {
-    if !is_valid_docker_name(stack_name) {
-        return Err(bad_in("invalid stack_name"));
-    }
-    if !is_hex64(spec_sha256) {
-        return Err(bad_in("invalid spec_sha256"));
-    }
-    spec.validate_bounds().map_err(DomainError::InvalidInput)?;
-    if registries.len() > 32 {
-        return Err(bad_in("too many registry credentials"));
-    }
-    for reg in registries {
-        validate_ephemeral_registry_auth(reg)?;
-    }
-    Ok(())
-}
-
-pub(super) fn validate_docker_volume_create(
-    name: &str,
-    driver: Option<&str>,
-    labels: &BTreeMap<String, String>,
-) -> Result<(), DomainError> {
-    if !is_valid_docker_name(name) {
-        return Err(bad_in("invalid volume name"));
-    }
-    validate_volume_driver(driver).map_err(DomainError::InvalidInput)?;
-    (labels.len() <= 64)
-        .then_some(())
-        .ok_or_else(|| bad_in("too many volume labels"))
-}
-
-pub(super) fn validate_docker_network_create(
-    name: &str,
-    driver: Option<&str>,
-    labels: &BTreeMap<String, String>,
-) -> Result<(), DomainError> {
-    if !is_valid_docker_name(name) || is_reserved_network_name(name) {
-        return Err(bad_in("invalid or reserved network name"));
-    }
-    validate_network_driver(driver).map_err(DomainError::InvalidInput)?;
-    (labels.len() <= 64)
-        .then_some(())
-        .ok_or_else(|| bad_in("too many network labels"))
-}
-
-pub(super) fn validate_docker_image_pull(
-    image: &str,
-    registry: Option<&EphemeralRegistryAuth>,
-) -> Result<(), DomainError> {
-    if image.trim().is_empty() || image.len() > 512 || image.chars().any(char::is_control) {
-        return Err(bad_in("invalid image reference"));
-    }
-    if let Some(reg) = registry {
-        validate_ephemeral_registry_auth(reg)?;
-    }
-    Ok(())
 }

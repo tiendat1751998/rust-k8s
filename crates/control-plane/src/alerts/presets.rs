@@ -3,10 +3,12 @@
 #![forbid(unsafe_code)]
 
 use axum::response::IntoResponse;
+use common::Capability;
 use serde::Serialize;
 
 use crate::AlertSeverity;
 use crate::alerts::{AlertOperator, MetricKind};
+use crate::auth::policy::PolicyEngine;
 use crate::auth::{AuthUser, WorkspaceContext, WorkspaceRole};
 use crate::error::AppError;
 use crate::http::middleware::RequestId;
@@ -147,8 +149,9 @@ pub async fn list_presets(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
+    policy.require_workspace(Capability::AlertsRead, WorkspaceRole::Viewer)?;
     Ok(ok_json(&req_id, curated_alert_presets()))
 }
 

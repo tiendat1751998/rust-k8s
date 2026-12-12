@@ -14,7 +14,7 @@ use chrono::{DateTime, Utc};
 use common::pki::inspect_pem_certificates;
 use common::redactor::InStreamRedactor;
 use common::ssrf::validate_resolved_addrs;
-use common::{ClusterId, ErrorCode, IncidentId, NodeId, WorkspaceId};
+use common::{Capability, ClusterId, ErrorCode, IncidentId, NodeId, WorkspaceId};
 use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -26,6 +26,7 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::alerts::rules::map_json_rejection;
+use crate::auth::policy::PolicyEngine;
 use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{AuthUser, WorkspaceContext, WorkspaceRole};
 use crate::config::CertRadarConfig;
@@ -417,8 +418,9 @@ pub async fn list_certs(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
+    policy.require_workspace(Capability::AlertsRead, WorkspaceRole::Viewer)?;
     let now = Utc::now();
     let warn_days = state.config.cert_radar.warn_days;
     let crit_days = state.config.cert_radar.crit_days;
@@ -478,9 +480,10 @@ pub async fn create_endpoint(
     ClientIp(ip_addr): ClientIp,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     payload_res: Result<Json<CreateCertEndpointRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Operator)?;
+    policy.require_workspace(Capability::AlertsWrite, WorkspaceRole::Operator)?;
     let payload = map_json_rejection(payload_res)?;
 
     let name = payload.name.trim();
@@ -564,9 +567,10 @@ pub async fn delete_endpoint(
     ClientIp(ip_addr): ClientIp,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Operator)?;
+    policy.require_workspace(Capability::AlertsWrite, WorkspaceRole::Operator)?;
 
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     let deleted: Option<String> = sqlx::query_scalar(
@@ -1323,8 +1327,9 @@ pub async fn scan_workspace_certs(
     ClientIp(ip_addr): ClientIp,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Operator)?;
+    policy.require_workspace(Capability::AlertsWrite, WorkspaceRole::Operator)?;
     let summary = scan_workspace_cert_radar_at(&state, ws.workspace_id, Utc::now()).await?;
 
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;

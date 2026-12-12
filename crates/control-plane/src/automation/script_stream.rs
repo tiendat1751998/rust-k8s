@@ -6,7 +6,8 @@
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use common::{
-    AgentCommand, ErrorCode, NodeId, ScriptTargetStatus, StreamFd, StreamOutputChunk, WorkspaceId,
+    AgentCommand, Capability, ErrorCode, NodeId, ScriptTargetStatus, StreamFd, StreamOutputChunk,
+    WorkspaceId,
 };
 use serde_json::json;
 use sqlx::Row;
@@ -22,7 +23,7 @@ use crate::inventory::StreamPoolKind;
 use crate::inventory::stream_bridge::{
     PgTailBroadcaster, ReplaySseContext, bind_sse_revocation, build_replay_then_live_sse,
 };
-use crate::workloads::rbac_scope::{RequestAuditCtx, check_docker_node_scope};
+use crate::workloads::rbac_scope::RequestAuditCtx;
 
 use super::script_runner::recompute_run_summary_in_tx;
 
@@ -204,9 +205,15 @@ pub async fn stream_host_script_run(
     ctx: RequestAuditCtx,
     Path((raw_id, run_id)): Path<(String, Uuid)>,
 ) -> Result<Response, AppError> {
-    ctx.ws.require(WorkspaceRole::Operator)?;
     let node_id: NodeId = raw_id.parse()?;
-    check_docker_node_scope(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
+    ctx.policy
+        .require_node_lookup(
+            &state,
+            Capability::ScriptsRun,
+            node_id,
+            WorkspaceRole::Operator,
+        )
+        .await?;
     let quota_permit = state.stream_quota.try_acquire(
         StreamPoolKind::ReadSse,
         ctx.ws.workspace_id,
@@ -303,9 +310,15 @@ pub async fn cancel_host_script_run(
     ctx: RequestAuditCtx,
     Path((raw_id, run_id)): Path<(String, Uuid)>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
     let node_id: NodeId = raw_id.parse()?;
-    check_docker_node_scope(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
+    ctx.policy
+        .require_node_lookup(
+            &state,
+            Capability::ScriptsRun,
+            node_id,
+            WorkspaceRole::Admin,
+        )
+        .await?;
 
     let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
     let row = sqlx::query(

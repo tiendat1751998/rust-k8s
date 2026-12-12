@@ -50,6 +50,25 @@ pub const MAX_ACTIVE_STREAMS: usize = 16;
 /// Maximum concurrent active tail streams (`StreamDockerLogs` + `StreamHostJournal`) per agent.
 pub const MAX_TAIL_STREAMS: usize = 8;
 
+/// Default agent tunnel heartbeat cadence (`15s`).
+pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Default server silence disconnect threshold (`45s`).
+pub const DEFAULT_SERVER_SILENCE_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// Default outbound tunnel TCP/TLS/WS connect timeout (`10s`).
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Default maximum reconnect backoff (`30s`).
+pub const DEFAULT_MAX_BACKOFF: Duration = Duration::from_secs(30);
+
+/// Default periodic S3 cold log archive shipper cadence (`60s`).
+pub const DEFAULT_LOG_ARCHIVE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Lower bound (`10ms`) for test-only archive shipper interval overrides.
+#[cfg(any(test, feature = "test-support"))]
+pub const MIN_TEST_ARCHIVE_INTERVAL: Duration = Duration::from_millis(10);
+
 /// Minimal environment keys copied for `systemctl`/`journalctl` subprocesses after `Command::env_clear()`.
 pub const MINIMAL_SYSTEMD_ENV_KEYS: &[&str] = &["PATH", "LANG", "LC_ALL"];
 

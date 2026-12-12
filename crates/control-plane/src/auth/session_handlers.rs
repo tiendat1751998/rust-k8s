@@ -6,7 +6,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, header};
 use axum::response::{IntoResponse, Response};
 use chrono::{Duration as ChronoDuration, Utc};
-use common::{ErrorCode, UserId, WorkspaceId};
+use common::{Capability, ErrorCode, UserId, WorkspaceId};
 use secrecy::ExposeSecret;
 use serde::Serialize;
 use serde_json::json;
@@ -15,6 +15,7 @@ use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use crate::auth::jwt::sign_access_token_with_config;
+use crate::auth::policy::PolicyEngine;
 use crate::auth::profile::{AuthUserProfile, ClientIp, load_user_profile, resolve_user_workspace};
 use crate::auth::rbac::{
     AuthUser, OptionalApiKeyWorkspaceScope, WorkspaceContext, WorkspaceRole, generate_opaque_token,
@@ -195,9 +196,10 @@ pub async fn terminate_ws_stream(
     ClientIp(ip_addr): ClientIp,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Path(stream_id): Path<Uuid>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Admin)?;
+    policy.require_workspace(Capability::SettingsManage, WorkspaceRole::Admin)?;
     let target_user_id = if let Some(uid) =
         state
             .active_ws

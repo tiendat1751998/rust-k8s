@@ -1,8 +1,5 @@
 //! Axum RBAC extractors (`AuthUser`, `WorkspaceContext`, `StepUpVerified`) and session revocation helpers.
 
-use core::fmt;
-use core::str::FromStr;
-
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderName, header};
@@ -12,11 +9,12 @@ use chrono::{DateTime, Utc};
 use common::{DomainError, ErrorCode, UserId, WorkspaceId};
 use rand::RngCore;
 use rand::rngs::OsRng;
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::types::ipnet::IpNet;
 use sqlx::{Executor, Postgres, Row};
 use uuid::Uuid;
+
+pub use common::WorkspaceRole;
 
 use crate::auth::jwt::{
     TokenPurpose, verify_access_or_enroll_token_with_issuer, verify_access_token_with_issuer,
@@ -27,54 +25,6 @@ use crate::{AppState, EphemeralTokenStore};
 
 pub const X_WORKSPACE_ID_HEADER: HeaderName = HeaderName::from_static("x-workspace-id");
 pub const X_STEP_UP_TOKEN_HEADER: HeaderName = HeaderName::from_static("x-step-up-token");
-
-/// Ordered workspace RBAC roles (`Viewer < Operator < Admin`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum WorkspaceRole {
-    Viewer = 1,
-    Operator = 2,
-    Admin = 3,
-}
-
-impl WorkspaceRole {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Viewer => "viewer",
-            Self::Operator => "operator",
-            Self::Admin => "admin",
-        }
-    }
-
-    pub const fn satisfies(self, min_role: Self) -> bool {
-        (self as u8) >= (min_role as u8)
-    }
-
-    pub fn from_db_str(raw: &str) -> Result<Self, DomainError> {
-        raw.parse()
-    }
-}
-
-impl fmt::Display for WorkspaceRole {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for WorkspaceRole {
-    type Err = DomainError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim() {
-            "admin" => Ok(Self::Admin),
-            "operator" => Ok(Self::Operator),
-            "viewer" => Ok(Self::Viewer),
-            other => Err(DomainError::InvalidInput(format!(
-                "invalid workspace role '{other}'"
-            ))),
-        }
-    }
-}
 
 /// Lowercase SHA-256 hex digest used for `auth_sessions.token_hash` persistence and lookup.
 pub fn sha256_hex(raw: &str) -> String {

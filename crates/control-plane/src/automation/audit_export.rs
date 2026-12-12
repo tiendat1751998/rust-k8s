@@ -11,11 +11,12 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
 use chrono::{DateTime, Utc};
-use common::ErrorCode;
+use common::{Capability, ErrorCode};
 use serde::Deserialize;
 use sqlx::{Postgres, QueryBuilder};
 
 use crate::AppState;
+use crate::auth::policy::PolicyEngine;
 use crate::auth::rbac::{AuthUser, WorkspaceContext, WorkspaceRole};
 use crate::automation::audit::{
     AuditEventDto, ListAuditQuery, map_audit_row, parse_audit_filters, push_audit_filter_clauses,
@@ -149,9 +150,10 @@ pub async fn export_audit_events(
     State(state): State<AppState>,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     query_res: Result<Query<ExportAuditQuery>, QueryRejection>,
 ) -> Result<Response, AppError> {
-    ws.require(WorkspaceRole::Admin)?;
+    policy.require_workspace(Capability::AuditRead, WorkspaceRole::Admin)?;
     let Query(query) = query_res.map_err(|rej| {
         AppError::new(
             ErrorCode::InvalidInput,

@@ -54,11 +54,11 @@ use crate::sysops::{
 };
 use crate::systemd_units::ListSystemdUnitsRequest;
 
+use super::domain::validate_agent_command;
 use super::dtos::{
     BackupDestKind, SecretRefName, SystemdAction, ValidatedUnitName, serialize_redacted,
     serialize_redacted_opt,
 };
-use super::framing::validate_agent_command;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]

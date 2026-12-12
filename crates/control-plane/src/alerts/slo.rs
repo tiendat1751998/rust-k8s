@@ -5,11 +5,13 @@ use std::collections::HashMap;
 use axum::extract::State;
 use axum::response::IntoResponse;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use common::Capability;
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use uuid::Uuid;
 
 use crate::AppState;
+use crate::auth::policy::PolicyEngine;
 use crate::auth::rbac::{AuthUser, WorkspaceContext, WorkspaceRole};
 use crate::automation::settings::extract_effective_slo;
 use crate::db::begin_workspace_tx;
@@ -119,8 +121,9 @@ pub async fn get_slos(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
+    policy.require_workspace(Capability::AlertsRead, WorkspaceRole::Viewer)?;
     let ws_settings: Option<sqlx::types::Json<serde_json::Value>> =
         sqlx::query_scalar("SELECT settings FROM workspaces WHERE id = $1")
             .bind(ws.workspace_id.as_uuid())

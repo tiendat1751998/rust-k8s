@@ -7,13 +7,14 @@ use axum::extract::{Path, Query, State};
 use axum::response::IntoResponse;
 use chrono::{DateTime, Utc};
 use common::{
-    DomainError, ErrorCode, IncidentId, NodeId, PageCursor, RuleId, UserId, WorkspaceId,
-    clamp_limit,
+    Capability, DomainError, ErrorCode, IncidentId, NodeId, PageCursor, RuleId, UserId,
+    WorkspaceId, clamp_limit,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{Postgres, QueryBuilder, Row};
 use uuid::Uuid;
 
+use crate::auth::policy::PolicyEngine;
 use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{AuthUser, WorkspaceContext, WorkspaceRole};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
@@ -125,9 +126,10 @@ pub async fn list_incidents(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Query(query): Query<ListIncidentsQuery>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
+    policy.require_workspace(Capability::AlertsRead, WorkspaceRole::Viewer)?;
     let limit = clamp_limit(query.limit)?;
     let status = query
         .status
@@ -237,9 +239,10 @@ pub async fn get_incident(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Path(raw_id): Path<String>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
+    policy.require_workspace(Capability::AlertsRead, WorkspaceRole::Viewer)?;
     let incident_id: IncidentId = raw_id.parse()?;
 
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
@@ -268,9 +271,10 @@ pub async fn ack_incident(
     ClientIp(ip_addr): ClientIp,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Path(raw_id): Path<String>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Operator)?;
+    policy.require_workspace(Capability::AlertsWrite, WorkspaceRole::Operator)?;
     let incident_id: IncidentId = raw_id.parse()?;
 
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
@@ -341,9 +345,10 @@ pub async fn resolve_incident(
     ClientIp(ip_addr): ClientIp,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Path(raw_id): Path<String>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Operator)?;
+    policy.require_workspace(Capability::AlertsWrite, WorkspaceRole::Operator)?;
     let incident_id: IncidentId = raw_id.parse()?;
 
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;

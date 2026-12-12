@@ -9,19 +9,18 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use chrono::{DateTime, Utc};
-use common::{DomainError, ErrorCode, PageCursor, UserId, WorkspaceId, clamp_limit};
+use common::{Capability, DomainError, ErrorCode, PageCursor, UserId, WorkspaceId, clamp_limit};
 use serde::{Deserialize, Serialize};
 use sqlx::{Postgres, QueryBuilder, Row};
 use uuid::Uuid;
 
 use crate::AppState;
-use secrecy::ExposeSecret;
-
 use crate::alerts::rules::map_json_rejection;
 use crate::approvals::{
     ACTION_MEMBER_ADD_ADMIN, ACTION_MEMBER_DEMOTE_ADMIN, ACTION_MEMBER_PROMOTE_ADMIN,
     ACTION_MEMBER_REMOVE_ADMIN, canonical_payload_sha256,
 };
+use crate::auth::policy::{PolicyEngine, fence_workspace_users};
 use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{
     AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole, revoke_workspace_user_sessions,
@@ -50,10 +49,16 @@ pub async fn add_member(
         ip_addr,
         auth,
         ws,
+        policy,
         headers,
     } = ctx;
-    ws.require(WorkspaceRole::Admin)?;
+    policy.require_workspace(Capability::IamManage, WorkspaceRole::Admin)?;
     let req = map_json_rejection(payload)?;
+    if req.role != WorkspaceRole::Viewer {
+        policy.require_workspace_admin()?;
+    } else {
+        policy.require_delegatable_legacy_role(WorkspaceRole::Viewer)?;
+    }
 
     let email_norm = req
         .email
@@ -244,11 +249,23 @@ pub async fn update_member_role(
         ip_addr,
         auth,
         ws,
+        policy,
         headers,
     } = ctx;
-    ws.require(WorkspaceRole::Admin)?;
+    policy.require_workspace(Capability::IamManage, WorkspaceRole::Admin)?;
     let target_id: UserId = raw_uid.parse()?;
+    if !policy.is_workspace_admin() && target_id == auth.user_id {
+        return Err(AppError::new(
+            ErrorCode::Forbidden,
+            "non-admin IAM manager cannot modify their own workspace membership role",
+        ));
+    }
     let req = map_json_rejection(payload)?;
+    if req.role != WorkspaceRole::Viewer {
+        policy.require_workspace_admin()?;
+    } else {
+        policy.require_delegatable_legacy_role(WorkspaceRole::Viewer)?;
+    }
 
     // Total lock order: (1) workspaces -> (2) workspace_members -> (3) change_requests -> (4) audit_chain_state.
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
@@ -293,6 +310,12 @@ pub async fn update_member_role(
         ));
     };
     let mut dto = map_member_row(&row, ws.workspace_id)?;
+    if dto.role != WorkspaceRole::Viewer
+        && let Err(err) = policy.require_workspace_admin()
+    {
+        tx.rollback().await?;
+        return Err(err);
+    }
 
     let remaining_active_admins = admin_ids
         .iter()
@@ -340,13 +363,28 @@ pub async fn update_member_role(
             None
         };
         sqlx::query(
-            "UPDATE workspace_members SET role = $3 WHERE workspace_id = $1 AND user_id = $2",
+            "UPDATE workspace_members \
+             SET role = $3, \
+                 custom_policy_only = CASE WHEN $3 = 'admin' THEN false ELSE custom_policy_only END \
+             WHERE workspace_id = $1 AND user_id = $2",
         )
         .bind(ws.workspace_id.as_uuid())
         .bind(target_id.as_uuid())
         .bind(req.role.as_str())
         .execute(&mut *tx)
         .await?;
+        if promoted_to_admin {
+            sqlx::query("DELETE FROM iam_member_roles WHERE workspace_id = $1 AND user_id = $2")
+                .bind(ws.workspace_id.as_uuid())
+                .bind(target_id.as_uuid())
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM iam_resource_grants WHERE workspace_id = $1 AND user_id = $2")
+                .bind(ws.workspace_id.as_uuid())
+                .bind(target_id.as_uuid())
+                .execute(&mut *tx)
+                .await?;
+        }
 
         let revoked = revoke_workspace_user_sessions(&mut *tx, ws.workspace_id, target_id).await?;
         dto.role = req.role;
@@ -422,27 +460,7 @@ pub async fn update_member_role(
     }
     tx.commit().await?;
     if role_changed {
-        state
-            .active_ws
-            .cancel_user_workspace(ws.workspace_id, target_id);
-        let mesh_secret = state
-            .config
-            .ha
-            .internal_mesh_shared_secret
-            .as_ref()
-            .map(|s| s.expose_secret().as_bytes());
-        crate::ha::event_bus::publish_system_event(
-            &state.pool,
-            &state.event_tx,
-            state.replica_id,
-            mesh_secret,
-            state.config.ha.is_cluster(),
-            crate::SystemEvent::UserWorkspaceAccessRevoked {
-                workspace_id: ws.workspace_id,
-                user_id: target_id,
-            },
-        )
-        .await;
+        fence_workspace_users(&state, ws.workspace_id, &[target_id]).await;
     }
 
     Ok(ok_json(&req_id, dto))
@@ -460,10 +478,17 @@ pub async fn remove_member(
         ip_addr,
         auth,
         ws,
+        policy,
         headers,
     } = ctx;
-    ws.require(WorkspaceRole::Admin)?;
+    policy.require_workspace(Capability::IamManage, WorkspaceRole::Admin)?;
     let target_id: UserId = raw_uid.parse()?;
+    if !policy.is_workspace_admin() && target_id == auth.user_id {
+        return Err(AppError::new(
+            ErrorCode::Forbidden,
+            "non-admin IAM manager cannot remove their own workspace membership",
+        ));
+    }
     let target_str = target_id.to_string();
 
     // Total lock order: (1) workspaces -> (2) workspace_members -> (3) change_requests -> (4) audit_chain_state.
@@ -505,6 +530,12 @@ pub async fn remove_member(
         ));
     };
     let cur_role = WorkspaceRole::from_db_str(&raw_role)?;
+    if cur_role != WorkspaceRole::Viewer
+        && let Err(err) = policy.require_workspace_admin()
+    {
+        tx.rollback().await?;
+        return Err(err);
+    }
     let remaining_active_admins = admin_ids
         .iter()
         .filter(|&&id| id != target_id.as_uuid())
@@ -594,27 +625,7 @@ pub async fn remove_member(
     )
     .await?;
     tx.commit().await?;
-    state
-        .active_ws
-        .cancel_user_workspace(ws.workspace_id, target_id);
-    let mesh_secret = state
-        .config
-        .ha
-        .internal_mesh_shared_secret
-        .as_ref()
-        .map(|s| s.expose_secret().as_bytes());
-    crate::ha::event_bus::publish_system_event(
-        &state.pool,
-        &state.event_tx,
-        state.replica_id,
-        mesh_secret,
-        state.config.ha.is_cluster(),
-        crate::SystemEvent::UserWorkspaceAccessRevoked {
-            workspace_id: ws.workspace_id,
-            user_id: target_id,
-        },
-    )
-    .await;
+    fence_workspace_users(&state, ws.workspace_id, &[target_id]).await;
 
     Ok(ok_json(
         &req_id,
@@ -682,12 +693,13 @@ pub(crate) fn map_member_row(
     })
 }
 
-/// Bundled request identity, workspace context, headers, request ID, and client IP for member handlers.
+/// Bundled request identity, workspace context, IAM policy, headers, request ID, and client IP for member handlers.
 pub struct MemberAuditCtx {
     pub req_id: RequestId,
     pub ip_addr: Option<IpAddr>,
     pub auth: AuthUser,
     pub ws: WorkspaceContext,
+    pub policy: PolicyEngine,
     pub headers: HeaderMap,
 }
 
@@ -702,26 +714,29 @@ impl FromRequestParts<AppState> for MemberAuditCtx {
         let ClientIp(ip_addr) = ClientIp::from_request_parts(parts, state).await?;
         let auth = AuthUser::from_request_parts(parts, state).await?;
         let ws = WorkspaceContext::from_request_parts(parts, state).await?;
+        let policy = PolicyEngine::from_request_parts(parts, state).await?;
         Ok(Self {
             req_id,
             ip_addr,
             auth,
             ws,
+            policy,
             headers: parts.headers.clone(),
         })
     }
 }
 
-/// `GET /api/v1/workspaces/members` (`admin`).
+/// `GET /api/v1/workspaces/members` (`iam:manage` / `admin`).
 #[tracing::instrument(skip(state, query), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id))]
 pub async fn list_members(
     State(state): State<AppState>,
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Query(query): Query<ListMembersQuery>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Admin)?;
+    policy.require_workspace(Capability::IamManage, WorkspaceRole::Admin)?;
     let limit = clamp_limit(query.limit)?;
     let role_filter = query
         .role

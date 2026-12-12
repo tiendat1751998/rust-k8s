@@ -12,7 +12,9 @@ use axum::http::StatusCode;
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
 use axum::response::IntoResponse;
 use chrono::{DateTime, Utc};
-use common::{DomainError, ErrorCode, InStreamRedactor, IncidentId, NodeId, UserId, WorkspaceId};
+use common::{
+    Capability, DomainError, ErrorCode, InStreamRedactor, IncidentId, NodeId, UserId, WorkspaceId,
+};
 use reqwest::{Client, redirect};
 use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
@@ -22,6 +24,7 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio::task::{JoinHandle, JoinSet};
 use uuid::Uuid;
 
+use crate::auth::policy::PolicyEngine;
 use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{AuthUser, WorkspaceContext, WorkspaceRole};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
@@ -208,9 +211,10 @@ pub async fn get_incident_rca(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
+    policy.require_workspace(Capability::AlertsRead, WorkspaceRole::Viewer)?;
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     let row = sqlx::query(&format!(
         "SELECT {RCA_JOB_COLUMNS} FROM incident_rca_reports WHERE workspace_id = $1 AND incident_id = $2"
@@ -233,9 +237,10 @@ pub async fn trigger_incident_rca(
     ClientIp(ip_addr): ClientIp,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Operator)?;
+    policy.require_workspace(Capability::AlertsWrite, WorkspaceRole::Operator)?;
     let inc_id = IncidentId::from_uuid(id);
 
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;

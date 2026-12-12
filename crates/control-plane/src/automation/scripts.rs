@@ -14,10 +14,10 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use chrono::{DateTime, Utc};
 use common::{
-    AgentCommand, DEFAULT_SCRIPT_TIMEOUT_SECS, DomainError, ErrorCode, MAX_SCRIPT_BODY_BYTES,
-    MAX_SCRIPT_TARGETS, MAX_SCRIPT_TIMEOUT_SECS, MIN_SCRIPT_TIMEOUT_SECS, NodeId, PageCursor,
-    RunHostScriptRequest, ScriptRunStatus, ScriptShellKind, ScriptTargetStatus, UserId,
-    WorkspaceId, clamp_limit, validate_host_file_path,
+    AgentCommand, Capability, DEFAULT_SCRIPT_TIMEOUT_SECS, DomainError, ErrorCode,
+    MAX_SCRIPT_BODY_BYTES, MAX_SCRIPT_TARGETS, MAX_SCRIPT_TIMEOUT_SECS, MIN_SCRIPT_TIMEOUT_SECS,
+    NodeId, PageCursor, RunHostScriptRequest, ScriptRunStatus, ScriptShellKind, ScriptTargetStatus,
+    UserId, WorkspaceId, clamp_limit, validate_host_file_path,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -38,6 +38,7 @@ use crate::approvals::{
     ACTION_SCRIPT_RUN, canonical_payload_sha256,
     consume_mandatory_four_eyes_defer_audit_in_tx_with_governance,
 };
+use crate::auth::policy::{PolicyEngine, PolicyResource};
 use crate::auth::rbac::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
@@ -45,9 +46,7 @@ use crate::ha::event_bus::publish_cancel_job_stream;
 use crate::http::middleware::RequestId;
 use crate::http::{ok_json, paginated_json};
 use crate::inventory::JobStreamKind;
-use crate::workloads::rbac_scope::{
-    RequestAuditCtx, check_docker_nodes_scope, check_docker_target_nodes_scope,
-};
+use crate::workloads::rbac_scope::RequestAuditCtx;
 
 const MAX_TEMPLATE_NAME_LEN: usize = 128;
 const MAX_RUN_NAME_LEN: usize = 160;
@@ -461,9 +460,10 @@ pub async fn list_script_templates(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Query(query): Query<PaginationQuery>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Operator)?;
+    policy.require_any_scope(Capability::ScriptsRun, WorkspaceRole::Operator)?;
     let limit = clamp_limit(query.limit)?;
     let cursor = decode_ts_cursor(query.cursor.as_deref())?;
     let rows = fetch_ts_paginated_rows(
@@ -491,7 +491,8 @@ pub async fn create_script_template(
     ctx: RequestAuditCtx,
     payload: Result<Json<CreateScriptTemplateRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_workspace(Capability::ScriptsRun, WorkspaceRole::Admin)?;
     let req = map_json_rejection(payload)?;
     let name = validate_label(&req.name, "name", MAX_TEMPLATE_NAME_LEN)?;
     let description = validate_optional_description(req.description.as_deref())?;
@@ -540,7 +541,8 @@ pub async fn update_script_template(
     Path(id): Path<Uuid>,
     payload: Result<Json<UpdateScriptTemplateRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_workspace(Capability::ScriptsRun, WorkspaceRole::Admin)?;
     let req = map_json_rejection(payload)?;
 
     let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
@@ -620,7 +622,8 @@ pub async fn delete_script_template(
     ctx: RequestAuditCtx,
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_workspace(Capability::ScriptsRun, WorkspaceRole::Admin)?;
     let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
     let deleted: Option<String> = sqlx::query_scalar(
         "DELETE FROM script_templates WHERE id = $1 AND workspace_id = $2 RETURNING name",
@@ -728,10 +731,19 @@ pub async fn run_script(
     ctx: RequestAuditCtx,
     payload: Result<Json<RunScriptRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_any_scope(Capability::ScriptsRun, WorkspaceRole::Admin)?;
     let req = map_json_rejection(payload)?;
     let node_ids = dedup_target_nodes(&req.node_ids)?;
-    check_docker_nodes_scope(&state, ctx.ws.workspace_id, &ctx.auth, &node_ids).await?;
+    let cluster_map = ctx.policy.lookup_node_clusters(&state, &node_ids).await?;
+    for &node_id in &node_ids {
+        ctx.policy.require_node(
+            Capability::ScriptsRun,
+            node_id,
+            cluster_map.get(&node_id).copied().flatten(),
+            WorkspaceRole::Admin,
+        )?;
+    }
     let global_permit = Arc::clone(&state.script_run_sem)
         .try_acquire_owned()
         .map_err(|_| AppError::rate_limited(RATE_LIMIT_RETRY_AFTER_SECS))?;
@@ -960,9 +972,10 @@ pub async fn list_script_runs(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Query(query): Query<PaginationQuery>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Operator)?;
+    policy.require_any_scope(Capability::ScriptsRun, WorkspaceRole::Operator)?;
     if let Err(err) = reconcile_stale_runs_in_workspace(&state, ws.workspace_id).await {
         tracing::warn!(workspace_id = %ws.workspace_id, error = ?err, "on-read script stale reconcile failed");
     }
@@ -978,11 +991,80 @@ pub async fn list_script_runs(
         limit,
     )
     .await?;
-    let items: Vec<ScriptRunSummaryDto> = rows
+    let has_more = rows.len() > usize::from(limit);
+    let page_runs: Vec<ScriptRunSummaryDto> = rows
         .iter()
+        .take(usize::from(limit))
         .map(row_to_run_summary_dto)
         .collect::<Result<_, _>>()?;
-    let (items, next_cursor, has_more) = finalize_ts_page(items, limit, |r| (r.started_at, r.id))?;
+    let last_cursor_row = page_runs.last().map(|r| (r.started_at, r.id));
+
+    let items =
+        if policy.has_unrestricted_node_access(Capability::ScriptsRun, WorkspaceRole::Operator) {
+            page_runs
+        } else if page_runs.is_empty() {
+            Vec::new()
+        } else {
+            let run_ids: Vec<Uuid> = page_runs.iter().map(|r| r.id).collect();
+            let mut rtx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
+            let target_rows = sqlx::query(
+                "SELECT run_id, node_id FROM script_run_targets \
+             WHERE workspace_id = $1 AND run_id = ANY($2::uuid[])",
+            )
+            .bind(ws.workspace_id.as_uuid())
+            .bind(&run_ids)
+            .fetch_all(&mut *rtx)
+            .await?;
+            rtx.commit().await?;
+
+            let mut targets_by_run: HashMap<Uuid, Vec<Option<NodeId>>> = HashMap::new();
+            let mut all_node_ids: Vec<NodeId> = Vec::new();
+            for row in target_rows {
+                let rid: Uuid = row.try_get("run_id")?;
+                let nid: Option<NodeId> = row
+                    .try_get::<Option<Uuid>, _>("node_id")?
+                    .map(NodeId::from_uuid);
+                if let Some(n) = nid {
+                    all_node_ids.push(n);
+                }
+                targets_by_run.entry(rid).or_default().push(nid);
+            }
+            let cluster_map = policy.lookup_node_clusters(&state, &all_node_ids).await?;
+            page_runs
+                .into_iter()
+                .filter(|run| {
+                    let Some(t_nodes) = targets_by_run.get(&run.id) else {
+                        return false;
+                    };
+                    !t_nodes.is_empty()
+                        && t_nodes.iter().all(|node_opt| match node_opt {
+                            Some(nid) => policy.allows(
+                                Capability::ScriptsRun,
+                                PolicyResource::Node {
+                                    node_id: *nid,
+                                    cluster_id: cluster_map.get(nid).copied().flatten(),
+                                },
+                                WorkspaceRole::Operator,
+                            ),
+                            None => false,
+                        })
+                })
+                .collect()
+        };
+    let next_cursor = if has_more {
+        last_cursor_row
+            .map(|(ts, id)| {
+                PageCursor {
+                    ts: Some(ts),
+                    sort_key: None,
+                    id,
+                }
+                .encode()
+            })
+            .transpose()?
+    } else {
+        None
+    };
     Ok(paginated_json(&req_id, items, next_cursor, has_more, limit))
 }
 
@@ -1031,15 +1113,53 @@ pub async fn get_script_run(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Operator)?;
+    policy.require_any_scope(Capability::ScriptsRun, WorkspaceRole::Operator)?;
     if let Err(err) = reconcile_stale_runs_in_workspace(&state, ws.workspace_id).await {
         tracing::warn!(workspace_id = %ws.workspace_id, error = ?err, "on-read script stale reconcile failed");
     }
-    let detail = load_script_run_detail_pg(&state, ws.workspace_id, id).await?;
-    let target_nodes: Vec<Option<NodeId>> = detail.targets.iter().map(|t| t.node_id).collect();
-    check_docker_target_nodes_scope(&state, ws.workspace_id, &auth, &target_nodes).await?;
+    let detail = match load_script_run_detail_pg(&state, ws.workspace_id, id).await {
+        Ok(d) => d,
+        Err(err) if err.code() == ErrorCode::NotFound => {
+            if !policy.allows(
+                Capability::ScriptsRun,
+                PolicyResource::Workspace,
+                WorkspaceRole::Operator,
+            ) {
+                return Err(AppError::new(
+                    ErrorCode::Forbidden,
+                    "insufficient permissions for script run",
+                ));
+            }
+            return Err(err);
+        }
+        Err(err) => return Err(err),
+    };
+    let target_nids: Vec<NodeId> = detail.targets.iter().filter_map(|t| t.node_id).collect();
+    let cluster_map = policy.lookup_node_clusters(&state, &target_nids).await?;
+    for target in &detail.targets {
+        match target.node_id {
+            Some(nid) => {
+                policy.require_node(
+                    Capability::ScriptsRun,
+                    nid,
+                    cluster_map.get(&nid).copied().flatten(),
+                    WorkspaceRole::Operator,
+                )?;
+            }
+            None => {
+                if policy.allowed_cluster_ids().is_some() && !policy.is_custom_policy_only() {
+                    return Err(AppError::new(
+                        ErrorCode::Forbidden,
+                        "script run target node is outside member allowed_cluster_ids scope",
+                    ));
+                }
+                policy.require_workspace(Capability::ScriptsRun, WorkspaceRole::Operator)?;
+            }
+        }
+    }
     Ok(ok_json(&req_id, detail))
 }
 
@@ -1050,7 +1170,8 @@ pub async fn cancel_script_run(
     ctx: RequestAuditCtx,
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, AppError> {
-    ctx.ws.require(WorkspaceRole::Admin)?;
+    ctx.policy
+        .require_any_scope(Capability::ScriptsRun, WorkspaceRole::Admin)?;
     let target_nodes: Vec<Option<NodeId>> = {
         let mut rtx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
         let exists: Option<Uuid> =
@@ -1061,6 +1182,16 @@ pub async fn cancel_script_run(
                 .await?;
         if exists.is_none() {
             rtx.commit().await?;
+            if !ctx.policy.allows(
+                Capability::ScriptsRun,
+                PolicyResource::Workspace,
+                WorkspaceRole::Admin,
+            ) {
+                return Err(AppError::new(
+                    ErrorCode::Forbidden,
+                    "insufficient permissions for script run",
+                ));
+            }
             return Err(AppError::new(ErrorCode::NotFound, "script run not found"));
         }
         let nids: Vec<Option<Uuid>> = sqlx::query_scalar(
@@ -1076,7 +1207,31 @@ pub async fn cancel_script_run(
             .map(|opt| opt.map(NodeId::from_uuid))
             .collect()
     };
-    check_docker_target_nodes_scope(&state, ctx.ws.workspace_id, &ctx.auth, &target_nodes).await?;
+    let some_nids: Vec<NodeId> = target_nodes.iter().flatten().copied().collect();
+    let cluster_map = ctx.policy.lookup_node_clusters(&state, &some_nids).await?;
+    for node_opt in &target_nodes {
+        match node_opt {
+            Some(nid) => {
+                ctx.policy.require_node(
+                    Capability::ScriptsRun,
+                    *nid,
+                    cluster_map.get(nid).copied().flatten(),
+                    WorkspaceRole::Admin,
+                )?;
+            }
+            None => {
+                if ctx.policy.allowed_cluster_ids().is_some() && !ctx.policy.is_custom_policy_only()
+                {
+                    return Err(AppError::new(
+                        ErrorCode::Forbidden,
+                        "script run target node is outside member allowed_cluster_ids scope",
+                    ));
+                }
+                ctx.policy
+                    .require_workspace(Capability::ScriptsRun, WorkspaceRole::Admin)?;
+            }
+        }
+    }
     let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
     let status_raw: Option<String> = sqlx::query_scalar(
         "SELECT status FROM script_runs WHERE id = $1 AND workspace_id = $2 FOR UPDATE",

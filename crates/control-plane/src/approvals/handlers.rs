@@ -6,7 +6,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use chrono::Utc;
-use common::{DomainError, ErrorCode, PageCursor, clamp_limit};
+use common::{Capability, DomainError, ErrorCode, PageCursor, clamp_limit};
 use serde::Deserialize;
 use serde_json::json;
 use sqlx::{Postgres, QueryBuilder};
@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::alerts::rules::map_json_rejection;
+use crate::auth::policy::{PolicyEngine, PolicyResource};
 use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{AuthUser, WorkspaceContext, WorkspaceRole};
 use crate::automation::load_effective_workspace_policy;
@@ -47,17 +48,18 @@ pub struct ListApprovalsQuery {
     pub target_id: Option<String>,
 }
 
-/// `POST /api/v1/approvals` (`operator+`) — Creates a pending 4-Eyes approval request.
-#[tracing::instrument(skip(state, payload), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id))]
+/// `POST /api/v1/approvals` (`operator+` or custom-policy write capability) — Creates a pending 4-Eyes approval request.
+#[tracing::instrument(skip(state, payload, iam), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id))]
 pub async fn create_approval(
     State(state): State<AppState>,
     req_id: RequestId,
     ClientIp(ip_addr): ClientIp,
     auth: AuthUser,
     ws: WorkspaceContext,
+    iam: PolicyEngine,
     payload: Result<Json<CreateApprovalRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Operator)?;
+    iam.can_request_approvals()?;
     let req = map_json_rejection(payload)?;
     let policy =
         load_effective_workspace_policy(&state.pool, &state.config, ws.workspace_id).await?;
@@ -68,6 +70,7 @@ pub async fn create_approval(
         req.ttl_secs,
         policy.approval_ttl_secs,
     )?;
+    iam.require_approval_action_capability(&action_kind)?;
     let payload_sha256 = decode_or_compute_payload_sha256(&req)?;
     let expires_at = compute_expiry(ttl_secs);
 
@@ -125,16 +128,17 @@ pub async fn create_approval(
     Ok((StatusCode::CREATED, ok_json(&req_id, dto)))
 }
 
-/// `GET /api/v1/approvals` (`operator+`) — Cursor-paginated list of workspace change requests.
-#[tracing::instrument(skip(state, query), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id))]
+/// `GET /api/v1/approvals` (`operator+` or custom-policy write capability) — Cursor-paginated list of workspace change requests.
+#[tracing::instrument(skip(state, query, iam), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id))]
 pub async fn list_approvals(
     State(state): State<AppState>,
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    iam: PolicyEngine,
     Query(query): Query<ListApprovalsQuery>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Operator)?;
+    iam.can_request_approvals()?;
     let limit = clamp_limit(query.limit).map_err(map_domain_err)?;
     let status_filter = query
         .status
@@ -172,6 +176,16 @@ pub async fn list_approvals(
         "SELECT {APPROVAL_COLUMNS} FROM change_requests WHERE workspace_id = "
     ));
     qb.push_bind(ws.workspace_id.as_uuid());
+    if !iam.is_workspace_admin()
+        && !iam.allows(
+            Capability::IamManage,
+            PolicyResource::Workspace,
+            WorkspaceRole::Admin,
+        )
+    {
+        qb.push(" AND requested_by = ");
+        qb.push_bind(auth.user_id.as_uuid());
+    }
     if let Some(st) = status_filter {
         qb.push(" AND status = ");
         qb.push_bind(st.as_str());
@@ -230,9 +244,10 @@ pub async fn approve_approval(
     ClientIp(ip_addr): ClientIp,
     auth: AuthUser,
     ws: WorkspaceContext,
+    iam: PolicyEngine,
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Admin)?;
+    iam.require_workspace_admin()?;
     if auth.session_id.is_none() {
         return Err(AppError::new(
             ErrorCode::Forbidden,
@@ -319,17 +334,22 @@ pub async fn approve_approval(
 }
 
 /// `POST /api/v1/approvals/{id}/reject` (`admin`).
-#[tracing::instrument(skip(state, raw_body), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id, approval_id = %id))]
+#[tracing::instrument(skip(state, ctx, raw_body), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id, approval_id = %id))]
 pub async fn reject_approval(
     State(state): State<AppState>,
-    req_id: RequestId,
-    ClientIp(ip_addr): ClientIp,
-    auth: AuthUser,
-    ws: WorkspaceContext,
+    ctx: crate::workloads::rbac_scope::RequestAuditCtx,
     Path(id): Path<Uuid>,
     raw_body: axum::body::Bytes,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Admin)?;
+    let crate::workloads::rbac_scope::RequestAuditCtx {
+        req_id,
+        ip_addr,
+        auth,
+        ws,
+        policy: iam,
+        ..
+    } = ctx;
+    iam.require_workspace_admin()?;
     if auth.session_id.is_none() {
         return Err(AppError::new(
             ErrorCode::Forbidden,

@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod commands;
+mod domain;
 mod dtos;
 mod framing;
 mod responses;

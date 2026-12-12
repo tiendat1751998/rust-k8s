@@ -52,6 +52,7 @@ pub const ACTION_APIKEY_ROTATE: &str = "apikey.rotate";
 pub const ACTION_AGENT_TOKEN_ISSUE: &str = "agent.token.issue";
 pub const ACTION_PG_PROMOTE: &str = "pg.promote";
 pub const ACTION_GITOPS_SYNC: &str = "gitops.sync";
+pub const ACTION_GITOPS_DELETE_WEBHOOK: &str = "gitops.delete_webhook";
 pub const ACTION_MEMBER_BIND_TELEGRAM: &str = "member.bind_telegram";
 pub const ACTION_HOST_FILE_MUTATE: &str = "host.file_mutate";
 pub const ACTION_HOST_PROCESS_SIGNAL: &str = "host.process_signal";
@@ -75,6 +76,9 @@ pub const ACTION_DB_CONN_DUMP: &str = "db_ops.conn.dump";
 pub const ACTION_DB_SESSION_SIGNAL: &str = "db_ops.session.signal";
 pub const ACTION_DB_RESTORE_COMMIT: &str = "db_ops.restore.commit";
 pub const ACTION_REDIS_MUTATE: &str = "db_ops.redis.mutate";
+pub const ACTION_IAM_ROLE_MUTATE: &str = "iam.role.mutate";
+pub const ACTION_IAM_ROLE_DELETE: &str = "iam.role.delete";
+pub const ACTION_IAM_MEMBER_POLICY_UPDATE: &str = "iam.member_policy.update";
 
 const MIN_APPROVAL_TTL_SECS: i64 = 60;
 const MAX_APPROVAL_TTL_SECS: i64 = 86_400;
@@ -411,6 +415,9 @@ mod tests {
             ACTION_DB_CONN_MUTATE,
             ACTION_DB_CONN_DELETE,
             ACTION_DB_CONN_DUMP,
+            ACTION_IAM_ROLE_MUTATE,
+            ACTION_IAM_ROLE_DELETE,
+            ACTION_IAM_MEMBER_POLICY_UPDATE,
         ] {
             assert_eq!(validate_action_kind(sysops_action).unwrap(), sysops_action);
         }

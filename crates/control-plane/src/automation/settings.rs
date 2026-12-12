@@ -5,9 +5,8 @@ use core::fmt;
 use axum::Json;
 use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
-use axum::http::HeaderMap;
 use axum::response::IntoResponse;
-use common::{ErrorCode, GovernanceMode, WorkspaceId};
+use common::{Capability, ErrorCode, GovernanceMode, WorkspaceId};
 use secrecy::SecretString;
 use serde::{Deserialize, Deserializer, Serialize};
 use sqlx::{PgConnection, PgPool, Row};
@@ -23,7 +22,7 @@ use crate::approvals::{
     consume_mandatory_four_eyes_defer_audit_in_tx, count_active_workspace_admins,
     count_active_workspace_admins_in_tx,
 };
-use crate::auth::profile::ClientIp;
+use crate::auth::policy::PolicyEngine;
 use crate::auth::rbac::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
 use crate::automation::dispatch::{non_empty_str, resolve_masked_secret};
 use crate::automation::settings_channels::{
@@ -36,6 +35,7 @@ use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
 use crate::http::middleware::RequestId;
 use crate::http::ok_json;
+use crate::workloads::rbac_scope::RequestAuditCtx;
 use crate::{AppConfig, AppState};
 
 const MAX_WORKSPACE_NAME_LEN: usize = 120;
@@ -698,8 +698,9 @@ pub async fn get_settings(
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Admin)?;
+    policy.require_workspace(Capability::SettingsManage, WorkspaceRole::Admin)?;
     let row = sqlx::query("SELECT name, settings, governance_mode FROM workspaces WHERE id = $1")
         .bind(ws.workspace_id.as_uuid())
         .fetch_optional(&state.pool)
@@ -723,18 +724,22 @@ pub async fn get_settings(
     Ok(ok_json(&req_id, dto))
 }
 
-/// `PUT /api/v1/settings` (`admin`).
-#[tracing::instrument(skip(state, headers, payload), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id))]
+/// `PUT /api/v1/settings` (`settings:manage` / `admin`).
+#[tracing::instrument(skip(state, ctx, payload), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id))]
 pub async fn update_settings(
     State(state): State<AppState>,
-    req_id: RequestId,
-    ClientIp(ip_addr): ClientIp,
-    auth: AuthUser,
-    ws: WorkspaceContext,
-    headers: HeaderMap,
+    ctx: RequestAuditCtx,
     payload: Result<Json<UpdateWorkspaceSettingsRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Admin)?;
+    let RequestAuditCtx {
+        req_id,
+        ip_addr,
+        auth,
+        ws,
+        policy,
+        headers,
+    } = ctx;
+    policy.require_workspace(Capability::SettingsManage, WorkspaceRole::Admin)?;
     let req = map_json_rejection(payload)?;
 
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;

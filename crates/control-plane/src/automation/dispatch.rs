@@ -9,8 +9,8 @@ use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
 use axum::response::IntoResponse;
 use common::{
-    AgentResponse, ErrorCode, InStreamRedactor, NodeId, PlaybookId, SystemdAction, UserId,
-    WorkspaceId,
+    AgentResponse, Capability, ErrorCode, InStreamRedactor, NodeId, PlaybookId, SystemdAction,
+    UserId, WorkspaceId,
 };
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
@@ -30,6 +30,7 @@ use crate::alerts::rules::map_json_rejection;
 use crate::alerts::smtp::{
     SmtpConfig, SmtpTlsMode, validate_email_addr, validate_smtp_host, validate_smtp_port,
 };
+use crate::auth::policy::PolicyEngine;
 use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{AuthUser, WorkspaceContext, WorkspaceRole};
 use crate::automation::playbooks::{PlaybookCommand, PlaybookDto, PlaybookTriggerKind};
@@ -541,9 +542,10 @@ pub async fn test_channel(
     ClientIp(ip_addr): ClientIp,
     auth: AuthUser,
     ws: WorkspaceContext,
+    policy: PolicyEngine,
     payload: Result<Json<TestChannelRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Admin)?;
+    policy.require_workspace(Capability::SettingsManage, WorkspaceRole::Admin)?;
     let req = map_json_rejection(payload)?;
 
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;

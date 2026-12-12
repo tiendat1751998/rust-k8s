@@ -2,6 +2,7 @@
 
 pub mod api_keys;
 pub mod handlers;
+pub mod iam_handlers;
 pub mod jwt;
 pub mod lockout;
 pub mod oidc;
@@ -9,6 +10,7 @@ pub mod oidc_http;
 pub mod oidc_identity;
 pub mod oidc_jwks;
 pub mod password;
+pub mod policy;
 pub mod profile;
 pub mod rate_limit;
 pub mod rbac;
@@ -32,7 +34,9 @@ use crate::AppState;
 use crate::config::BootstrapConfig;
 use crate::db::{AuditEventInsert, record_audit_event};
 
+pub use iam_handlers::iam_router;
 pub use jwt::{JwtKeys, WsScope, consume_ws_ticket};
+pub use policy::{PolicyEngine, PolicyResource};
 pub use rate_limit::{AuthRateLimiter, RateLimitConfig, unknown_email_bucket_key};
 pub use rbac::{
     AuthUser, StepUpVerified, TotpSetupUser, WorkspaceContext, WorkspaceRole,
@@ -60,6 +64,7 @@ pub(crate) fn build_auth_router(runtime: Arc<AuthRuntime>) -> Router<AppState> {
         .route("/refresh", post(refresh::refresh))
         .route("/logout", post(session_handlers::logout))
         .route("/me", get(session_handlers::me))
+        .route("/me/permissions", get(iam_handlers::me_permissions))
         .route("/oidc/providers", get(oidc::list_providers))
         .route("/oidc/{provider}/start", get(oidc::oidc_start))
         .route("/oidc/{provider}/callback", get(oidc::oidc_callback))

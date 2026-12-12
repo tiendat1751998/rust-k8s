@@ -594,13 +594,13 @@ impl PolicyEngine {
             match target {
                 PolicyResource::Node { cluster_id, .. }
                 | PolicyResource::InlineDbTarget { cluster_id, .. }
-                | PolicyResource::NginxVhost { cluster_id, .. } => {
-                    if !cluster_id.is_some_and(|cid| allowed_clusters.contains(&cid.as_uuid())) {
-                        return Err(AppError::new(
-                            ErrorCode::Forbidden,
-                            "node is outside member allowed_cluster_ids scope",
-                        ));
-                    }
+                | PolicyResource::NginxVhost { cluster_id, .. }
+                    if !cluster_id.is_some_and(|cid| allowed_clusters.contains(&cid.as_uuid())) =>
+                {
+                    return Err(AppError::new(
+                        ErrorCode::Forbidden,
+                        "node is outside member allowed_cluster_ids scope",
+                    ));
                 }
                 PolicyResource::Cluster {
                     cluster_id: Some(cid),
@@ -608,13 +608,11 @@ impl PolicyEngine {
                 }
                 | PolicyResource::K8sClusterScoped {
                     cluster_id: Some(cid),
-                } => {
-                    if !allowed_clusters.contains(&cid.as_uuid()) {
-                        return Err(AppError::new(
-                            ErrorCode::Forbidden,
-                            "cluster is outside member allowed_cluster_ids scope",
-                        ));
-                    }
+                } if !allowed_clusters.contains(&cid.as_uuid()) => {
+                    return Err(AppError::new(
+                        ErrorCode::Forbidden,
+                        "cluster is outside member allowed_cluster_ids scope",
+                    ));
                 }
                 PolicyResource::DeployApp {
                     node_id: Some(_),
@@ -649,13 +647,11 @@ impl PolicyEngine {
                 | PolicyResource::DeployApp {
                     namespace: Some(ns),
                     ..
-                } => {
-                    if !allowed_ns.iter().any(|allowed| allowed == ns) {
-                        return Err(AppError::new(
-                            ErrorCode::Forbidden,
-                            format!("namespace '{ns}' is outside member allowed_namespaces scope"),
-                        ));
-                    }
+                } if !allowed_ns.iter().any(|allowed| allowed == ns) => {
+                    return Err(AppError::new(
+                        ErrorCode::Forbidden,
+                        format!("namespace '{ns}' is outside member allowed_namespaces scope"),
+                    ));
                 }
                 PolicyResource::K8sClusterScoped { .. } => {
                     return Err(AppError::new(

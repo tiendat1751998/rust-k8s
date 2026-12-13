@@ -66,6 +66,36 @@ const REDIS_CONN_ID = '8333cccc-2222-4333-8444-555555555502';
 const APPROVAL_UUID = '8444dddd-2222-4333-8444-555555555501';
 const USER_C_ID = '8555eeee-2222-4333-8444-555555555503';
 
+const realSetTimeout = globalThis.setTimeout.bind(globalThis);
+const realDateNow = Date.now.bind(Date);
+
+async function waitForButtonEnabled(
+  wrapper: {
+    find: (selector: string) => {
+      exists: () => boolean;
+      attributes: (name: string) => string | undefined;
+    };
+  },
+  selector: string,
+  timeoutMs = 5_000,
+): Promise<void> {
+  const deadline = realDateNow() + timeoutMs;
+  for (;;) {
+    await flushPromises();
+    await nextTick();
+    const btn = wrapper.find(selector);
+    if (btn.exists() && btn.attributes('disabled') === undefined) {
+      return;
+    }
+    if (realDateNow() >= deadline) {
+      throw new Error(`Timed out after ${timeoutMs}ms waiting for ${selector} to become enabled`);
+    }
+    await new Promise<void>((resolve) => {
+      realSetTimeout(resolve, 10);
+    });
+  }
+}
+
 const jsonRes = (body: unknown, status = 200): Response =>
   new Response(JSON.stringify(body), {
     status,
@@ -1059,7 +1089,7 @@ describe('Stage 8 M8.3B — Redis 8 6-Structure Deep Studio, PG16 SQL/EXPLAIN/Lo
     expect(wrapper.text()).toContain('dba');
     await wrapper.find('[data-testid="redis-editor-field-input"]').setValue('plan');
     await wrapper.find('[data-testid="redis-editor-value-input"]').setValue('enterprise');
-    await flushPromises();
+    await waitForButtonEnabled(wrapper, '[data-testid="four-eyes-request-btn"]');
     await wrapper.find('[data-testid="four-eyes-request-btn"]').trigger('click');
     await flushPromises();
 
@@ -1119,7 +1149,7 @@ describe('Stage 8 M8.3B — Redis 8 6-Structure Deep Studio, PG16 SQL/EXPLAIN/Lo
 
     await wrapper.find('[data-testid="redis-stream-field-0"]').setValue('event');
     await wrapper.find('[data-testid="redis-stream-val-0"]').setValue('shipped');
-    await flushPromises();
+    await waitForButtonEnabled(wrapper, '[data-testid="four-eyes-request-btn"]');
     await wrapper.find('[data-testid="four-eyes-request-btn"]').trigger('click');
     await flushPromises();
     const expectedXaddSha = await computeUtf8Sha256Hex(JSON.stringify([['event', 'shipped']]));
@@ -1465,6 +1495,126 @@ describe('Stage 8 M8.3B — Redis 8 6-Structure Deep Studio, PG16 SQL/EXPLAIN/Lo
     expect(signals.every((s) => s.aborted)).toBe(true);
 
     drawer.unmount();
+  });
+
+  it('C3.2: RedisCollectionEditor synchronously invalidates approvalPayload on edit and drops out-of-order WebCrypto digests', async () => {
+    const auth = useAuthStore();
+    auth.setSession('jwt-rd-race', makeProfile({ governance_mode: GOVERNANCE_MODE.TEAM_FOUR_EYES }));
+
+    const approvalBodies: Array<Record<string, unknown>> = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.includes('/api/v1/approvals') && method === 'GET') {
+        return jsonRes({ data: [], meta: { request_id: 'ap-race-list' } });
+      }
+      if (url.endsWith('/api/v1/approvals') && method === 'POST') {
+        approvalBodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+        return jsonRes(
+          { data: { id: APPROVAL_UUID, status: 'pending' }, meta: { request_id: 'ap-race-create' } },
+          201,
+        );
+      }
+      return jsonRes({ data: {}, meta: { request_id: 'x' } });
+    });
+
+    const wrapper = mount(RedisCollectionEditor, {
+      props: {
+        connection: makeRedisConn(),
+        keyDetail: {
+          key: 'user:1',
+          key_type: REDIS_KEY_TYPE.HASH,
+          exists: true,
+          ttl_secs: 120,
+          pttl_ms: 120_000,
+          memory_bytes: 1024,
+          total_items: 1,
+          string_value: null,
+          list_values: [],
+          hash_entries: { role: 'dba' },
+          zset_entries: [],
+          stream_entries: [],
+          next_cursor: 0,
+          truncated: false,
+          duration_ms: 1,
+        },
+        canWriteDb: true,
+        open: true,
+      },
+      global: { plugins: [ui] },
+    });
+
+    await waitForButtonEnabled(wrapper, '[data-testid="four-eyes-request-btn"]');
+
+    const origDigest = globalThis.crypto.subtle.digest.bind(globalThis.crypto.subtle);
+    const decoder = new TextDecoder();
+    const deferred: Array<{ text: string; resolve: () => Promise<void> }> = [];
+    const digestSpy = vi.spyOn(globalThis.crypto.subtle, 'digest').mockImplementation((algorithm, data) => {
+      const bytes = ArrayBuffer.isView(data)
+        ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+        : new Uint8Array(data);
+      const copy = new Uint8Array(bytes);
+      const text = decoder.decode(copy);
+      if (text === '' || text === 'enterprise') {
+        return new Promise<ArrayBuffer>((resolve, reject) => {
+          deferred.push({
+            text,
+            resolve: async () => {
+              try {
+                resolve(await origDigest(algorithm, copy));
+              } catch (err) {
+                reject(err);
+              }
+            },
+          });
+        });
+      }
+      return origDigest(algorithm, copy);
+    });
+
+    try {
+      await wrapper.find('[data-testid="redis-editor-field-input"]').setValue('plan');
+      expect(wrapper.find('[data-testid="four-eyes-request-btn"]').attributes('disabled')).toBeDefined();
+      await wrapper.find('[data-testid="four-eyes-request-btn"]').trigger('click');
+      await flushPromises();
+      expect(approvalBodies).toHaveLength(0);
+
+      await wrapper.find('[data-testid="redis-editor-value-input"]').setValue('enterprise');
+      expect(wrapper.find('[data-testid="four-eyes-request-btn"]').attributes('disabled')).toBeDefined();
+      expect(deferred.map((d) => d.text)).toEqual(['', 'enterprise']);
+
+      // Stale edit #1 resolves first -> monotonic payloadSeq guard must discard it and keep button disabled
+      await deferred[0].resolve();
+      await flushPromises();
+      await nextTick();
+      expect(wrapper.find('[data-testid="four-eyes-request-btn"]').attributes('disabled')).toBeDefined();
+      await wrapper.find('[data-testid="four-eyes-request-btn"]').trigger('click');
+      await flushPromises();
+      expect(approvalBodies).toHaveLength(0);
+
+      // Fresh edit #2 resolves -> button enables and submits exact fresh payload
+      await deferred[1].resolve();
+      await waitForButtonEnabled(wrapper, '[data-testid="four-eyes-request-btn"]');
+      await wrapper.find('[data-testid="four-eyes-request-btn"]').trigger('click');
+      await flushPromises();
+
+      digestSpy.mockRestore();
+      const expectedSha = await computeUtf8Sha256Hex('enterprise');
+      expect(approvalBodies).toHaveLength(1);
+      expect(approvalBodies[0]).toMatchObject({
+        action_kind: ACTION_DB_REDIS_MUTATE,
+        target_id: `${NODE_ID}:user:1`,
+        payload: {
+          action: 'hset',
+          field: 'plan',
+          key: 'user:1',
+          value_sha256: expectedSha,
+        },
+      });
+    } finally {
+      digestSpy.mockRestore();
+      wrapper.unmount();
+    }
   });
 
   // =========================================================================

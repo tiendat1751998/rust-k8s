@@ -271,6 +271,7 @@ watch(
   ],
   async () => {
     const seq = ++targetSeq;
+    targetSha256.value = null;
     try {
       const sha = await computeDbTargetSha256(dbConnectionToTargetShaInput(props.connection));
       if (seq === targetSeq) targetSha256.value = sha;
@@ -339,11 +340,15 @@ watch(() => [props.open, auth.workspaceId, props.connection.id] as const, ([isOp
 });
 
 watch(
-  [keyNameDraft, mutateAction, fieldDraft, valueDraft, ttlRaw, indexRaw, countRaw, scoreDraft, streamIdDraft, streamFieldsDraft, targetSha256],
+  [
+    () => props.canWriteDb, keyNameDraft, mutateAction, fieldDraft, valueDraft,
+    ttlRaw, indexRaw, countRaw, scoreDraft, streamIdDraft, streamFieldsDraft, targetSha256,
+  ],
   async () => {
     const seq = ++payloadSeq;
+    approvalPayload.value = null;
     const cleanKey = keyNameDraft.value.trim();
-    if (!props.canWriteDb || !cleanKey || !targetSha256.value) { approvalPayload.value = null; return; }
+    if (!props.canWriteDb || !cleanKey || !targetSha256.value) return;
     const ttlText = String(ttlRaw.value ?? '').trim();
     const parsedTtl = ttlText && Number.isInteger(Number(ttlText)) ? Number(ttlText) : null;
     const parsedIdx = String(indexRaw.value).trim() && Number.isInteger(Number(indexRaw.value)) ? Number(indexRaw.value) : null;
@@ -496,7 +501,7 @@ async function handleMutate(): Promise<void> {
   }
 }
 
-onBeforeUnmount(() => { abortAll(); wipeDrafts(); });
+onBeforeUnmount(() => { targetSeq += 1; payloadSeq += 1; abortAll(); wipeDrafts(); });
 </script>
 
 <template>

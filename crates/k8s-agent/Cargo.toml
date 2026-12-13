@@ -16,6 +16,10 @@ name = "aws_creds_hardening"
 required-features = ["test-support"]
 
 [[test]]
+name = "backup_drivers"
+required-features = ["test-support"]
+
+[[test]]
 name = "stage3_m2_docker_stacks"
 required-features = ["test-support"]
 
@@ -25,6 +29,18 @@ required-features = ["test-support"]
 
 [[test]]
 name = "stage3_m4_logs_seek_and_archive"
+required-features = ["test-support"]
+
+[[test]]
+name = "stage6_t3a_review_regressions"
+required-features = ["test-support"]
+
+[[test]]
+name = "stage6_t3b_devops_workbench"
+required-features = ["test-support"]
+
+[[test]]
+name = "stage6_t3b_security_regressions"
 required-features = ["test-support"]
 
 [[test]]

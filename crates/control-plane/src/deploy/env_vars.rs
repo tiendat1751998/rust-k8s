@@ -14,9 +14,11 @@ use common::{
     Capability, DeployBuildKind, DeployRuntimeEnvSecret, ErrorCode, GitDeployBuildRequest,
     MAX_DEPLOY_BUILD_ARGS, MAX_DEPLOY_ENV_VARS,
 };
+use hmac::{Hmac, Mac};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use sqlx::Row;
 use uuid::Uuid;
 
@@ -37,6 +39,76 @@ use super::spec::{
 
 const fn default_true() -> bool {
     true
+}
+
+type HmacSha256 = Hmac<Sha256>;
+const ENV_FP_DOMAIN_SEP: &[u8] = b"k8sagents-deploy-env-fp-v1:";
+
+/// Computes a server-keyed HMAC-SHA256 fingerprint of a deploy env value (zero plaintext).
+pub(crate) fn compute_env_value_fingerprint(
+    chain_key: &[u8; 32],
+    ws_id: common::WorkspaceId,
+    app_id: Uuid,
+    env_key: &str,
+    plaintext: &[u8],
+) -> String {
+    let ws_uuid = ws_id.as_uuid();
+    let parts = [
+        ENV_FP_DOMAIN_SEP,
+        ws_uuid.as_bytes(),
+        app_id.as_bytes(),
+        env_key.as_bytes(),
+        b"\0",
+        plaintext,
+    ];
+    match HmacSha256::new_from_slice(chain_key.as_slice()) {
+        Ok(mut mac) => {
+            parts.iter().for_each(|p| mac.update(p));
+            hex::encode(mac.finalize().into_bytes())
+        }
+        Err(_) => {
+            let mut h = Sha256::new();
+            h.update(chain_key);
+            parts.iter().for_each(|p| h.update(p));
+            hex::encode(h.finalize())
+        }
+    }
+}
+
+/// Decrypts `deploy_env_vars` outside any write TX into `Zeroizing` and returns only HMAC digests.
+pub(crate) async fn compute_current_env_fingerprints_outside_tx(
+    state: &AppState,
+    ws_id: common::WorkspaceId,
+    app_id: Uuid,
+) -> Result<BTreeMap<String, String>, AppError> {
+    let mut tx = begin_workspace_tx(&state.pool, ws_id).await?;
+    let rows = sqlx::query(
+        "SELECT env_key, value_enc FROM deploy_env_vars \
+         WHERE app_id = $1 AND workspace_id = $2 ORDER BY env_key ASC",
+    )
+    .bind(app_id)
+    .bind(ws_id.as_uuid())
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    let mut fps = BTreeMap::new();
+    for row in rows {
+        let (key, blob): (String, Vec<u8>) = (row.try_get("env_key")?, row.try_get("value_enc")?);
+        let plain = state
+            .crypto
+            .decrypt(ws_id, &env_var_aad(app_id, &key), &blob)
+            .await?;
+        let fp = compute_env_value_fingerprint(
+            state.audit_chain_key.as_bytes(),
+            ws_id,
+            app_id,
+            &key,
+            &plain,
+        );
+        fps.insert(key, fp);
+    }
+    Ok(fps)
 }
 
 /// Public DTO for a single `deploy_env_vars` entry (secret values are NEVER exposed on GET).

@@ -81,6 +81,26 @@ pub async fn reconcile_stale_deploy_releases_with_cutoff(
     .execute(&mut *tx)
     .await?;
 
+    sqlx::query(
+        "UPDATE alert_maintenance_windows \
+         SET cancelled_at = COALESCE(cancelled_at, NOW()) \
+         WHERE workspace_id = $1 \
+           AND scope_kind = 'deploy_app' \
+           AND source_kind = 'auto_deploy' \
+           AND scope_target_id = ANY($2) \
+           AND cancelled_at IS NULL \
+           AND NOT EXISTS ( \
+             SELECT 1 FROM deploy_releases r \
+             WHERE r.app_id = alert_maintenance_windows.scope_target_id \
+               AND r.workspace_id = alert_maintenance_windows.workspace_id \
+               AND r.status IN ('queued', 'building', 'deploying') \
+           )",
+    )
+    .bind(workspace_id.as_uuid())
+    .bind(&app_ids)
+    .execute(&mut *tx)
+    .await?;
+
     tx.commit().await?;
     Ok(count)
 }

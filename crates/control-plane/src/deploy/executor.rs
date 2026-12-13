@@ -31,6 +31,7 @@ use crate::workloads::k8s_ops::{
 };
 use crate::workloads::registries::decrypt_registries_outside_tx;
 
+use super::env_vars::compute_env_value_fingerprint;
 use super::runner::{DeployExecMode, DeployReleaseJob, update_release_phase};
 use super::spec::validate_repo_url;
 use super::{DeployReleaseState, deploy_token_aad, env_var_aad, scrub_deploy_text};
@@ -45,6 +46,7 @@ pub(crate) struct LoadedDeployMaterials {
     pub registries: Vec<common::EphemeralRegistryAuth>,
     pub cluster_relay_node_id: Option<NodeId>,
     pub scrub_literals: Vec<Zeroizing<String>>,
+    pub env_fingerprints: BTreeMap<String, String>,
 }
 
 pub(crate) struct TerminalDeployOutcome {
@@ -146,6 +148,7 @@ pub(crate) async fn load_and_decrypt_materials(
 
     let mut build_args = BTreeMap::new();
     let mut env_vars = Vec::new();
+    let mut env_fingerprints = BTreeMap::new();
     for (key, enc, is_secret, is_build_arg) in env_rows {
         let text = decrypt_utf8_outside_tx(
             &job.state,
@@ -155,6 +158,14 @@ pub(crate) async fn load_and_decrypt_materials(
             "deploy env variable",
         )
         .await?;
+        let fp = compute_env_value_fingerprint(
+            job.state.audit_chain_key.as_bytes(),
+            ws_id,
+            app_id,
+            &key,
+            text.as_bytes(),
+        );
+        env_fingerprints.insert(key.clone(), fp);
         if is_secret && text.len() >= MIN_SCRUB_LITERAL_LEN {
             scrub_literals.push(Zeroizing::new(text.clone()));
         }
@@ -183,6 +194,7 @@ pub(crate) async fn load_and_decrypt_materials(
         registries,
         cluster_relay_node_id: relay_node_id,
         scrub_literals,
+        env_fingerprints,
     })
 }
 

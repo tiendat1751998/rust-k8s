@@ -143,6 +143,7 @@ async fn release_dedup_leases(pool: &PgPool, leases: &[(String, Uuid)]) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn queue_webhook_approval_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     state: &AppState,
@@ -150,9 +151,9 @@ pub(crate) async fn queue_webhook_approval_in_tx(
     ip_addr: Option<std::net::IpAddr>,
     app: &DeployAppDto,
     creator_id: UserId,
+    branch: &str,
     commit_sha: Option<&str>,
 ) -> Result<(Uuid, String), AppError> {
-    let branch = app.branch.as_str();
     let ws_settings: Option<sqlx::types::Json<Value>> =
         sqlx::query_scalar("SELECT settings FROM workspaces WHERE id = $1")
             .bind(app.workspace_id.as_uuid())
@@ -373,6 +374,7 @@ pub async fn ingest_deploy_webhook(
                 ip_addr,
                 &app,
                 creator_auth.user_id,
+                &app.branch,
                 commit_sha.as_deref(),
             )
             .await?;

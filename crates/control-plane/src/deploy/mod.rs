@@ -7,6 +7,7 @@ pub mod apps;
 pub mod env_vars;
 pub mod executor;
 pub mod reconciler;
+pub mod release_diff;
 pub mod releases;
 pub mod runner;
 pub mod runtime;
@@ -194,6 +195,8 @@ pub struct DeployAppDto {
     pub repo_full_name: Option<String>,
     pub repo_url: String,
     pub branch: String,
+    pub watch_paths: Vec<String>,
+    pub tag_pattern: Option<String>,
     pub git_username: Option<String>,
     pub dockerfile_path: Option<String>,
     pub compose_path: Option<String>,
@@ -283,6 +286,10 @@ pub struct CreateDeployAppRequest {
     #[serde(default)]
     pub branch: Option<String>,
     #[serde(default)]
+    pub watch_paths: Vec<String>,
+    #[serde(default)]
+    pub tag_pattern: Option<String>,
+    #[serde(default)]
     pub git_username: Option<String>,
     #[serde(default)]
     pub deploy_token: Option<SecretString>,
@@ -347,6 +354,12 @@ pub struct UpdateDeployAppRequest {
     pub repo_url: Option<String>,
     #[serde(default)]
     pub branch: Option<String>,
+    #[serde(default)]
+    pub watch_paths: Option<Vec<String>>,
+    #[serde(default)]
+    pub tag_pattern: Option<String>,
+    #[serde(default)]
+    pub clear_tag_pattern: bool,
     #[serde(default)]
     pub git_username: Option<String>,
     #[serde(default)]
@@ -672,6 +685,10 @@ pub fn router() -> Router<AppState> {
         .route(
             "/api/v1/deploy/apps/{id}/releases/{rid}/log",
             get(releases::get_release_log),
+        )
+        .route(
+            "/api/v1/deploy/apps/{id}/releases/{release_id}/diff",
+            get(release_diff::get_release_diff),
         )
         .route(
             "/api/v1/deploy/apps/{id}/releases/{release_id}/cancel",

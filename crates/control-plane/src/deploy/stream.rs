@@ -344,6 +344,26 @@ pub async fn cancel_deploy_release(
     .execute(&mut *tx)
     .await?;
 
+    sqlx::query(
+        "UPDATE alert_maintenance_windows \
+         SET cancelled_at = COALESCE(cancelled_at, NOW()) \
+         WHERE workspace_id = $1 \
+           AND scope_kind = 'deploy_app' \
+           AND source_kind = 'auto_deploy' \
+           AND scope_target_id = $2 \
+           AND cancelled_at IS NULL \
+           AND NOT EXISTS ( \
+             SELECT 1 FROM deploy_releases r \
+             WHERE r.app_id = alert_maintenance_windows.scope_target_id \
+               AND r.workspace_id = alert_maintenance_windows.workspace_id \
+               AND r.status IN ('queued', 'building', 'deploying') \
+           )",
+    )
+    .bind(ctx.ws.workspace_id.as_uuid())
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+
     let dto = row_to_release_dto(&row)?;
     record_audit_event(
         &mut tx,

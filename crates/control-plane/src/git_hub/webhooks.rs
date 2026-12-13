@@ -20,11 +20,10 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use common::{
-    Capability, ClusterId, DeployTriggerKind, DomainError, ErrorCode, GitCursorListResponse,
+    Capability, DeployTriggerKind, DomainError, ErrorCode, GitCursorListResponse,
     GitDeliveryStatus, GitProviderKind, GitWebhookDeliveryDto, GitWebhookIngestResponse,
     InStreamRedactor, MAX_GIT_WEBHOOK_BODY_BYTES, MAX_GIT_WEBHOOK_PAYLOAD_SUMMARY_BYTES,
-    PageCursor, WorkspaceId, clamp_limit, sha256_hex, validate_commit_sha, validate_git_branch,
-    validate_repo_full_name,
+    PageCursor, WorkspaceId, clamp_limit, sha256_hex, validate_commit_sha, validate_repo_full_name,
 };
 use hmac::{Hmac, Mac};
 use serde::Deserialize;
@@ -44,7 +43,7 @@ use crate::deploy::DeployAppDto;
 use crate::deploy::runner::{
     DeployExecMode, DeployGovContext, EnqueueDeployParams, enqueue_and_spawn_deploy,
 };
-use crate::deploy::spec::{DEPLOY_APP_COLS, row_to_app_dto, verify_active_deploy_creator_in_tx};
+use crate::deploy::spec::verify_active_deploy_creator_in_tx;
 use crate::deploy::webhooks::queue_webhook_approval_in_tx;
 use crate::ephemeral::{release_lease_async, try_acquire_lease_async};
 use crate::error::AppError;
@@ -53,6 +52,10 @@ use crate::http::ok_json;
 use crate::http::probes::GitHubWebhookOutcome;
 use crate::workloads::rbac_scope::RequestAuditCtx;
 
+use super::replay_and_match::{
+    ExtractedChangedPaths, MAX_PERSISTED_CHANGED_PATHS, app_matches_push_target,
+    extract_push_changed_paths, load_candidate_deploy_apps_in_tx, parse_push_ref_target,
+};
 use super::{
     bad_in, escape_like_pattern, resolve_allowed_git_provider_ids_in_tx,
     webhook_delivery_dedup_key, webhook_secret_aad, webhook_sig_dedup_key,
@@ -231,6 +234,7 @@ fn normalize_event_kind(
     let lower = raw.to_ascii_lowercase();
     match lower.as_str() {
         "push" | "push hook" => ("push".to_owned(), WebhookEventCategory::Push),
+        "tag push hook" | "tag_push" => ("tag_push".to_owned(), WebhookEventCategory::Push),
         "pull_request" | "merge_request" | "merge request hook" => (
             if kind == GitProviderKind::Gitlab {
                 "merge_request".to_owned()
@@ -279,10 +283,22 @@ struct ParsedWebhookMetadata {
     category: WebhookEventCategory,
     repo_full_name: Option<String>,
     ref_name: Option<String>,
-    branch: Option<String>,
     commit_sha: Option<String>,
     actor_login: Option<String>,
+    ref_deleted: bool,
+    changed_paths: ExtractedChangedPaths,
     payload_summary: Value,
+}
+
+struct SummaryFields<'a> {
+    event_kind: &'a str,
+    category: WebhookEventCategory,
+    repo_full_name: Option<&'a str>,
+    ref_name: Option<&'a str>,
+    commit_sha: Option<&'a str>,
+    actor_login: Option<&'a str>,
+    ref_deleted: bool,
+    changed_paths: &'a ExtractedChangedPaths,
 }
 
 fn parse_webhook_metadata(
@@ -310,12 +326,6 @@ fn parse_webhook_metadata(
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
         .map(|s| truncate_redacted(s, MAX_REF_NAME_LEN));
-
-    let branch = ref_name
-        .as_deref()
-        .and_then(|r| r.strip_prefix("refs/heads/"))
-        .filter(|b| !b.is_empty() && validate_git_branch(b).is_ok())
-        .map(str::to_owned);
 
     let commit_sha = payload
         .get("after")
@@ -366,12 +376,32 @@ fn parse_webhook_metadata(
         .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
         .map(|s| truncate_redacted(s, MAX_ACTOR_LOGIN_LEN));
 
+    let after_is_all_zero = payload
+        .get("after")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b == b'0'));
+    let deleted_flag = payload.get("deleted").and_then(Value::as_bool) == Some(true);
+    let ref_deleted = category == WebhookEventCategory::Push
+        && (deleted_flag || (after_is_all_zero && commit_sha.is_none()));
+
+    let changed_paths = if category == WebhookEventCategory::Push && !ref_deleted {
+        extract_push_changed_paths(payload)
+    } else {
+        ExtractedChangedPaths::default()
+    };
+
     let payload_summary = build_sanitized_summary(
-        &event_kind,
-        repo_full_name.as_deref(),
-        ref_name.as_deref(),
-        commit_sha.as_deref(),
-        actor_login.as_deref(),
+        SummaryFields {
+            event_kind: &event_kind,
+            category,
+            repo_full_name: repo_full_name.as_deref(),
+            ref_name: ref_name.as_deref(),
+            commit_sha: commit_sha.as_deref(),
+            actor_login: actor_login.as_deref(),
+            ref_deleted,
+            changed_paths: &changed_paths,
+        },
         payload,
     );
 
@@ -380,39 +410,36 @@ fn parse_webhook_metadata(
         category,
         repo_full_name,
         ref_name,
-        branch,
         commit_sha,
         actor_login,
+        ref_deleted,
+        changed_paths,
         payload_summary,
     }
 }
 
-fn build_sanitized_summary(
-    event_kind: &str,
-    repo_full_name: Option<&str>,
-    ref_name: Option<&str>,
-    commit_sha: Option<&str>,
-    actor_login: Option<&str>,
-    payload: &Value,
-) -> Value {
+fn build_sanitized_summary(fields: SummaryFields<'_>, payload: &Value) -> Value {
     let mut map = Map::new();
-    map.insert("event".to_owned(), Value::String(event_kind.to_owned()));
+    map.insert(
+        "event".to_owned(),
+        Value::String(fields.event_kind.to_owned()),
+    );
     if let Some(action) = payload.get("action").and_then(Value::as_str) {
         map.insert(
             "action".to_owned(),
             Value::String(truncate_redacted(action, 64)),
         );
     }
-    if let Some(repo) = repo_full_name {
+    if let Some(repo) = fields.repo_full_name {
         map.insert("repository".to_owned(), Value::String(repo.to_owned()));
     }
-    if let Some(r) = ref_name {
+    if let Some(r) = fields.ref_name {
         map.insert("ref".to_owned(), Value::String(r.to_owned()));
     }
-    if let Some(sha) = commit_sha {
+    if let Some(sha) = fields.commit_sha {
         map.insert("commit_sha".to_owned(), Value::String(sha.to_owned()));
     }
-    if let Some(actor) = actor_login {
+    if let Some(actor) = fields.actor_login {
         map.insert("actor".to_owned(), Value::String(actor.to_owned()));
     }
     if let Some(msg) = payload
@@ -464,20 +491,55 @@ fn build_sanitized_summary(
         }
     }
 
-    let summary = Value::Object(map);
+    if fields.category == WebhookEventCategory::Push {
+        if fields.ref_deleted {
+            map.insert("ref_deleted".to_owned(), Value::Bool(true));
+        } else {
+            let capped: Vec<Value> = fields
+                .changed_paths
+                .paths
+                .iter()
+                .take(MAX_PERSISTED_CHANGED_PATHS)
+                .map(|p| Value::String(p.clone()))
+                .collect();
+            let persisted_trunc = fields.changed_paths.truncated
+                || fields.changed_paths.paths.len() > MAX_PERSISTED_CHANGED_PATHS;
+            map.insert("changed_paths".to_owned(), Value::Array(capped));
+            map.insert("paths_truncated".to_owned(), Value::Bool(persisted_trunc));
+        }
+    }
+
+    let mut summary = Value::Object(map);
     if serde_json::to_vec(&summary)
         .map(|b| b.len() <= MAX_GIT_WEBHOOK_PAYLOAD_SUMMARY_BYTES)
         .unwrap_or(false)
     {
-        summary
-    } else {
-        json!({
-            "event": event_kind,
-            "repository": repo_full_name,
-            "commit_sha": commit_sha,
-            "truncated": true,
-        })
+        return summary;
     }
+    if let Value::Object(ref mut obj) = summary {
+        obj.insert("changed_paths".to_owned(), Value::Array(Vec::new()));
+        obj.insert("paths_truncated".to_owned(), Value::Bool(true));
+        if serde_json::to_vec(&summary)
+            .map(|b| b.len() <= MAX_GIT_WEBHOOK_PAYLOAD_SUMMARY_BYTES)
+            .unwrap_or(false)
+        {
+            return summary;
+        }
+    }
+    let mut fallback = json!({
+        "event": fields.event_kind,
+        "repository": fields.repo_full_name,
+        "ref": fields.ref_name,
+        "commit_sha": fields.commit_sha,
+        "paths_truncated": true,
+        "truncated": true,
+    });
+    if fields.ref_deleted
+        && let Value::Object(ref mut obj) = fallback
+    {
+        obj.insert("ref_deleted".to_owned(), Value::Bool(true));
+    }
+    fallback
 }
 
 async fn release_dedup_leases(pool: &PgPool, leases: &[(String, Uuid)]) {
@@ -690,6 +752,16 @@ pub async fn ingest_provider_webhook(
     }
 
     // Phase 3b: Strict lock order (`git_providers FOR KEY SHARE -> deploy_apps -> git_webhook_deliveries -> change_requests -> audit_chain_state`).
+    struct ReadyAppDeploy {
+        app: DeployAppDto,
+        creator_auth: crate::auth::AuthUser,
+        creator_policy: crate::auth::PolicyEngine,
+    }
+    struct QueuedApproval {
+        app: DeployAppDto,
+        approval_id: Uuid,
+        reason: String,
+    }
     enum IngestDecision {
         Duplicate,
         Recorded {
@@ -697,17 +769,15 @@ pub async fn ingest_provider_webhook(
             status: GitDeliveryStatus,
             linked_app_id: Option<Uuid>,
         },
-        ApprovalQueued {
+        FanOut {
             delivery_id: Uuid,
-            app: DeployAppDto,
-            approval_id: Uuid,
-            reason: String,
-        },
-        SpawnDeploy {
-            delivery_id: Uuid,
-            app: DeployAppDto,
-            creator_auth: crate::auth::AuthUser,
-            creator_policy: crate::auth::PolicyEngine,
+            ref_value: String,
+            matched_app_ids: Vec<Uuid>,
+            matched_only_count: usize,
+            approvals: Vec<QueuedApproval>,
+            ready_to_deploy: Vec<ReadyAppDeploy>,
+            summary: Value,
+            primary_app_id: Option<Uuid>,
         },
     }
 
@@ -751,8 +821,14 @@ pub async fn ingest_provider_webhook(
             });
         }
 
-        let (Some(repo), Some(branch)) = (meta.repo_full_name.as_deref(), meta.branch.as_deref())
-        else {
+        let parsed_target = (!meta.ref_deleted)
+            .then(|| {
+                meta.repo_full_name
+                    .as_deref()
+                    .zip(parse_push_ref_target(meta.ref_name.as_deref()))
+            })
+            .flatten();
+        let Some((repo, target)) = parsed_target else {
             let inserted = insert_delivery_row_in_tx(
                 &mut tx,
                 ws_id,
@@ -776,160 +852,85 @@ pub async fn ingest_provider_webhook(
             });
         };
 
-        let find_sql = format!(
-            "SELECT {DEPLOY_APP_COLS}, \
-                    (SELECT n.cluster_id FROM nodes n WHERE n.id = deploy_apps.node_id AND n.workspace_id = deploy_apps.workspace_id) AS node_cluster_id \
-             FROM deploy_apps \
-             WHERE workspace_id = $1 \
-               AND git_provider_id = $2 \
-               AND lower(repo_full_name) = lower($3) \
-               AND branch = $4 \
-             ORDER BY auto_deploy DESC, created_at ASC, id ASC \
-             LIMIT 1 \
-             FOR UPDATE"
-        );
-        let app_row = sqlx::query(&find_sql)
-            .bind(workspace_id)
-            .bind(provider_id)
-            .bind(repo)
-            .bind(branch)
-            .fetch_optional(&mut *tx)
-            .await?;
-
-        let Some(app_row) = app_row else {
-            let inserted = insert_delivery_row_in_tx(
-                &mut tx,
-                ws_id,
-                provider_id,
-                external_delivery_id.as_deref(),
-                &meta,
-                None,
-                None,
-                GitDeliveryStatus::Ignored,
-                &meta.payload_summary,
-            )
-            .await?;
-            tx.commit().await?;
-            return Ok(match inserted {
-                Some(delivery_id) => IngestDecision::Recorded {
-                    delivery_id,
-                    status: GitDeliveryStatus::Ignored,
-                    linked_app_id: None,
-                },
-                None => IngestDecision::Duplicate,
-            });
-        };
-
-        let app = row_to_app_dto(&app_row, None)?;
-        let node_cluster = app_row
-            .try_get::<Option<Uuid>, _>("node_cluster_id")?
-            .map(ClusterId::from_uuid);
-        let effective_cluster = app.cluster_id.or(node_cluster);
-
-        if !app.auto_deploy {
-            let inserted = insert_delivery_row_in_tx(
-                &mut tx,
-                ws_id,
-                provider_id,
-                external_delivery_id.as_deref(),
-                &meta,
-                Some(app.id),
-                None,
-                GitDeliveryStatus::Matched,
-                &meta.payload_summary,
-            )
-            .await?;
-            if let Some(delivery_id) = inserted {
-                sqlx::query(
-                    "UPDATE deploy_apps SET last_webhook_at = now(), updated_at = now() \
-                     WHERE id = $1 AND workspace_id = $2",
-                )
-                .bind(app.id)
-                .bind(workspace_id)
-                .execute(&mut *tx)
+        let candidates =
+            load_candidate_deploy_apps_in_tx(&mut tx, ws_id, provider_id, repo, target, true)
                 .await?;
-                tx.commit().await?;
-                return Ok(IngestDecision::Recorded {
-                    delivery_id,
-                    status: GitDeliveryStatus::Matched,
-                    linked_app_id: Some(app.id),
-                });
-            }
+        let matched: Vec<_> = candidates
+            .into_iter()
+            .filter(|(app, _)| app_matches_push_target(app, target, &meta.changed_paths))
+            .collect();
+        if matched.is_empty() {
+            let inserted = insert_delivery_row_in_tx(
+                &mut tx,
+                ws_id,
+                provider_id,
+                external_delivery_id.as_deref(),
+                &meta,
+                None,
+                None,
+                GitDeliveryStatus::Ignored,
+                &meta.payload_summary,
+            )
+            .await?;
             tx.commit().await?;
-            return Ok(IngestDecision::Duplicate);
+            return Ok(match inserted {
+                Some(delivery_id) => IngestDecision::Recorded {
+                    delivery_id,
+                    status: GitDeliveryStatus::Ignored,
+                    linked_app_id: None,
+                },
+                None => IngestDecision::Duplicate,
+            });
         }
 
-        // Verify live creator + `deploy:trigger` scope inside locked TX.
-        let (creator_auth, creator_policy) =
-            match verify_active_deploy_creator_in_tx(&mut tx, ws_id, &app, effective_cluster).await
-            {
-                Ok(pair) => pair,
-                Err(err) => {
-                    let mut failed_summary = meta.payload_summary.clone();
-                    if let Value::Object(ref mut obj) = failed_summary {
-                        obj.insert(
-                            "bridge_error".to_owned(),
-                            Value::String(truncate_redacted(err.message(), 256)),
-                        );
-                    }
-                    let inserted = insert_delivery_row_in_tx(
-                        &mut tx,
-                        ws_id,
-                        provider_id,
-                        external_delivery_id.as_deref(),
-                        &meta,
-                        Some(app.id),
-                        None,
-                        GitDeliveryStatus::Failed,
-                        &failed_summary,
-                    )
-                    .await?;
-                    tx.commit().await?;
-                    return Ok(match inserted {
-                        Some(delivery_id) => IngestDecision::Recorded {
-                            delivery_id,
-                            status: GitDeliveryStatus::Failed,
-                            linked_app_id: Some(app.id),
-                        },
-                        None => IngestDecision::Duplicate,
-                    });
-                }
-            };
+        let ref_value = target.ref_value().to_owned();
+        let matched_app_ids: Vec<Uuid> = matched.iter().map(|(a, _)| a.id).collect();
+        let mut matched_only_ids: Vec<Uuid> = Vec::new();
+        let mut needs_approval: Vec<(DeployAppDto, common::UserId)> = Vec::new();
+        let mut ready_to_deploy: Vec<ReadyAppDeploy> = Vec::new();
+        let mut bridge_errors: Vec<String> = Vec::new();
 
-        if app.require_approval || app.is_privileged_config() {
-            let inserted = insert_delivery_row_in_tx(
-                &mut tx,
-                ws_id,
-                provider_id,
-                external_delivery_id.as_deref(),
-                &meta,
-                Some(app.id),
-                None,
-                GitDeliveryStatus::ApprovalPending,
-                &meta.payload_summary,
-            )
-            .await?;
-            let Some(delivery_id) = inserted else {
-                tx.commit().await?;
-                return Ok(IngestDecision::Duplicate);
-            };
-            let (approval_id, reason) = queue_webhook_approval_in_tx(
-                &mut tx,
-                &state,
-                &req_id,
-                ip_addr,
-                &app,
-                creator_auth.user_id,
-                meta.commit_sha.as_deref(),
-            )
-            .await?;
-            tx.commit().await?;
-            return Ok(IngestDecision::ApprovalQueued {
-                delivery_id,
-                app,
-                approval_id,
-                reason,
-            });
+        for (app, eff_cluster) in matched {
+            if !app.auto_deploy {
+                matched_only_ids.push(app.id);
+                continue;
+            }
+            match verify_active_deploy_creator_in_tx(&mut tx, ws_id, &app, eff_cluster).await {
+                Ok((creator_auth, creator_policy)) => {
+                    if app.require_approval || app.is_privileged_config() {
+                        needs_approval.push((app, creator_auth.user_id));
+                    } else {
+                        ready_to_deploy.push(ReadyAppDeploy {
+                            app,
+                            creator_auth,
+                            creator_policy,
+                        });
+                    }
+                }
+                Err(err) => {
+                    bridge_errors.push(truncate_redacted(err.message(), 160));
+                }
+            }
+        }
+
+        let primary_app_id = ready_to_deploy
+            .first()
+            .map(|r| r.app.id)
+            .or_else(|| needs_approval.first().map(|(a, _)| a.id))
+            .or_else(|| matched_only_ids.first().copied())
+            .or_else(|| matched_app_ids.first().copied());
+        let initial_status = if !ready_to_deploy.is_empty() || !matched_only_ids.is_empty() {
+            GitDeliveryStatus::Matched
+        } else if !needs_approval.is_empty() {
+            GitDeliveryStatus::ApprovalPending
+        } else {
+            GitDeliveryStatus::Failed
+        };
+        let mut summary = meta.payload_summary.clone();
+        if let Some(first_err) = bridge_errors.first()
+            && let Value::Object(ref mut obj) = summary
+        {
+            obj.insert("bridge_error".to_owned(), Value::String(first_err.clone()));
         }
 
         let inserted = insert_delivery_row_in_tx(
@@ -938,21 +939,56 @@ pub async fn ingest_provider_webhook(
             provider_id,
             external_delivery_id.as_deref(),
             &meta,
-            Some(app.id),
+            primary_app_id,
             None,
-            GitDeliveryStatus::Matched,
-            &meta.payload_summary,
+            initial_status,
+            &summary,
         )
         .await?;
-        tx.commit().await?;
-        Ok(match inserted {
-            Some(delivery_id) => IngestDecision::SpawnDeploy {
-                delivery_id,
+        let Some(delivery_id) = inserted else {
+            tx.commit().await?;
+            return Ok(IngestDecision::Duplicate);
+        };
+
+        if !matched_only_ids.is_empty() {
+            sqlx::query(
+                "UPDATE deploy_apps SET last_webhook_at = now(), updated_at = now() \
+                 WHERE workspace_id = $1 AND id = ANY($2)",
+            )
+            .bind(workspace_id)
+            .bind(&matched_only_ids)
+            .execute(&mut *tx)
+            .await?;
+        }
+        let mut approvals = Vec::with_capacity(needs_approval.len());
+        for (app, creator_id) in needs_approval {
+            let (approval_id, reason) = queue_webhook_approval_in_tx(
+                &mut tx,
+                &state,
+                &req_id,
+                ip_addr,
+                &app,
+                creator_id,
+                &ref_value,
+                meta.commit_sha.as_deref(),
+            )
+            .await?;
+            approvals.push(QueuedApproval {
                 app,
-                creator_auth,
-                creator_policy,
-            },
-            None => IngestDecision::Duplicate,
+                approval_id,
+                reason,
+            });
+        }
+        tx.commit().await?;
+        Ok(IngestDecision::FanOut {
+            delivery_id,
+            ref_value,
+            matched_app_ids,
+            matched_only_count: matched_only_ids.len(),
+            approvals,
+            ready_to_deploy,
+            summary,
+            primary_app_id,
         })
     }
     .await;
@@ -1010,142 +1046,136 @@ pub async fn ingest_provider_webhook(
                 ),
             ))
         }
-        IngestDecision::ApprovalQueued {
+        IngestDecision::FanOut {
             delivery_id,
-            app,
-            approval_id,
-            reason,
+            ref_value,
+            matched_app_ids,
+            matched_only_count,
+            approvals,
+            ready_to_deploy,
+            mut summary,
+            primary_app_id,
         } => {
-            dispatch_telegram_approval_prompt(
-                &state,
-                app.workspace_id,
-                approval_id,
-                ACTION_DEPLOY_APP_TRIGGER,
-                &app.id.to_string(),
-                Some(&reason),
+            for qa in &approvals {
+                dispatch_telegram_approval_prompt(
+                    &state,
+                    qa.app.workspace_id,
+                    qa.approval_id,
+                    ACTION_DEPLOY_APP_TRIGGER,
+                    &qa.app.id.to_string(),
+                    Some(&qa.reason),
+                )
+                .await;
+            }
+            let mut triggered: Vec<(Uuid, Uuid)> = Vec::with_capacity(ready_to_deploy.len());
+            for item in ready_to_deploy {
+                let app_id = item.app.id;
+                match enqueue_and_spawn_deploy(
+                    &state,
+                    EnqueueDeployParams {
+                        app: item.app,
+                        policy: item.creator_policy,
+                        actor_user_id: item.creator_auth.user_id,
+                        request_id: req_id.as_uuid(),
+                        ip_addr,
+                        trigger_kind: DeployTriggerKind::Webhook,
+                        branch: ref_value.clone(),
+                        mode: DeployExecMode::Build {
+                            pinned_commit_sha: meta.commit_sha.clone(),
+                        },
+                        rollback_from_release_id: None,
+                        registry_ids: Vec::new(),
+                        update_last_webhook_at: true,
+                        audit_action: "git_hub.webhook.deploy_triggered",
+                        gov: DeployGovContext::WebhookUnauthenticated,
+                    },
+                )
+                .await
+                {
+                    Ok(release) => triggered.push((app_id, release.id)),
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err.message(),
+                            %delivery_id,
+                            %app_id,
+                            "git_hub webhook matched deploy app but enqueue failed"
+                        );
+                    }
+                }
+            }
+
+            let (final_status, http_status) = if !triggered.is_empty() {
+                (GitDeliveryStatus::DeployQueued, StatusCode::ACCEPTED)
+            } else if !approvals.is_empty() {
+                (GitDeliveryStatus::ApprovalPending, StatusCode::ACCEPTED)
+            } else if matched_only_count > 0 {
+                (GitDeliveryStatus::Matched, StatusCode::OK)
+            } else {
+                (GitDeliveryStatus::Failed, StatusCode::OK)
+            };
+            let linked_app_id = triggered
+                .first()
+                .map(|(aid, _)| *aid)
+                .or_else(|| approvals.first().map(|qa| qa.app.id))
+                .or(primary_app_id);
+            let linked_rel_id = triggered.first().map(|(_, rid)| *rid);
+            let approval_req_id = approvals.first().map(|qa| qa.approval_id);
+
+            let rel_ids: Vec<Uuid> = triggered.iter().map(|(_, rid)| *rid).collect();
+            let app_ids_for_meta = matched_app_ids;
+            let appr_ids: Vec<Uuid> = approvals.iter().map(|qa| qa.approval_id).collect();
+            let mut enriched = summary.clone();
+            if let Value::Object(ref mut obj) = enriched {
+                obj.insert("matched_app_ids".to_owned(), json!(&app_ids_for_meta));
+                obj.insert("matched_count".to_owned(), json!(app_ids_for_meta.len()));
+                obj.insert("triggered_release_ids".to_owned(), json!(&rel_ids));
+                obj.insert("triggered_count".to_owned(), json!(rel_ids.len()));
+                if !appr_ids.is_empty() {
+                    obj.insert("approval_request_ids".to_owned(), json!(&appr_ids));
+                }
+            }
+            if serde_json::to_vec(&enriched)
+                .map(|b| b.len() <= MAX_GIT_WEBHOOK_PAYLOAD_SUMMARY_BYTES)
+                .unwrap_or(false)
+            {
+                summary = enriched;
+            }
+
+            let mut tx = begin_workspace_tx(&state.pool, ws_id).await?;
+            sqlx::query(
+                "UPDATE git_webhook_deliveries \
+                 SET status = $3, linked_deploy_app_id = $4, linked_release_id = $5, \
+                     payload_summary_json = $6 \
+                 WHERE workspace_id = $1 AND id = $2",
             )
-            .await;
+            .bind(workspace_id)
+            .bind(delivery_id)
+            .bind(final_status.as_str())
+            .bind(linked_app_id)
+            .bind(linked_rel_id)
+            .bind(sqlx::types::Json(&summary))
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+
             state
                 .http_metrics
-                .record_git_hub_webhook(GitHubWebhookOutcome::ApprovalPending);
+                .record_git_hub_webhook(outcome_for_status(final_status));
             Ok((
-                StatusCode::ACCEPTED,
+                http_status,
                 ok_json(
                     &req_id,
                     GitWebhookIngestResponse {
                         delivery_id: Some(delivery_id),
                         provider_id,
-                        status: GitDeliveryStatus::ApprovalPending,
+                        status: final_status,
                         event_kind: meta.event_kind,
-                        linked_deploy_app_id: Some(app.id),
-                        linked_release_id: None,
-                        approval_request_id: Some(approval_id),
+                        linked_deploy_app_id: linked_app_id,
+                        linked_release_id: linked_rel_id,
+                        approval_request_id: approval_req_id,
                     },
                 ),
             ))
-        }
-        IngestDecision::SpawnDeploy {
-            delivery_id,
-            app,
-            creator_auth,
-            creator_policy,
-        } => {
-            let app_id = app.id;
-            let branch = app.branch.clone();
-            let deploy_res = enqueue_and_spawn_deploy(
-                &state,
-                EnqueueDeployParams {
-                    app,
-                    policy: creator_policy,
-                    actor_user_id: creator_auth.user_id,
-                    request_id: req_id.as_uuid(),
-                    ip_addr,
-                    trigger_kind: DeployTriggerKind::Webhook,
-                    branch,
-                    mode: DeployExecMode::Build {
-                        pinned_commit_sha: meta.commit_sha,
-                    },
-                    rollback_from_release_id: None,
-                    registry_ids: Vec::new(),
-                    update_last_webhook_at: true,
-                    audit_action: "git_hub.webhook.deploy_triggered",
-                    gov: DeployGovContext::WebhookUnauthenticated,
-                },
-            )
-            .await;
-
-            match deploy_res {
-                Ok(release) => {
-                    let mut tx = begin_workspace_tx(&state.pool, ws_id).await?;
-                    sqlx::query(
-                        "UPDATE git_webhook_deliveries \
-                         SET status = $3, linked_release_id = $4 \
-                         WHERE workspace_id = $1 AND id = $2",
-                    )
-                    .bind(workspace_id)
-                    .bind(delivery_id)
-                    .bind(GitDeliveryStatus::DeployQueued.as_str())
-                    .bind(release.id)
-                    .execute(&mut *tx)
-                    .await?;
-                    tx.commit().await?;
-                    state
-                        .http_metrics
-                        .record_git_hub_webhook(GitHubWebhookOutcome::DeployQueued);
-                    Ok((
-                        StatusCode::ACCEPTED,
-                        ok_json(
-                            &req_id,
-                            GitWebhookIngestResponse {
-                                delivery_id: Some(delivery_id),
-                                provider_id,
-                                status: GitDeliveryStatus::DeployQueued,
-                                event_kind: meta.event_kind,
-                                linked_deploy_app_id: Some(app_id),
-                                linked_release_id: Some(release.id),
-                                approval_request_id: None,
-                            },
-                        ),
-                    ))
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        error = %err.message(),
-                        %delivery_id,
-                        %app_id,
-                        "git_hub webhook matched deploy app but enqueue failed"
-                    );
-                    let mut tx = begin_workspace_tx(&state.pool, ws_id).await?;
-                    sqlx::query(
-                        "UPDATE git_webhook_deliveries SET status = $3 \
-                         WHERE workspace_id = $1 AND id = $2",
-                    )
-                    .bind(workspace_id)
-                    .bind(delivery_id)
-                    .bind(GitDeliveryStatus::Failed.as_str())
-                    .execute(&mut *tx)
-                    .await?;
-                    tx.commit().await?;
-                    state
-                        .http_metrics
-                        .record_git_hub_webhook(GitHubWebhookOutcome::Failed);
-                    Ok((
-                        StatusCode::OK,
-                        ok_json(
-                            &req_id,
-                            GitWebhookIngestResponse {
-                                delivery_id: Some(delivery_id),
-                                provider_id,
-                                status: GitDeliveryStatus::Failed,
-                                event_kind: meta.event_kind,
-                                linked_deploy_app_id: Some(app_id),
-                                linked_release_id: None,
-                                approval_request_id: None,
-                            },
-                        ),
-                    ))
-                }
-            }
         }
     }
 }
@@ -1383,11 +1413,28 @@ mod tests {
         assert_eq!(meta.event_kind, "push");
         assert_eq!(meta.category, WebhookEventCategory::Push);
         assert_eq!(meta.repo_full_name.as_deref(), Some("acme/api"));
-        assert_eq!(meta.branch.as_deref(), Some("main"));
+        assert_eq!(
+            parse_push_ref_target(meta.ref_name.as_deref()),
+            Some(super::super::path_glob::PushRefTarget::Branch("main"))
+        );
         assert_eq!(meta.commit_sha, None);
+        assert!(meta.ref_deleted);
+        assert_eq!(meta.payload_summary["ref_deleted"], true);
         assert!(
             serde_json::to_vec(&meta.payload_summary).unwrap().len()
                 <= MAX_GIT_WEBHOOK_PAYLOAD_SUMMARY_BYTES
         );
+        let del_flag_meta = parse_webhook_metadata(
+            GitProviderKind::Github,
+            &headers,
+            &json!({
+                "ref": "refs/tags/v1.0.0",
+                "deleted": true,
+                "after": "1111111111111111111111111111111111111111",
+                "repository": { "full_name": "acme/api" }
+            }),
+        );
+        assert!(del_flag_meta.ref_deleted);
+        assert_eq!(del_flag_meta.payload_summary["ref_deleted"], true);
     }
 }

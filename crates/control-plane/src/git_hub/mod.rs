@@ -9,7 +9,9 @@
 
 pub mod browse;
 pub mod client;
+pub mod path_glob;
 pub mod providers;
+pub mod replay_and_match;
 pub mod traceability;
 pub mod webhooks;
 
@@ -73,6 +75,10 @@ pub(crate) fn webhook_delivery_dedup_key(
     external_delivery_id: &str,
 ) -> String {
     format!("git_hub_webhook_delivery:{workspace_id}:{provider_id}:{external_delivery_id}")
+}
+
+pub(crate) fn webhook_replay_lease_key(workspace_id: WorkspaceId, delivery_id: Uuid) -> String {
+    format!("git_hub_delivery_replay_lease:{workspace_id}:{delivery_id}")
 }
 
 pub(crate) fn generate_webhook_secret_hex() -> String {
@@ -247,6 +253,10 @@ pub fn rest_router() -> Router<AppState> {
                 .delete(providers::delete_provider),
         )
         .route("/api/v1/git-hub/deliveries", get(webhooks::list_deliveries))
+        .route(
+            "/api/v1/git-hub/deliveries/{id}/replay",
+            post(replay_and_match::replay_delivery),
+        )
         .route(
             "/api/v1/git-hub/traceability",
             get(traceability::list_traceability),

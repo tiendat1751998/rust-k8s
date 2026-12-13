@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use chrono::{DateTime, Utc};
 use common::ssrf::validate_https_url_with_allowed_private;
 use common::{
     Capability, ClusterId, DEFAULT_DEPLOY_HEALTHCHECK_PATH,
@@ -17,12 +18,15 @@ use rand::rngs::OsRng;
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 use sqlx::{Postgres, Row, Transaction};
+use subtle::ConstantTimeEq as _;
 use uuid::Uuid;
 
 use crate::AppState;
 use crate::approvals::{
-    GovernanceApprovalAudit, canonical_payload_sha256,
-    consume_mandatory_four_eyes_defer_audit_in_tx_with_governance,
+    ACTION_DEPLOY_APP_TRIGGER, ApprovalActionStatus, GovernanceApprovalAudit,
+    X_APPROVAL_REQUEST_ID_HEADER, canonical_payload_sha256,
+    consume_mandatory_four_eyes_defer_audit_in_tx_with_governance, load_workspace_governance_mode,
+    solo_admin_bypasses_four_eyes,
 };
 use crate::auth::policy::{PolicyEngine, PolicyResource};
 use crate::auth::{AuthUser, StepUpVerified, WorkspaceRole};
@@ -34,8 +38,8 @@ use crate::workloads::rbac_scope::RequestAuditCtx;
 use super::{DeployAppDto, DeployAppLastStatus, build_kind_as_str, parse_build_kind_db};
 
 pub(crate) const DEPLOY_APP_COLS: &str = "id, workspace_id, name, slug, build_kind, node_id, \
-    cluster_id, k8s_namespace, git_provider_id, repo_full_name, repo_url, branch, git_username, \
-    dockerfile_path, compose_path, \
+    cluster_id, k8s_namespace, git_provider_id, repo_full_name, repo_url, branch, \
+    watch_paths, tag_pattern, git_username, dockerfile_path, compose_path, \
     manifest_path, build_context_dir, target_port, host_port, public_domain, healthcheck_kind, \
     healthcheck_path, healthcheck_timeout_secs, nginx_auto_proxy, active_slot, \
     active_upstream_port, memory_mb, cpu_millicores, docker_network, volume_bindings_json, \
@@ -43,6 +47,10 @@ pub(crate) const DEPLOY_APP_COLS: &str = "id, workspace_id, name, slug, build_ki
     (deploy_token_enc IS NOT NULL) AS has_deploy_token, deploy_token_key_version, \
     webhook_secret_key_version, active_release_id, last_status, last_commit_sha, \
     last_deployed_at, last_webhook_at, created_by, created_at, updated_at";
+
+pub(crate) const MAX_DEPLOY_WATCH_PATHS: usize = 16;
+pub(crate) const MAX_DEPLOY_WATCH_PATH_LEN: usize = 128;
+pub(crate) const MAX_DEPLOY_TAG_PATTERN_LEN: usize = 128;
 
 pub(crate) const DEFAULT_BRANCH: &str = "main";
 pub(crate) const DEFAULT_CONTEXT_DIR: &str = ".";
@@ -61,6 +69,8 @@ pub(crate) struct RawAppSpec<'a> {
     pub repo_full_name: Option<&'a str>,
     pub repo_url: &'a str,
     pub branch: &'a str,
+    pub watch_paths: &'a [String],
+    pub tag_pattern: Option<&'a str>,
     pub git_username: Option<&'a str>,
     pub dockerfile_path: Option<&'a str>,
     pub compose_path: Option<&'a str>,
@@ -95,6 +105,8 @@ pub(crate) struct NormalizedAppSpec {
     pub repo_full_name: Option<String>,
     pub repo_url: String,
     pub branch: String,
+    pub watch_paths: Vec<String>,
+    pub tag_pattern: Option<String>,
     pub git_username: Option<String>,
     pub dockerfile_path: Option<String>,
     pub compose_path: Option<String>,
@@ -206,6 +218,64 @@ pub(crate) fn validate_optional_deploy_token(
     Ok(Some(raw))
 }
 
+fn validate_watch_paths(raw: &[String]) -> Result<Vec<String>, AppError> {
+    if raw.len() > MAX_DEPLOY_WATCH_PATHS {
+        return Err(bad_in(format!(
+            "watch_paths exceeds maximum of {MAX_DEPLOY_WATCH_PATHS} patterns"
+        )));
+    }
+    let mut out = Vec::with_capacity(raw.len());
+    for entry in raw {
+        if entry.contains('\0') || entry.chars().any(char::is_control) || entry.contains('\\') {
+            return Err(bad_in(
+                "watch_paths entries must not contain control characters, NUL, or '\\'",
+            ));
+        }
+        let mut pat = entry.trim();
+        while let Some(stripped) = pat.strip_prefix("./") {
+            pat = stripped;
+        }
+        if pat.is_empty()
+            || pat.len() > MAX_DEPLOY_WATCH_PATH_LEN
+            || pat.starts_with('/')
+            || pat.starts_with('~')
+            || pat.contains("..")
+            || pat.contains("//")
+            || pat
+                .trim_end_matches('/')
+                .split('/')
+                .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        {
+            return Err(bad_in(format!(
+                "invalid watch_paths pattern '{entry}' (must be 1..={MAX_DEPLOY_WATCH_PATH_LEN} relative chars without '..')"
+            )));
+        }
+        let owned = pat.to_owned();
+        if !out.contains(&owned) {
+            out.push(owned);
+        }
+    }
+    Ok(out)
+}
+
+fn validate_tag_pattern(raw: Option<&str>) -> Result<Option<String>, AppError> {
+    let Some(pat) = raw else {
+        return Ok(None);
+    };
+    if pat.is_empty()
+        || pat.len() > MAX_DEPLOY_TAG_PATTERN_LEN
+        || pat.contains('\0')
+        || pat.contains("..")
+        || pat.contains('\\')
+        || pat.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(bad_in(format!(
+            "tag_pattern must be 1..={MAX_DEPLOY_TAG_PATTERN_LEN} printable non-whitespace characters without '..'"
+        )));
+    }
+    Ok(Some(pat.to_owned()))
+}
+
 fn validate_file_path(raw: &str, field: &str) -> Result<String, AppError> {
     let t = raw.trim();
     validate_relative_repo_path(t).map_err(|err| bad_in(format!("{field}: {err}")))?;
@@ -232,6 +302,8 @@ pub(crate) fn normalize_app_spec(
     };
     let branch = raw.branch.trim().to_owned();
     validate_git_branch(&branch)?;
+    let watch_paths = validate_watch_paths(raw.watch_paths)?;
+    let tag_pattern = validate_tag_pattern(raw.tag_pattern)?;
     let git_username = match raw.git_username.map(str::trim).filter(|s| !s.is_empty()) {
         None => None,
         Some(u) if u.len() <= 256 && !u.contains(':') && !u.chars().any(char::is_control) => {
@@ -418,6 +490,8 @@ pub(crate) fn normalize_app_spec(
         repo_full_name,
         repo_url,
         branch,
+        watch_paths,
+        tag_pattern,
         git_username,
         dockerfile_path,
         compose_path,
@@ -506,6 +580,8 @@ pub(crate) fn row_to_app_dto(
         repo_full_name: row.try_get("repo_full_name")?,
         repo_url: row.try_get("repo_url")?,
         branch: row.try_get("branch")?,
+        watch_paths: row.try_get("watch_paths")?,
+        tag_pattern: row.try_get("tag_pattern")?,
         git_username: row.try_get("git_username")?,
         dockerfile_path: row.try_get("dockerfile_path")?,
         compose_path: row.try_get("compose_path")?,
@@ -777,6 +853,145 @@ pub(crate) async fn consume_deploy_mandatory_gov_in_tx(
     Ok((step_up.used_totp, audit))
 }
 
+/// Non-destructive pre-flight verification of mandatory Step-Up & 4-Eyes governance for gated
+/// (`require_approval || is_privileged_config`) deploy targets BEFORE a multi-app replay spawns
+/// any sibling app deploy. Mirrors `consume_deploy_mandatory_gov_in_tx` fail-closed rules.
+pub(crate) async fn peek_deploy_trigger_mandatory_gov(
+    state: &AppState,
+    ctx: &RequestAuditCtx,
+    gated_apps: &[&DeployAppDto],
+    branch: &str,
+    commit_sha: Option<&str>,
+) -> Result<(), AppError> {
+    let Some(first_app) = gated_apps.first() else {
+        return Ok(());
+    };
+    let ws_id = ctx.ws.workspace_id;
+    let gov_mode = load_workspace_governance_mode(&state.pool, ws_id).await?;
+    let has_approval_hdr = ctx.headers.contains_key(&X_APPROVAL_REQUEST_ID_HEADER);
+    let solo_bypass =
+        solo_admin_bypasses_four_eyes(gov_mode, ctx.ws.role, ctx.auth.session_id.is_some())
+            && !has_approval_hdr;
+
+    let first_target = first_app.id.to_string();
+    let step_up = StepUpVerified::peek_with_governance(
+        state,
+        &ctx.headers,
+        &ctx.auth,
+        ctx.ws,
+        Some((ACTION_DEPLOY_APP_TRIGGER, first_target.as_str())),
+    )
+    .await?;
+
+    if gated_apps.len() > 1 && (step_up.used_totp || !solo_bypass) {
+        return Err(AppError::new(
+            ErrorCode::Forbidden,
+            "webhook replay matched multiple approval-gated or privileged deploy apps; trigger each gated app individually with dedicated approval",
+        ));
+    }
+    if solo_bypass {
+        return Ok(());
+    }
+
+    let raw_id = ctx
+        .headers
+        .get(&X_APPROVAL_REQUEST_ID_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            AppError::new(
+                ErrorCode::Forbidden,
+                "action requires 4-eyes approval; missing X-Approval-Request-Id header",
+            )
+        })?;
+    let approval_id = Uuid::parse_str(raw_id).map_err(|_| {
+        AppError::new(
+            ErrorCode::InvalidInput,
+            "X-Approval-Request-Id must be a valid UUID",
+        )
+    })?;
+
+    let expected_sha = deploy_trigger_payload_sha(first_app, branch, commit_sha, &[]);
+    let mut tx = begin_workspace_tx(&state.pool, ws_id).await?;
+    let row = sqlx::query(
+        "SELECT action_kind, target_id, payload_sha256, requested_by, approved_by, status, expires_at \
+         FROM change_requests WHERE id = $1 AND workspace_id = $2",
+    )
+    .bind(approval_id)
+    .bind(ws_id.as_uuid())
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    let Some(row) = row else {
+        return Err(AppError::new(
+            ErrorCode::NotFound,
+            "approval request not found in workspace",
+        ));
+    };
+    let action_kind: String = row.try_get("action_kind")?;
+    let target_id: String = row.try_get("target_id")?;
+    let payload_sha256: Vec<u8> = row.try_get("payload_sha256")?;
+    let requested_by: Uuid = row.try_get("requested_by")?;
+    let approved_by: Option<Uuid> = row.try_get("approved_by")?;
+    let status: ApprovalActionStatus = row.try_get::<String, _>("status")?.parse()?;
+    let expires_at: DateTime<Utc> = row.try_get("expires_at")?;
+
+    if action_kind != ACTION_DEPLOY_APP_TRIGGER || target_id != first_target {
+        return Err(AppError::new(
+            ErrorCode::Forbidden,
+            "approval request does not match requested action or target",
+        ));
+    }
+    if !bool::from(payload_sha256.as_slice().ct_eq(&expected_sha)) {
+        return Err(AppError::new(
+            ErrorCode::Forbidden,
+            "approval request payload_sha256 does not match execution payload",
+        ));
+    }
+    match status {
+        ApprovalActionStatus::Consumed => {
+            return Err(AppError::new(
+                ErrorCode::Conflict,
+                "approval request has already been consumed",
+            ));
+        }
+        ApprovalActionStatus::Pending => {
+            return Err(AppError::new(
+                ErrorCode::Forbidden,
+                "approval request is still pending admin approval",
+            ));
+        }
+        ApprovalActionStatus::Rejected | ApprovalActionStatus::Expired => {
+            return Err(AppError::new(
+                ErrorCode::Forbidden,
+                format!("approval request is {}", status.as_str()),
+            ));
+        }
+        ApprovalActionStatus::Approved => {}
+    }
+    if expires_at <= Utc::now() {
+        return Err(AppError::new(
+            ErrorCode::Forbidden,
+            "approval request has expired",
+        ));
+    }
+    let Some(approver) = approved_by else {
+        return Err(AppError::new(
+            ErrorCode::Forbidden,
+            "approval request is missing approver",
+        ));
+    };
+    if approver == requested_by {
+        return Err(AppError::new(
+            ErrorCode::Forbidden,
+            "4-eyes approval cannot be self-approved",
+        ));
+    }
+    Ok(())
+}
+
 /// Update-only clear flags bound into 4-Eyes approval payloads when explicitly set to `true`.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct DeployAppUpdateClearFlags {
@@ -784,6 +999,7 @@ pub(crate) struct DeployAppUpdateClearFlags {
     pub clear_cpu_millicores: bool,
     pub clear_docker_network: bool,
     pub clear_git_provider: bool,
+    pub clear_tag_pattern: bool,
 }
 
 fn insert_stage6_spec_approval_fields(
@@ -828,6 +1044,12 @@ fn insert_stage6_spec_approval_fields(
     }
     if let Some(ref rfn) = spec.repo_full_name {
         obj.insert("repo_full_name".to_owned(), json!(rfn));
+    }
+    if !spec.watch_paths.is_empty() {
+        obj.insert("watch_paths".to_owned(), json!(&spec.watch_paths));
+    }
+    if let Some(ref tp) = spec.tag_pattern {
+        obj.insert("tag_pattern".to_owned(), json!(tp));
     }
 }
 
@@ -929,6 +1151,9 @@ pub(crate) fn deploy_app_update_payload_sha(
         }
         if clear.clear_git_provider {
             obj.insert("clear_git_provider".to_owned(), json!(true));
+        }
+        if clear.clear_tag_pattern {
+            obj.insert("clear_tag_pattern".to_owned(), json!(true));
         }
     }
     canonical_payload_sha256(&payload)
@@ -1041,6 +1266,8 @@ mod tests {
             repo_full_name: None,
             repo_url: "https://git.example.com/acme/api.git".to_owned(),
             branch: "main".to_owned(),
+            watch_paths: Vec::new(),
+            tag_pattern: None,
             git_username: None,
             dockerfile_path: Some("Dockerfile".to_owned()),
             compose_path: None,

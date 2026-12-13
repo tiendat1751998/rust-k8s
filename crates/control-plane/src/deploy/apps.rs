@@ -112,6 +112,14 @@ fn normalize_update_spec(
                 .flatten(),
             repo_url: req.repo_url.as_deref().unwrap_or(&existing.repo_url),
             branch: req.branch.as_deref().unwrap_or(&existing.branch),
+            watch_paths: req.watch_paths.as_deref().unwrap_or(&existing.watch_paths),
+            tag_pattern: (!req.clear_tag_pattern)
+                .then(|| {
+                    req.tag_pattern
+                        .as_deref()
+                        .or(existing.tag_pattern.as_deref())
+                })
+                .flatten(),
             git_username: (!req.clear_git_username)
                 .then(|| {
                     req.git_username
@@ -319,6 +327,8 @@ pub async fn create_app(
             repo_full_name: req.repo_full_name.as_deref(),
             repo_url: &req.repo_url,
             branch: req.branch.as_deref().unwrap_or(DEFAULT_BRANCH),
+            watch_paths: &req.watch_paths,
+            tag_pattern: req.tag_pattern.as_deref(),
             git_username: req.git_username.as_deref(),
             dockerfile_path: req.dockerfile_path.as_deref(),
             compose_path: req.compose_path.as_deref(),
@@ -435,13 +445,13 @@ pub async fn create_app(
         "INSERT INTO deploy_apps \
          (id, workspace_id, name, slug, build_kind, node_id, cluster_id, k8s_namespace, \
           git_provider_id, repo_full_name, \
-          repo_url, branch, git_username, dockerfile_path, compose_path, manifest_path, \
+          repo_url, branch, watch_paths, tag_pattern, git_username, dockerfile_path, compose_path, manifest_path, \
           build_context_dir, target_port, host_port, public_domain, healthcheck_kind, \
           healthcheck_path, healthcheck_timeout_secs, nginx_auto_proxy, memory_mb, \
           cpu_millicores, docker_network, volume_bindings_json, allow_existing_volumes, \
           allow_bind_mounts, auto_deploy, require_approval, deploy_token_enc, \
           deploy_token_key_version, webhook_secret_enc, webhook_secret_key_version, created_by) \
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37) \
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39) \
          RETURNING {DEPLOY_APP_COLS}"
     );
     let row = sqlx::query(&insert_sql)
@@ -457,6 +467,8 @@ pub async fn create_app(
         .bind(&spec.repo_full_name)
         .bind(&spec.repo_url)
         .bind(&spec.branch)
+        .bind(&spec.watch_paths)
+        .bind(&spec.tag_pattern)
         .bind(&spec.git_username)
         .bind(&spec.dockerfile_path)
         .bind(&spec.compose_path)
@@ -547,6 +559,7 @@ pub async fn update_app(
         || (req.docker_network.is_some() && req.clear_docker_network)
         || ((req.git_provider_id.is_some() || req.repo_full_name.is_some())
             && req.clear_git_provider)
+        || (req.tag_pattern.is_some() && req.clear_tag_pattern)
     {
         return Err(bad_in(
             "cannot supply field value and clear_*=true together",
@@ -757,6 +770,7 @@ pub async fn update_app(
                 clear_cpu_millicores: req.clear_cpu_millicores,
                 clear_docker_network: req.clear_docker_network,
                 clear_git_provider: req.clear_git_provider,
+                clear_tag_pattern: req.clear_tag_pattern,
             },
         );
         let (totp, audit) = consume_deploy_mandatory_gov_in_tx(
@@ -790,7 +804,8 @@ pub async fn update_app(
          allow_bind_mounts=$26, auto_deploy=$27, require_approval=$28, \
          deploy_token_enc = CASE WHEN $29 THEN $30 ELSE deploy_token_enc END, \
          deploy_token_key_version = COALESCE($31, deploy_token_key_version), \
-         git_provider_id = $32, repo_full_name = $33, updated_at = now() \
+         git_provider_id = $32, repo_full_name = $33, watch_paths = $34, tag_pattern = $35, \
+         updated_at = now() \
          WHERE id = $1 AND workspace_id = $2 RETURNING {DEPLOY_APP_COLS}"
     );
     let row = sqlx::query(&update_sql)
@@ -830,6 +845,8 @@ pub async fn update_app(
         .bind(token_ver_update)
         .bind(spec.git_provider_id)
         .bind(&spec.repo_full_name)
+        .bind(&spec.watch_paths)
+        .bind(&spec.tag_pattern)
         .fetch_optional(&mut *tx)
         .await
         .map_err(map_unique_err)?

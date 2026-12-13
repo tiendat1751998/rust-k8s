@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::time::Instant;
 
@@ -25,6 +26,7 @@ use crate::error::AppError;
 use crate::inventory::stream_bridge::{JobStreamHandle, JobStreamKind};
 use crate::workloads::rbac_scope::RequestAuditCtx;
 
+use super::env_vars::compute_current_env_fingerprints_outside_tx;
 use super::executor::{
     MAX_RELEASE_ERROR_BYTES, TerminalDeployOutcome, execute_agent_deploy_release,
     execute_k8s_manifest_release, load_and_decrypt_materials,
@@ -93,6 +95,7 @@ pub(crate) struct DeployReleaseJob {
     pub lease_key: String,
     pub lease_owner: Uuid,
     pub stream_handle: JobStreamHandle,
+    pub initial_env_fingerprints: BTreeMap<String, String>,
 }
 
 /// RAII Drop guard releasing `deploy_app_lease` if TX1 fails or the HTTP request future is cancelled.
@@ -125,6 +128,7 @@ struct DeployReleasePanicGuard {
     release_id: Uuid,
     lease_key: String,
     lease_owner: Uuid,
+    maintenance_window_id: Option<Uuid>,
     armed: bool,
 }
 
@@ -136,6 +140,7 @@ impl Drop for DeployReleasePanicGuard {
         let (pool, ws_id, app_id, release_id) =
             (self.pool.clone(), self.ws_id, self.app_id, self.release_id);
         let (lease_key, lease_owner) = (self.lease_key.clone(), self.lease_owner);
+        let maint_id = self.maintenance_window_id;
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 if let Ok(mut tx) = begin_workspace_tx(&pool, ws_id).await {
@@ -165,6 +170,12 @@ impl Drop for DeployReleasePanicGuard {
                     .bind(ws_id.as_uuid())
                     .execute(&mut *tx)
                     .await;
+                    if let Some(mw_id) = maint_id
+                        && let Err(err) =
+                            cancel_auto_deploy_maintenance_window_in_tx(&mut tx, ws_id, mw_id).await
+                    {
+                        tracing::warn!(error = ?err, %mw_id, "panic guard auto_deploy maintenance cancel failed");
+                    }
                     if u1.is_ok() && u2.is_ok() {
                         if let Err(err) = tx.commit().await {
                             tracing::warn!(error = ?err, %release_id, "panic guard deploy commit failed");
@@ -175,6 +186,99 @@ impl Drop for DeployReleasePanicGuard {
                 }
                 release_deploy_lease_with_warn(&pool, &lease_key, lease_owner).await;
             });
+        }
+    }
+}
+
+async fn open_auto_deploy_maintenance_window(job: &DeployReleaseJob) -> Option<Uuid> {
+    let ws_id = job.app.workspace_id;
+    let ttl_secs = job.state.config.auto_maintenance_deploy_duration.as_secs();
+    let mut name = format!("Auto-deploy: {} #{}", job.app.slug, job.release_number);
+    if name.len() > 128 {
+        name.truncate(128);
+    }
+    let reason = format!(
+        "Automatic maintenance window during deploy release {}",
+        job.release_id
+    );
+    let duration_secs_i32 = i32::try_from(ttl_secs).unwrap_or_else(|_| {
+        i32::try_from(crate::config::DEFAULT_AUTO_MAINTENANCE_DEPLOY_DURATION_SECS)
+            .unwrap_or(i32::MAX)
+    });
+    let res: Result<Uuid, AppError> = async {
+        let mut tx = begin_workspace_tx(&job.state.pool, ws_id).await?;
+        let mw_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO alert_maintenance_windows \
+             (workspace_id, name, scope_kind, scope_target_id, reason, source_kind, \
+              starts_at, ends_at, duration_secs, created_by) \
+             VALUES ($1, $2, 'deploy_app', $3, $4, 'auto_deploy', \
+                     NOW(), NOW() + make_interval(secs => $5), $6, $7) \
+             RETURNING id",
+        )
+        .bind(ws_id.as_uuid())
+        .bind(&name)
+        .bind(job.app.id)
+        .bind(&reason)
+        .bind(ttl_secs as f64)
+        .bind(duration_secs_i32)
+        .bind(job.actor_user_id.as_uuid())
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(mw_id)
+    }
+    .await;
+    match res {
+        Ok(id) => Some(id),
+        Err(err) => {
+            tracing::warn!(
+                workspace_id = %ws_id,
+                app_id = %job.app.id,
+                release_id = %job.release_id,
+                error = ?err,
+                "failed opening auto_deploy maintenance window"
+            );
+            None
+        }
+    }
+}
+
+async fn cancel_auto_deploy_maintenance_window_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    ws_id: WorkspaceId,
+    window_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE alert_maintenance_windows \
+         SET cancelled_at = COALESCE(cancelled_at, NOW()) \
+         WHERE id = $1 AND workspace_id = $2",
+    )
+    .bind(window_id)
+    .bind(ws_id.as_uuid())
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+async fn cancel_auto_deploy_maintenance_window_best_effort(
+    pool: &PgPool,
+    ws_id: WorkspaceId,
+    window_id: Uuid,
+) {
+    match begin_workspace_tx(pool, ws_id).await {
+        Ok(mut tx) => {
+            if let Err(err) =
+                cancel_auto_deploy_maintenance_window_in_tx(&mut tx, ws_id, window_id).await
+            {
+                tracing::warn!(error = ?err, %window_id, "failed cancelling auto_deploy maintenance window");
+                return;
+            }
+            if let Err(err) = tx.commit().await {
+                tracing::warn!(error = ?err, %window_id, "failed committing auto_deploy maintenance cancel");
+            }
+        }
+        Err(err) => {
+            tracing::warn!(error = ?err, %window_id, "failed starting tx for auto_deploy maintenance cancel");
         }
     }
 }
@@ -257,21 +361,30 @@ pub(crate) async fn enqueue_and_spawn_deploy(
         armed: true,
     };
 
+    // Snapshot keyed HMAC-SHA256 env fingerprints strictly outside write TX1 (zero plaintext stored).
+    let initial_env_fingerprints =
+        compute_current_env_fingerprints_outside_tx(state, ws_id, app_id).await?;
+
     let mut tx = begin_workspace_tx(&state.pool, ws_id).await?;
     let (locked_app, locked_eff_cluster) =
         load_deploy_app_for_update_in_tx(&mut tx, ws_id, app_id).await?;
 
     let (used_totp, approval_audit, effective_mode) = match params.gov {
         DeployGovContext::Trigger { ctx } => {
+            let min_role = if locked_app.is_privileged_config() {
+                WorkspaceRole::Admin
+            } else {
+                WorkspaceRole::Operator
+            };
+            ctx.policy.require_deploy_app(
+                Capability::DeployTrigger,
+                app_id,
+                locked_app.node_id,
+                locked_eff_cluster,
+                locked_app.k8s_namespace.as_deref(),
+                min_role,
+            )?;
             if locked_app.is_privileged_config() {
-                ctx.policy.require_deploy_app(
-                    Capability::DeployTrigger,
-                    app_id,
-                    locked_app.node_id,
-                    locked_eff_cluster,
-                    locked_app.k8s_namespace.as_deref(),
-                    WorkspaceRole::Admin,
-                )?;
                 ctx.policy.require_workspace_admin()?;
             }
             if locked_app.is_privileged_config() || locked_app.require_approval {
@@ -304,15 +417,20 @@ pub(crate) async fn enqueue_and_spawn_deploy(
             ctx,
             target_release_id,
         } => {
+            let min_role = if locked_app.is_privileged_config() {
+                WorkspaceRole::Admin
+            } else {
+                WorkspaceRole::Operator
+            };
+            ctx.policy.require_deploy_app(
+                Capability::DeployTrigger,
+                app_id,
+                locked_app.node_id,
+                locked_eff_cluster,
+                locked_app.k8s_namespace.as_deref(),
+                min_role,
+            )?;
             if locked_app.is_privileged_config() {
-                ctx.policy.require_deploy_app(
-                    Capability::DeployTrigger,
-                    app_id,
-                    locked_app.node_id,
-                    locked_eff_cluster,
-                    locked_app.k8s_namespace.as_deref(),
-                    WorkspaceRole::Admin,
-                )?;
                 ctx.policy.require_workspace_admin()?;
             }
             let target_row = sqlx::query(
@@ -478,6 +596,7 @@ pub(crate) async fn enqueue_and_spawn_deploy(
                 "trigger_kind": dto.trigger_kind,
                 "branch": &dto.branch,
                 "rollback_from_release_id": dto.rollback_from_release_id,
+                "env_fingerprints": &initial_env_fingerprints,
             }),
             ip_addr: params.ip_addr,
         },
@@ -515,6 +634,7 @@ pub(crate) async fn enqueue_and_spawn_deploy(
             lease_key,
             lease_owner,
             stream_handle,
+            initial_env_fingerprints,
         },
         permit,
     ));
@@ -529,14 +649,20 @@ async fn run_deploy_release_task(job: DeployReleaseJob, _permit: OwnedSemaphoreP
         release_id: job.release_id,
         lease_key: job.lease_key.clone(),
         lease_owner: job.lease_owner,
+        maintenance_window_id: None,
         armed: true,
     };
     let started = Instant::now();
     let mut scrub_literals: Vec<Zeroizing<String>> = Vec::new();
+    let mut env_fingerprints = job.initial_env_fingerprints.clone();
+
+    let maint_window_id = open_auto_deploy_maintenance_window(&job).await;
+    panic_guard.maintenance_window_id = maint_window_id;
 
     let exec_res: Result<TerminalDeployOutcome, AppError> = async {
         let materials = load_and_decrypt_materials(&job).await?;
         scrub_literals = materials.scrub_literals.clone();
+        env_fingerprints = materials.env_fingerprints.clone();
         if job.stream_handle.is_cancelled() {
             return Ok(TerminalDeployOutcome {
                 succeeded: false,
@@ -608,17 +734,28 @@ async fn run_deploy_release_task(job: DeployReleaseJob, _permit: OwnedSemaphoreP
 
     // Commit terminal DB outcome STRICTLY BEFORE broadcasting SSE `Done`/`Error` so immediate
     // post-SSE client fetches always observe updated `active_slot`, `active_upstream_port`, and `status`.
-    let persisted_status = match persist_deploy_terminal_outcome(&job, &outcome).await {
-        Ok(st) => Some(st),
-        Err(err) => {
-            tracing::error!(
-                workspace_id = %job.app.workspace_id, app_id = %job.app.id,
-                release_id = %job.release_id, error = ?err,
-                "failed persisting terminal deploy release outcome"
-            );
-            None
-        }
-    };
+    let persisted_status =
+        match persist_deploy_terminal_outcome(&job, &outcome, maint_window_id, &env_fingerprints)
+            .await
+        {
+            Ok(st) => Some(st),
+            Err(err) => {
+                tracing::error!(
+                    workspace_id = %job.app.workspace_id, app_id = %job.app.id,
+                    release_id = %job.release_id, error = ?err,
+                    "failed persisting terminal deploy release outcome"
+                );
+                if let Some(mw_id) = maint_window_id {
+                    cancel_auto_deploy_maintenance_window_best_effort(
+                        &job.state.pool,
+                        job.app.workspace_id,
+                        mw_id,
+                    )
+                    .await;
+                }
+                None
+            }
+        };
     let final_chunk = if persisted_status == Some(DeployReleaseState::Cancelled) {
         StreamOutputChunk::Error {
             seq: outcome
@@ -663,6 +800,8 @@ async fn run_deploy_release_task(job: DeployReleaseJob, _permit: OwnedSemaphoreP
 async fn persist_deploy_terminal_outcome(
     job: &DeployReleaseJob,
     outcome: &TerminalDeployOutcome,
+    maint_window_id: Option<Uuid>,
+    env_fingerprints: &BTreeMap<String, String>,
 ) -> Result<DeployReleaseState, AppError> {
     let ws_id = job.app.workspace_id;
     let rel_status = outcome.release_status;
@@ -747,6 +886,10 @@ async fn persist_deploy_terminal_outcome(
         .await?;
     }
 
+    if let Some(mw_id) = maint_window_id {
+        cancel_auto_deploy_maintenance_window_in_tx(&mut tx, ws_id, mw_id).await?;
+    }
+
     let audit_action = if effective_succeeded {
         "deploy.release.succeeded"
     } else if effective_status == DeployReleaseState::Cancelled {
@@ -778,6 +921,7 @@ async fn persist_deploy_terminal_outcome(
                 "duration_ms": outcome.duration_ms,
                 "log_truncated": outcome.log_truncated,
                 "error_message": &outcome.error_message,
+                "env_fingerprints": env_fingerprints,
             }),
             ip_addr: job.ip_addr,
         },

@@ -202,7 +202,7 @@ impl Serialize for RedactedRegistry<'_> {
     }
 }
 
-fn serialize_redacted_registry_opt<S: Serializer>(
+pub(crate) fn serialize_redacted_registry_opt<S: Serializer>(
     val: &Option<EphemeralRegistryAuth>,
     ser: S,
 ) -> Result<S::Ok, S::Error> {

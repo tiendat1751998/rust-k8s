@@ -45,6 +45,16 @@ use crate::inventory::HeartbeatTiming;
 
 pub const DEFAULT_LOG_FILTER: &str = "info,control_plane=info";
 pub const DEFAULT_TELEGRAM_API_BASE_URL: &str = "https://api.telegram.org";
+pub const DEFAULT_PAGERDUTY_EVENTS_API_URL: &str = "https://events.pagerduty.com/v2/enqueue";
+pub const DEFAULT_AUTO_MAINTENANCE_DEPLOY_DURATION_SECS: u64 = 900;
+pub const MIN_AUTO_MAINTENANCE_DEPLOY_DURATION_SECS: u64 = 60;
+pub const MAX_AUTO_MAINTENANCE_DEPLOY_DURATION_SECS: u64 = 3_600;
+pub const DEFAULT_AUTO_MAINTENANCE_DRAIN_DURATION_SECS: u64 = 3_600;
+pub const MIN_AUTO_MAINTENANCE_DRAIN_DURATION_SECS: u64 = 300;
+pub const MAX_AUTO_MAINTENANCE_DRAIN_DURATION_SECS: u64 = 14_400;
+pub const DEFAULT_SCRIPT_SCHEDULER_TICK_SECS: u64 = 15;
+pub const MIN_SCRIPT_SCHEDULER_TICK_SECS: u64 = 5;
+pub const MAX_SCRIPT_SCHEDULER_TICK_SECS: u64 = 300;
 pub const GITOPS_WEBHOOK_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 const MASTER_KEY_BYTES: usize = 32;
 const MASTER_KEY_HEX_LEN: usize = MASTER_KEY_BYTES * 2;
@@ -141,6 +151,10 @@ pub struct AppConfig {
     pub ha: HaConfig,
     pub public_control_plane_url: Option<String>,
     pub telegram_api_base_url: String,
+    pub pagerduty_events_api_url: String,
+    pub auto_maintenance_deploy_duration: Duration,
+    pub auto_maintenance_drain_duration: Duration,
+    pub script_scheduler_tick: Duration,
     pub jwt_and_totp: JwtAndTotpConfig,
     pub auth_rate_limit: RateLimitConfig,
     pub bootstrap: BootstrapConfig,
@@ -340,6 +354,16 @@ impl fmt::Debug for AppConfig {
             .field("ha", &self.ha)
             .field("public_control_plane_url", &self.public_control_plane_url)
             .field("telegram_api_base_url", &self.telegram_api_base_url)
+            .field("pagerduty_events_api_url", &self.pagerduty_events_api_url)
+            .field(
+                "auto_maintenance_deploy_duration",
+                &self.auto_maintenance_deploy_duration,
+            )
+            .field(
+                "auto_maintenance_drain_duration",
+                &self.auto_maintenance_drain_duration,
+            )
+            .field("script_scheduler_tick", &self.script_scheduler_tick)
             .field("jwt_and_totp", &self.jwt_and_totp)
             .field("auth_rate_limit", &self.auth_rate_limit)
             .field("bootstrap", &self.bootstrap)
@@ -481,6 +505,31 @@ fn parse_all(map: &mut HashMap<String, String>) -> anyhow::Result<AppConfig> {
         60,
         86_400,
     )?);
+    let pagerduty_events_api_url = parse_pagerduty_events_api_url(
+        map.remove("PAGERDUTY_EVENTS_API_URL"),
+        &allow_private_webhook_cidrs,
+    )?;
+    let auto_maintenance_deploy_duration = Duration::from_secs(parse_range(
+        map,
+        "AUTO_MAINTENANCE_DEPLOY_DURATION_SECS",
+        DEFAULT_AUTO_MAINTENANCE_DEPLOY_DURATION_SECS,
+        MIN_AUTO_MAINTENANCE_DEPLOY_DURATION_SECS,
+        MAX_AUTO_MAINTENANCE_DEPLOY_DURATION_SECS,
+    )?);
+    let auto_maintenance_drain_duration = Duration::from_secs(parse_range(
+        map,
+        "AUTO_MAINTENANCE_DRAIN_DURATION_SECS",
+        DEFAULT_AUTO_MAINTENANCE_DRAIN_DURATION_SECS,
+        MIN_AUTO_MAINTENANCE_DRAIN_DURATION_SECS,
+        MAX_AUTO_MAINTENANCE_DRAIN_DURATION_SECS,
+    )?);
+    let script_scheduler_tick = Duration::from_secs(parse_range(
+        map,
+        "SCRIPT_SCHEDULER_TICK_SECS",
+        DEFAULT_SCRIPT_SCHEDULER_TICK_SECS,
+        MIN_SCRIPT_SCHEDULER_TICK_SECS,
+        MAX_SCRIPT_SCHEDULER_TICK_SECS,
+    )?);
 
     Ok(AppConfig {
         log_filter: parse_non_empty_default(map, "RUST_LOG", DEFAULT_LOG_FILTER),
@@ -503,6 +552,10 @@ fn parse_all(map: &mut HashMap<String, String>) -> anyhow::Result<AppConfig> {
         ha,
         public_control_plane_url,
         telegram_api_base_url: parse_telegram_api_base_url(map.remove("TELEGRAM_API_BASE_URL"))?,
+        pagerduty_events_api_url,
+        auto_maintenance_deploy_duration,
+        auto_maintenance_drain_duration,
+        script_scheduler_tick,
         jwt_and_totp: auth::parse_jwt_totp(map)?,
         auth_rate_limit: auth::parse_rate_limit(map)?,
         bootstrap: ops::parse_bootstrap(map)?,
@@ -646,6 +699,43 @@ fn parse_telegram_api_base_url(raw: Option<String>) -> anyhow::Result<String> {
         "TELEGRAM_API_BASE_URL must use https:// with a valid host"
     );
     ensure_clean_base_url(&parsed, &trimmed, "TELEGRAM_API_BASE_URL")?;
+    Ok(trimmed.trim_end_matches('/').to_owned())
+}
+
+#[cfg(any(test, not(feature = "test-support")))]
+fn parse_pagerduty_events_api_url_strict(
+    trimmed: &str,
+    allow_private_webhook_cidrs: &[IpCidr],
+) -> anyhow::Result<Url> {
+    let validated = common::ssrf::validate_https_url_with_allowed_private(
+        trimmed,
+        None,
+        allow_private_webhook_cidrs,
+    )
+    .map_err(|err| anyhow::anyhow!("PAGERDUTY_EVENTS_API_URL rejected: {err}"))?;
+    ensure_clean_base_url(&validated.url, trimmed, "PAGERDUTY_EVENTS_API_URL")?;
+    Ok(validated.url)
+}
+
+fn parse_pagerduty_events_api_url(
+    raw: Option<String>,
+    allow_private_webhook_cidrs: &[IpCidr],
+) -> anyhow::Result<String> {
+    let Some(trimmed) = parse_optional_trimmed(raw) else {
+        return Ok(DEFAULT_PAGERDUTY_EVENTS_API_URL.to_owned());
+    };
+    #[cfg(not(feature = "test-support"))]
+    let _validated = parse_pagerduty_events_api_url_strict(&trimmed, allow_private_webhook_cidrs)?;
+    #[cfg(feature = "test-support")]
+    {
+        let validated = common::ssrf::validate_url_allowing_http_loopback_for_test(
+            &trimmed,
+            None,
+            allow_private_webhook_cidrs,
+        )
+        .map_err(|err| anyhow::anyhow!("PAGERDUTY_EVENTS_API_URL rejected: {err}"))?;
+        ensure_clean_base_url(&validated.url, &trimmed, "PAGERDUTY_EVENTS_API_URL")?;
+    }
     Ok(trimmed.trim_end_matches('/').to_owned())
 }
 
@@ -1301,5 +1391,113 @@ mod tests {
             .is_err()
         );
         assert!(AppConfig::from_vars(with_override("LOG_FORMAT", "yaml")).is_err());
+    }
+
+    #[test]
+    fn stage9_tier2_config_enforces_defaults_overrides_and_bounds() {
+        let def = AppConfig::from_vars(valid_env()).unwrap();
+        assert_eq!(
+            def.pagerduty_events_api_url,
+            "https://events.pagerduty.com/v2/enqueue"
+        );
+        assert_eq!(
+            def.auto_maintenance_deploy_duration,
+            Duration::from_secs(900)
+        );
+        assert_eq!(
+            def.auto_maintenance_drain_duration,
+            Duration::from_secs(3_600)
+        );
+        assert_eq!(def.script_scheduler_tick, Duration::from_secs(15));
+
+        let mut custom = valid_env();
+        custom.push((
+            "PAGERDUTY_EVENTS_API_URL",
+            "https://events.eu.pagerduty.com/v2/enqueue/",
+        ));
+        custom.push(("AUTO_MAINTENANCE_DEPLOY_DURATION_SECS", "1200"));
+        custom.push(("AUTO_MAINTENANCE_DRAIN_DURATION_SECS", "7200"));
+        custom.push(("SCRIPT_SCHEDULER_TICK_SECS", "30"));
+        let parsed = AppConfig::from_vars(custom).unwrap();
+        assert_eq!(
+            parsed.pagerduty_events_api_url,
+            "https://events.eu.pagerduty.com/v2/enqueue"
+        );
+        assert_eq!(
+            parsed.auto_maintenance_deploy_duration,
+            Duration::from_secs(1_200)
+        );
+        assert_eq!(
+            parsed.auto_maintenance_drain_duration,
+            Duration::from_secs(7_200)
+        );
+        assert_eq!(parsed.script_scheduler_tick, Duration::from_secs(30));
+
+        for (k, v) in [
+            ("AUTO_MAINTENANCE_DEPLOY_DURATION_SECS", "59"),
+            ("AUTO_MAINTENANCE_DEPLOY_DURATION_SECS", "3601"),
+            ("AUTO_MAINTENANCE_DRAIN_DURATION_SECS", "299"),
+            ("AUTO_MAINTENANCE_DRAIN_DURATION_SECS", "14401"),
+            ("SCRIPT_SCHEDULER_TICK_SECS", "4"),
+            ("SCRIPT_SCHEDULER_TICK_SECS", "301"),
+            ("PAGERDUTY_EVENTS_API_URL", "ftp://events.pagerduty.com/v2"),
+            (
+                "PAGERDUTY_EVENTS_API_URL",
+                "http://events.pagerduty.com/v2/enqueue",
+            ),
+            (
+                "PAGERDUTY_EVENTS_API_URL",
+                "https://169.254.169.254/v2/enqueue",
+            ),
+            ("PAGERDUTY_EVENTS_API_URL", "https://10.20.0.5/v2/enqueue"),
+            (
+                "PAGERDUTY_EVENTS_API_URL",
+                "https://events.pagerduty.com/v2/enqueue?x=1",
+            ),
+            (
+                "PAGERDUTY_EVENTS_API_URL",
+                "https://events.pagerduty.com/v2/enqueue#frag",
+            ),
+        ] {
+            assert!(
+                AppConfig::from_vars(with_override(k, v)).is_err(),
+                "{k}={v} must be rejected"
+            );
+        }
+
+        // Strict production SSRF validator MUST reject localhost/loopback URLs.
+        assert!(
+            parse_pagerduty_events_api_url_strict("https://localhost/v2/enqueue", &[]).is_err()
+        );
+        #[cfg(not(feature = "test-support"))]
+        assert!(
+            AppConfig::from_vars(with_override(
+                "PAGERDUTY_EVENTS_API_URL",
+                "https://localhost/v2/enqueue"
+            ))
+            .is_err()
+        );
+
+        // Private CIDR override allows operator-allowlisted private PagerDuty proxy.
+        let mut private_ok = valid_env();
+        private_ok.push(("ALLOW_PRIVATE_WEBHOOK_CIDRS", "10.20.0.0/16"));
+        private_ok.push(("PAGERDUTY_EVENTS_API_URL", "https://10.20.0.5/v2/enqueue"));
+        assert_eq!(
+            AppConfig::from_vars(private_ok)
+                .unwrap()
+                .pagerduty_events_api_url,
+            "https://10.20.0.5/v2/enqueue"
+        );
+
+        let userinfo_url = format!(
+            "{}://{}:{}@events.pagerduty.com/v2/enqueue",
+            "https", "pduser", "synthetic_cred"
+        );
+        let mut bad_userinfo: Vec<(String, String)> = valid_env()
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect();
+        bad_userinfo.push(("PAGERDUTY_EVENTS_API_URL".to_owned(), userinfo_url));
+        assert!(AppConfig::from_vars(bad_userinfo).is_err());
     }
 }

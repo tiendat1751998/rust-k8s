@@ -19,6 +19,10 @@ use crate::docker_stacks::{
 };
 use crate::error::{DomainError, ErrorCode};
 use crate::git_deploy::{GitDeployOutcome, GitDeployTeardownResult, GitManifestFetchedResult};
+use crate::host_diagnostics::{
+    ApplySysctlDropInResponse, DiskUsageResponse, HostSshPostureReport, InspectSysctlResponse,
+    NetProbeResult, TcpSocketSummary,
+};
 use crate::host_files::{HostDirListing, HostFileChunk, HostFileWriteResult, HostFileWriteStaged};
 use crate::host_files_ext::{
     ChmodHostPathResult, CopyHostPathResult, HostArchiveExtractedResult, HostArchiveResult,
@@ -31,6 +35,10 @@ use crate::k8s_rescue::{K8sNodeHealthSnapshot, K8sNodeRemediationResult};
 use crate::log_archive::{LogArchiveManifestFrame, LogSourceInfoDto};
 use crate::pg_ha::{PgReplicationSnapshot, PromotePgStandbyResult};
 use crate::script_runner::HostScriptOutcome;
+use crate::swarm_ops::{
+    MAX_SWARM_OPS_RESPONSE_FRAME_BYTES, MAX_SWARM_WARNING_LEN, MAX_SWARM_WARNINGS,
+    ResolvedDockerVolumeMount, SwarmNodeAvailability, SwarmTaskSummary, validate_swarm_tasks,
+};
 use crate::sysops::{
     FirewallRuleMutated, HostFirewallSnapshot, HostNginxLogsResult, HostNginxSnapshot,
     HostNginxTrafficSnapshot, HostNginxVhostApplied, HostNginxVhostContent, HostNginxVhostDeleted,
@@ -42,7 +50,7 @@ use crate::systemd_units::SystemdUnitsSnapshot;
 use super::dtos::{
     BackupManifestInfo, DockerContainerInspect, DockerContainerSummary, HostDiskInfo,
     HostInspectInfo, HostProcessInfo, LogBatchItem, LogHistogramBucket, SwarmNodeSummary,
-    SwarmServiceInspect, SwarmServiceSummary,
+    SwarmServiceInspect, SwarmServiceSummary, valid_docker_ident,
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -201,6 +209,25 @@ pub enum AgentResponse {
     DbLocksResult(Box<DbLocksResult>),
     HostNginxTraffic(Box<HostNginxTrafficSnapshot>),
     HostNginxLogs(Box<HostNginxLogsResult>),
+    NodeNetProbeResult(NetProbeResult),
+    TcpSocketSummary(TcpSocketSummary),
+    SysctlInspection(InspectSysctlResponse),
+    SysctlDropInApplied(ApplySysctlDropInResponse),
+    HostSshPosture(Box<HostSshPostureReport>),
+    DiskUsageReport(DiskUsageResponse),
+    SwarmNodeAvailabilityUpdated {
+        target_node: String,
+        availability: SwarmNodeAvailability,
+    },
+    SwarmTasks {
+        tasks: Vec<SwarmTaskSummary>,
+    },
+    SwarmServiceUpdated {
+        service_id: String,
+        #[serde(default)]
+        warnings: Vec<String>,
+    },
+    DockerVolumeMountResolved(ResolvedDockerVolumeMount),
     Error {
         code: ErrorCode,
         message: String,
@@ -274,6 +301,58 @@ pub(super) fn validate_rpc_response(resp: &AgentResponse) -> Result<(), DomainEr
         AgentResponse::DbLocksResult(res) => res.validate(),
         AgentResponse::HostNginxTraffic(snap) => snap.validate(),
         AgentResponse::HostNginxLogs(res) => res.validate(),
+        AgentResponse::NodeNetProbeResult(res) => res.validate(),
+        AgentResponse::TcpSocketSummary(sum) => sum.validate(),
+        AgentResponse::SysctlInspection(res) => res.validate(),
+        AgentResponse::SysctlDropInApplied(res) => res.validate(),
+        AgentResponse::HostSshPosture(rep) => rep.validate(),
+        AgentResponse::DiskUsageReport(rep) => rep.validate(),
+        AgentResponse::SwarmNodeAvailabilityUpdated { target_node, .. } => {
+            if !valid_docker_ident(target_node) {
+                return Err(DomainError::InvalidInput(
+                    "invalid swarm target_node".to_owned(),
+                ));
+            }
+            Ok(())
+        }
+        AgentResponse::SwarmTasks { tasks } => validate_swarm_tasks(tasks),
+        AgentResponse::SwarmServiceUpdated {
+            service_id,
+            warnings,
+        } => {
+            if !valid_docker_ident(service_id) {
+                return Err(DomainError::InvalidInput(
+                    "invalid swarm service_id".to_owned(),
+                ));
+            }
+            if warnings.len() > MAX_SWARM_WARNINGS {
+                return Err(DomainError::InvalidInput(format!(
+                    "swarm warnings count {} exceeds maximum {MAX_SWARM_WARNINGS}",
+                    warnings.len()
+                )));
+            }
+            for warning in warnings {
+                if warning.len() > MAX_SWARM_WARNING_LEN
+                    || warning.contains('\0')
+                    || warning.chars().any(char::is_control)
+                {
+                    return Err(DomainError::InvalidInput(format!(
+                        "swarm warning must be <= {MAX_SWARM_WARNING_LEN} printable bytes without NUL"
+                    )));
+                }
+            }
+            let encoded_len = serde_json::to_vec(resp)
+                .map_err(|err| DomainError::InvalidFrame(err.to_string()))?
+                .len();
+            if encoded_len > MAX_SWARM_OPS_RESPONSE_FRAME_BYTES {
+                return Err(DomainError::FrameTooLarge {
+                    size: encoded_len,
+                    max: MAX_SWARM_OPS_RESPONSE_FRAME_BYTES,
+                });
+            }
+            Ok(())
+        }
+        AgentResponse::DockerVolumeMountResolved(res) => res.validate(),
         _ => Ok(()),
     }
 }

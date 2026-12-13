@@ -1,10 +1,11 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-//! Stage 7/8 Permanent Security Gate — PG16 48-Table Auto-RLS Invariant Suite & Red-Team Regressions.
+//! Stage 7/8/9 Permanent Security Gate — PG16 49-Table Auto-RLS Invariant Suite & Red-Team Regressions.
 //!
 //! Zero internal mocks, zero silent `DATABASE_URL` skips, zero raw secret literals:
-//! 1. Verifies exact 48 logical public tables = 39 `ENABLE+FORCE` RLS tenant tables (with active
-//!    non-permissive policies) + 9 allowlisted global tables, and `app_user` `NOBYPASSRLS`/`NOSUPERUSER`.
+//! 1. Verifies exact 49 logical public tables = 40 `ENABLE+FORCE` RLS tenant tables (with active
+//!    non-permissive policies, including `alert_maintenance_windows`) + 9 allowlisted global tables,
+//!    and `app_user` `NOBYPASSRLS`/`NOSUPERUSER`.
 //! 2. Verifies systemic `MemberRbacScope` (`allowed_cluster_ids`) `403` enforcement across all 5
 //!    per-node endpoint families (Host PTY, Script Runner, Host File Manager, Linux SysOps, K8s Rescue/Journal).
 //! 3. Verifies Stage 6 DB Workbench 4-Eyes target-substitution rejection (`staging` approval CANNOT
@@ -62,7 +63,7 @@ const EXPECTED_GLOBAL_NON_RLS_TABLES: &[&str] = &[
 ];
 
 // =============================================================================
-// 1. Live PG16 43-Table Auto-RLS & `app_user` `NOBYPASSRLS` Catalog Gate
+// 1. Live PG16 49-Table Auto-RLS & `app_user` `NOBYPASSRLS` Catalog Gate
 // =============================================================================
 
 #[tokio::test]
@@ -132,8 +133,8 @@ async fn stage7_pg16_43_table_auto_rls_and_app_user_invariants() {
 
     assert_eq!(
         table_rows.len(),
-        48,
-        "expected exactly 48 logical public tables (39 FORCE-RLS tenant + 9 global); found {}: {:?}",
+        49,
+        "expected exactly 49 logical public tables (40 FORCE-RLS tenant + 9 global); found {}: {:?}",
         table_rows.len(),
         table_rows
             .iter()
@@ -147,9 +148,15 @@ async fn stage7_pg16_43_table_auto_rls_and_app_user_invariants() {
     );
     assert_eq!(
         tenant_tables.len(),
-        39,
-        "expected exactly 39 tenant tables with ENABLE+FORCE RLS, found {}: {tenant_tables:?}",
+        40,
+        "expected exactly 40 tenant tables with ENABLE+FORCE RLS, found {}: {tenant_tables:?}",
         tenant_tables.len()
+    );
+    assert!(
+        tenant_tables
+            .iter()
+            .any(|t| t == "alert_maintenance_windows"),
+        "alert_maintenance_windows MUST be in the 40 FORCE-RLS tenant tables"
     );
     assert!(
         rls_violations.is_empty(),
@@ -1240,6 +1247,124 @@ async fn stage7_p1_privileged_ports_and_composite_container_id_hardening_pg16() 
             Ok(())
         },
         || teardown_lifo(mig.clone(), vec![ws], vec![admin1, admin2, oper]),
+    )
+    .await;
+}
+
+// =============================================================================
+// 5. Stage 9 `alert_maintenance_windows` FORCE-RLS Isolation & CHECK Invariants
+// =============================================================================
+
+#[tokio::test]
+async fn stage9_alert_maintenance_windows_rls_and_check_invariants_pg16() {
+    let (mig, app) = live_pg_pools_with_partitions().await;
+    let ws_a = WorkspaceId::new_v4();
+    let ws_b = WorkspaceId::new_v4();
+    let user_a = UserId::new_v4();
+    let user_b = UserId::new_v4();
+
+    run_with_lifo_cleanup(
+        || async {
+            setup_ws_and_user(&mig, ws_a, user_a, &format!("s9ma_{ws_a}@test.local"), "admin")
+                .await?;
+            setup_ws_and_user(&mig, ws_b, user_b, &format!("s9mb_{ws_b}@test.local"), "admin")
+                .await?;
+
+            // Class 1: Valid manual workspace-scoped maintenance window succeeds under app_user RLS
+            let win_id = Uuid::new_v4();
+            {
+                let mut tx = begin_workspace_tx(&app, ws_a)
+                    .await
+                    .map_err(|e| format!("begin tx ws_a: {e}"))?;
+                sqlx::query(
+                    "INSERT INTO alert_maintenance_windows \
+                     (id, workspace_id, name, scope_kind, scope_target_id, reason, source_kind, \
+                      starts_at, ends_at, created_by) \
+                     VALUES ($1, $2, 'Nightly DB patch', 'workspace', NULL, 'planned', 'manual', \
+                             NOW(), NOW() + INTERVAL '30 minutes', $3)",
+                )
+                .bind(win_id)
+                .bind(ws_a.as_uuid())
+                .bind(user_a.as_uuid())
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| format!("insert valid maintenance window: {e}"))?;
+                tx.commit().await.map_err(|e| format!("commit ws_a: {e}"))?;
+            }
+
+            // Class 2a: Cross-tenant SELECT under ws_b MUST see 0 rows and cross-tenant INSERT MUST fail RLS WITH CHECK
+            {
+                let mut tx_b = begin_workspace_tx(&app, ws_b)
+                    .await
+                    .map_err(|e| format!("begin tx ws_b: {e}"))?;
+                let visible: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM alert_maintenance_windows WHERE id = $1",
+                )
+                .bind(win_id)
+                .fetch_one(&mut *tx_b)
+                .await
+                .map_err(|e| format!("select cross-tenant: {e}"))?;
+                assert_eq!(visible, 0, "ws_b MUST NOT read ws_a maintenance window");
+
+                let cross_insert = sqlx::query(
+                    "INSERT INTO alert_maintenance_windows \
+                     (workspace_id, name, scope_kind, scope_target_id, source_kind, starts_at, ends_at) \
+                     VALUES ($1, 'Forged cross-tenant', 'workspace', NULL, 'manual', NOW(), NOW() + INTERVAL '10 minutes')",
+                )
+                .bind(ws_a.as_uuid())
+                .execute(&mut *tx_b)
+                .await;
+                assert!(
+                    cross_insert.is_err(),
+                    "ws_b tx inserting ws_a maintenance window MUST fail FORCE-RLS WITH CHECK"
+                );
+                let _ = tx_b.rollback().await;
+            }
+
+            // Class 2b: DB CHECK constraints fail closed (ends_at <= starts_at, workspace+target_id, scheduled without cron)
+            for (label, sql) in [
+                (
+                    "ends_at <= starts_at",
+                    "INSERT INTO alert_maintenance_windows \
+                     (workspace_id, name, scope_kind, scope_target_id, source_kind, starts_at, ends_at) \
+                     VALUES ($1, 'bad bounds', 'workspace', NULL, 'manual', NOW(), NOW())",
+                ),
+                (
+                    "workspace scope with non-null target_id",
+                    "INSERT INTO alert_maintenance_windows \
+                     (workspace_id, name, scope_kind, scope_target_id, source_kind, starts_at, ends_at) \
+                     VALUES ($1, 'bad scope', 'workspace', gen_random_uuid(), 'manual', NOW(), NOW() + INTERVAL '5 minutes')",
+                ),
+                (
+                    "node scope with null target_id",
+                    "INSERT INTO alert_maintenance_windows \
+                     (workspace_id, name, scope_kind, scope_target_id, source_kind, starts_at, ends_at) \
+                     VALUES ($1, 'missing target', 'node', NULL, 'manual', NOW(), NOW() + INTERVAL '5 minutes')",
+                ),
+                (
+                    "scheduled source without cron_expr/duration_secs",
+                    "INSERT INTO alert_maintenance_windows \
+                     (workspace_id, name, scope_kind, scope_target_id, source_kind, starts_at, ends_at) \
+                     VALUES ($1, 'bad sched', 'workspace', NULL, 'scheduled', NOW(), NOW() + INTERVAL '5 minutes')",
+                ),
+            ] {
+                let mut tx_bad = begin_workspace_tx(&app, ws_a)
+                    .await
+                    .map_err(|e| format!("begin tx check {label}: {e}"))?;
+                let res = sqlx::query(sql)
+                    .bind(ws_a.as_uuid())
+                    .execute(&mut *tx_bad)
+                    .await;
+                let _ = tx_bad.rollback().await;
+                assert!(
+                    res.is_err(),
+                    "CHECK constraint '{label}' MUST reject invalid alert_maintenance_windows row"
+                );
+            }
+
+            Ok(())
+        },
+        || teardown_lifo(mig.clone(), vec![ws_a, ws_b], vec![user_a, user_b]),
     )
     .await;
 }

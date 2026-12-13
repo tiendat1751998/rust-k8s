@@ -335,6 +335,11 @@ pub(crate) fn dispatch_streaming_command(
                 },
             )
         }
+        AgentCommand::StreamSwarmServiceLogs { .. } => AgentResponse::Error {
+            code: ErrorCode::UnprocessableEntity,
+            message: "swarm service log streaming pending Stage 9 Wave 9.2 implementation"
+                .to_owned(),
+        },
         _ => AgentResponse::Error {
             code: ErrorCode::InternalError,
             message: "non-streaming command routed to streaming dispatcher".to_owned(),

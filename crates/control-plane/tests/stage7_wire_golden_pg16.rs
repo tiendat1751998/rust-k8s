@@ -1,8 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-//! Stage 7 Permanent Contract Gate — 12 Canonical 4-Eyes/Step-Up Wire Golden Vectors + PG16 Round-Trip.
+//! Stage 7/8/9 Permanent Contract Gate — 17 Canonical 4-Eyes/Step-Up Wire Golden Vectors + PG16 Round-Trip.
 //!
-//! Locks 1:1 FE<->BE JSON canonicalization and SHA-256 parity across all 12 high-risk mutations,
+//! Locks 1:1 FE<->BE JSON canonicalization and SHA-256 parity across all 17 high-risk mutations,
 //! verified strictly against real Rust `canonical_payload_sha256` and live PG16 `change_requests`
 //! (create -> peer approve -> single-use atomic consume + cross-workspace + 1-byte tamper + dual-task
 //! concurrent consume race proving strictly 1 winner).
@@ -16,17 +16,21 @@ use std::path::PathBuf;
 
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use common::{
-    ClusterId, ContainerPortBinding, DbAccessMode, DbEngine, DbTargetSpec, DbTlsMode,
-    DockerPortProtocol, DockerRestartPolicy, FirewallDirection, FirewallProtocol,
-    FirewallRuleAction, NodeId, RedisMutateAction, RedisStreamMutationField, UserId, WorkspaceId,
-    sha256_hex,
+    BackupDestKind, BackupDriver, ClusterId, ContainerPortBinding, DbAccessMode, DbEngine,
+    DbTargetSpec, DbTlsMode, DockerPortProtocol, DockerRestartPolicy, FirewallDirection,
+    FirewallProtocol, FirewallRuleAction, NodeId, RedisMutateAction, RedisStreamMutationField,
+    SwarmNodeAvailability, SysctlKeyValue, UserId, WorkspaceId, sha256_hex,
 };
 use control_plane::approvals::{
-    ACTION_DOCKER_CONTAINER_BIND_MOUNT, ACTION_DOCKER_CONTAINER_REMOVE, ACTION_HELM_INSTALL,
-    ACTION_HOST_FILE_MUTATE, ACTION_HOST_FIREWALL_MUTATE, ACTION_HOST_NGINX_MUTATE,
+    ACTION_BACKUP_ETCD_POLICY_MUTATE, ACTION_DOCKER_CONTAINER_BIND_MOUNT,
+    ACTION_DOCKER_CONTAINER_REMOVE, ACTION_HELM_INSTALL, ACTION_HOST_FILE_MUTATE,
+    ACTION_HOST_FIREWALL_MUTATE, ACTION_HOST_NGINX_MUTATE, ACTION_HOST_SYSCTL_WRITE,
     ACTION_K8S_KUBE_SYSTEM_MUTATE, ACTION_K8S_SECRET_MUTATE, ACTION_PG_PROMOTE,
-    ACTION_REDIS_MUTATE, X_APPROVAL_REQUEST_ID_HEADER, canonical_payload_sha256,
-    consume_mandatory_four_eyes_defer_audit_in_tx,
+    ACTION_REDIS_MUTATE, ACTION_SCRIPT_SCHEDULE_MUTATE, ACTION_SWARM_NODE_AVAILABILITY,
+    X_APPROVAL_REQUEST_ID_HEADER, build_backup_policy_etcd_upsert_approval_payload,
+    build_host_sysctl_apply_approval_payload, build_k8s_secret_create_approval_payload,
+    build_script_schedule_mutate_approval_payload, build_swarm_node_availability_approval_payload,
+    canonical_payload_sha256, consume_mandatory_four_eyes_defer_audit_in_tx,
 };
 use control_plane::auth::rbac::X_WORKSPACE_ID_HEADER;
 use control_plane::build_router;
@@ -59,6 +63,7 @@ const NODE_ID_2: &str = "11111111-1111-4111-8111-111111111102";
 const CLUSTER_ID_1: &str = "22222222-2222-4222-8222-222222222201";
 const PG_CLUSTER_ID: &str = "33333333-3333-4333-8333-333333333301";
 const REGISTRY_ID_1: &str = "44444444-4444-4444-8444-444444444401";
+const TEMPLATE_ID_1: &str = "55555555-5555-4555-8555-555555555501";
 
 fn fixture_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -102,6 +107,7 @@ fn build_canonical_golden_fixture() -> Value {
     let cluster_1: ClusterId = CLUSTER_ID_1.parse().unwrap();
     let pg_cluster_id: Uuid = PG_CLUSTER_ID.parse().unwrap();
     let registry_id: Uuid = REGISTRY_ID_1.parse().unwrap();
+    let template_id: Uuid = TEMPLATE_ID_1.parse().unwrap();
 
     // v01: PG HA Promote with explicit null pg_data_dir
     let v01 = build_vector(
@@ -550,6 +556,154 @@ fn build_canonical_golden_fixture() -> Value {
         v12_payload,
     );
 
+    // v13: Host Sysctl Drop-In Apply (entries canonically sorted ascending by key)
+    let sysctl_inputs = vec![
+        SysctlKeyValue {
+            key: "vm.swappiness".to_owned(),
+            value: "10".to_owned(),
+        },
+        SysctlKeyValue {
+            key: "net.core.somaxconn".to_owned(),
+            value: "4096".to_owned(),
+        },
+    ];
+    let v13_payload = build_host_sysctl_apply_approval_payload(node_1, &sysctl_inputs, true);
+    let v13 = build_vector(
+        "v13_host_sysctl_apply",
+        "stage9",
+        ACTION_HOST_SYSCTL_WRITE,
+        &node_1.to_string(),
+        "crates/control-plane/src/approvals/stage9_payloads.rs::build_host_sysctl_apply_approval_payload",
+        "buildHostSysctlApplyApprovalPayload",
+        json!({
+            "node_id": node_1,
+            "entries": &sysctl_inputs,
+            "persist": true,
+        }),
+        v13_payload,
+    );
+
+    // v14: Swarm Node Availability Drain
+    let v14_payload = build_swarm_node_availability_approval_payload(
+        node_1,
+        "swarm-worker-02",
+        SwarmNodeAvailability::Drain,
+    );
+    let v14 = build_vector(
+        "v14_swarm_node_availability_drain",
+        "stage9",
+        ACTION_SWARM_NODE_AVAILABILITY,
+        &format!("{node_1}:swarm-worker-02"),
+        "crates/control-plane/src/approvals/stage9_payloads.rs::build_swarm_node_availability_approval_payload",
+        "buildSwarmNodeAvailabilityApprovalPayload",
+        json!({
+            "node_id": node_1,
+            "target_node": "swarm-worker-02",
+            "availability": SwarmNodeAvailability::Drain,
+        }),
+        v14_payload,
+    );
+
+    // v15: Scheduled Script Enable (target_node_ids sorted ascending + script_sha256 hex)
+    let script_body = "#!/bin/sh\nset -e\ndf -h /var/lib/docker\n";
+    let script_sha = sha256_hex(script_body.as_bytes());
+    let v15_payload = build_script_schedule_mutate_approval_payload(
+        template_id,
+        true,
+        Some("15 3 * * *"),
+        &[node_2, node_1],
+        &script_sha,
+    );
+    let v15 = build_vector(
+        "v15_script_schedule_enable",
+        "stage9",
+        ACTION_SCRIPT_SCHEDULE_MUTATE,
+        &template_id.to_string(),
+        "crates/control-plane/src/approvals/stage9_payloads.rs::build_script_schedule_mutate_approval_payload",
+        "buildScriptScheduleMutateApprovalPayload",
+        json!({
+            "template_id": template_id,
+            "cron_enabled": true,
+            "cron_expr": "15 3 * * *",
+            "target_node_ids": [node_2, node_1],
+            "script_sha256": &script_sha,
+        }),
+        v15_payload,
+    );
+
+    // v16: K8s Secret Create TLS (`mode: "create"`, synthetic non-secret fixtures only)
+    let mut tls_entries = BTreeMap::new();
+    tls_entries.insert(
+        "tls.crt".to_owned(),
+        Zeroizing::new(b"synthetic-tls-cert-placeholder-v1".to_vec()),
+    );
+    tls_entries.insert(
+        "tls.key".to_owned(),
+        Zeroizing::new(b"synthetic-tls-key-placeholder-v1".to_vec()),
+    );
+    let v16_payload = build_k8s_secret_create_approval_payload(
+        cluster_1,
+        "app-prod",
+        "edge-tls",
+        "kubernetes.io/tls",
+        &tls_entries,
+    );
+    let v16 = build_vector(
+        "v16_k8s_secret_create_tls",
+        "stage9",
+        ACTION_K8S_SECRET_MUTATE,
+        &format!("{cluster_1}:app-prod:edge-tls"),
+        "crates/control-plane/src/approvals/stage9_payloads.rs::build_k8s_secret_create_approval_payload",
+        "buildK8sSecretCreateApprovalPayload",
+        json!({
+            "clusterId": cluster_1,
+            "namespace": "app-prod",
+            "name": "edge-tls",
+            "secretType": "kubernetes.io/tls",
+            "mode": "create",
+            "entries": [
+                { "key": "tls.crt", "encoding": "utf8", "value": "synthetic-tls-cert-placeholder-v1" },
+                { "key": "tls.key", "encoding": "utf8", "value": "synthetic-tls-key-placeholder-v1" },
+            ],
+        }),
+        v16_payload,
+    );
+
+    // v17: Backup Policy Etcd Upsert (driver=etcd, dest_kind=s3_standard, x25519_public_key bound, explicit null policy_id)
+    let etcd_x25519_pub = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+    let v17_payload = build_backup_policy_etcd_upsert_approval_payload(
+        node_1,
+        None,
+        "etcd-daily",
+        "https://127.0.0.1:2379",
+        "env:ETCD_SNAPSHOT_ENV",
+        etcd_x25519_pub,
+        BackupDestKind::S3Standard,
+        "s3://ops-backups/etcd-prod",
+        "0 2 * * *",
+    );
+    let v17 = build_vector(
+        "v17_backup_policy_etcd_upsert",
+        "stage9",
+        ACTION_BACKUP_ETCD_POLICY_MUTATE,
+        &node_1.to_string(),
+        "crates/control-plane/src/approvals/stage9_payloads.rs::build_backup_policy_etcd_upsert_approval_payload",
+        "buildBackupPolicyEtcdUpsertApprovalPayload",
+        json!({
+            "node_id": node_1,
+            "policy_id": null,
+            "name": "etcd-daily",
+            "driver": BackupDriver::Etcd,
+            "target_path_or_db": "https://127.0.0.1:2379",
+            "secret_ref": "env:ETCD_SNAPSHOT_ENV",
+            "x25519_public_key": etcd_x25519_pub,
+            "dest_kind": BackupDestKind::S3Standard,
+            "dest_uri": "s3://ops-backups/etcd-prod",
+            "cron_expr": "0 2 * * *",
+        }),
+        v17_payload,
+    );
+
     json!({
         "schema_version": 1,
         "canonicalization_rules": {
@@ -558,7 +712,10 @@ fn build_canonical_golden_fixture() -> Value {
             "null_handling": "preserve_explicit_null_drop_undefined",
             "digest": "sha256_lowercase_hex_64",
         },
-        "vectors": [v01, v02, v03, v04, v05, v06, v07, v08, v09, v10, v11, v12],
+        "vectors": [
+            v01, v02, v03, v04, v05, v06, v07, v08, v09, v10, v11, v12,
+            v13, v14, v15, v16, v17
+        ],
     })
 }
 
@@ -579,7 +736,7 @@ fn stage7_wire_golden_fixture_matches_canonical_rust_digests() {
     let vectors = on_disk["vectors"]
         .as_array()
         .expect("vectors must be an array");
-    assert_eq!(vectors.len(), 12, "expected exactly 12 golden vectors");
+    assert_eq!(vectors.len(), 17, "expected exactly 17 golden vectors");
 
     for vec_entry in vectors {
         let id = vec_entry["id"].as_str().unwrap();
@@ -615,7 +772,7 @@ async fn stage7_wire_golden_pg16_create_approve_consume_tamper_rls_and_concurren
         serde_json::from_str(&fs::read_to_string(&path).expect("golden fixture must exist"))
             .expect("valid golden fixture JSON");
     let vectors = fixture["vectors"].as_array().unwrap();
-    assert_eq!(vectors.len(), 12);
+    assert_eq!(vectors.len(), 17);
 
     let ws_a = WorkspaceId::new_v4();
     let ws_b = WorkspaceId::new_v4();
@@ -653,7 +810,7 @@ async fn stage7_wire_golden_pg16_create_approve_consume_tamper_rls_and_concurren
             let a1_jwt = create_test_session_jwt(&mig, &state, ws_a, admin1).await;
             let a2_jwt = create_test_session_jwt(&mig, &state, ws_a, admin2).await;
 
-            // Class 1: All 12 vectors round-trip through real HTTP create -> approve -> PG16 atomic consume
+            // Class 1: All 17 vectors round-trip through real HTTP create -> approve -> PG16 atomic consume
             for vec_entry in vectors {
                 let id = vec_entry["id"].as_str().unwrap();
                 let action_kind = vec_entry["action_kind"].as_str().unwrap();

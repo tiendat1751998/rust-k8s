@@ -6,6 +6,7 @@ use core::str::FromStr;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::docker_stacks::is_valid_docker_name;
 use crate::error::DomainError;
 use crate::redactor::InStreamRedactor;
 
@@ -28,6 +29,7 @@ pub enum BackupDriver {
     Mysql,
     Mongodb,
     Valkey,
+    Etcd,
 }
 
 impl BackupDriver {
@@ -38,6 +40,7 @@ impl BackupDriver {
             Self::Mysql => "mysql",
             Self::Mongodb => "mongodb",
             Self::Valkey => "valkey",
+            Self::Etcd => "etcd",
         }
     }
 
@@ -48,6 +51,7 @@ impl BackupDriver {
             "mysql" => Ok(Self::Mysql),
             "mongodb" => Ok(Self::Mongodb),
             "valkey" => Ok(Self::Valkey),
+            "etcd" => Ok(Self::Etcd),
             other => Err(DomainError::InvalidInput(format!(
                 "invalid backup driver '{other}'"
             ))),
@@ -182,6 +186,8 @@ pub struct BackupDriverOptions {
     pub strip_definer: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub create_pre_restore_snapshot: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub docker_volume_name: Option<String>,
 }
 
 impl BackupDriverOptions {
@@ -220,6 +226,18 @@ impl BackupDriverOptions {
                 "mysql_gtid_purged_off and strip_definer are only supported for driver 'mysql'"
                     .to_owned(),
             ));
+        }
+        if let Some(ref vol) = self.docker_volume_name {
+            if driver != BackupDriver::VolumeDir {
+                return Err(DomainError::InvalidInput(
+                    "docker_volume_name is only supported for driver 'volume_dir'".to_owned(),
+                ));
+            }
+            if !is_valid_docker_name(vol) {
+                return Err(DomainError::InvalidInput(format!(
+                    "invalid docker_volume_name '{vol}'"
+                )));
+            }
         }
         Ok(())
     }

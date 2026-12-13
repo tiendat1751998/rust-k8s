@@ -11,6 +11,7 @@ pub mod oidc_identity;
 pub mod oidc_jwks;
 pub mod password;
 pub mod policy;
+mod policy_approvals;
 pub mod profile;
 pub mod rate_limit;
 pub mod rbac;

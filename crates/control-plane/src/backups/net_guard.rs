@@ -55,7 +55,7 @@ pub fn validate_contained_artifact_uri(
         ));
     }
     match dest_kind {
-        BackupDestKind::S3Worm => {
+        BackupDestKind::S3Worm | BackupDestKind::S3Standard => {
             let (p_bucket, p_prefix) = parse_strict_s3_uri(dest_uri, false)?;
             let (a_bucket, a_key) = parse_strict_s3_uri(art, true)?;
             if a_bucket != p_bucket {

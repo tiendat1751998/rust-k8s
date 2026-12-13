@@ -202,7 +202,10 @@ pub async fn rollback_run(
     };
     tx1.commit().await?;
 
-    if policy.dest_kind == BackupDestKind::S3Worm && build_s3_auditor_from_config(&state)?.is_none()
+    if matches!(
+        policy.dest_kind,
+        BackupDestKind::S3Worm | BackupDestKind::S3Standard
+    ) && build_s3_auditor_from_config(&state)?.is_none()
     {
         return Err(AppError::new(
             ErrorCode::InternalError,

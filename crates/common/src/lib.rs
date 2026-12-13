@@ -16,6 +16,7 @@ pub mod error;
 pub mod git_deploy;
 pub mod git_hub;
 pub mod governance;
+pub mod host_diagnostics;
 pub mod host_files;
 pub mod host_files_ext;
 pub mod host_telemetry;
@@ -31,6 +32,7 @@ pub mod redactor;
 pub mod s3;
 pub mod script_runner;
 pub mod ssrf;
+pub mod swarm_ops;
 pub mod sysops;
 pub mod systemd_units;
 pub mod tunnel;
@@ -212,6 +214,23 @@ pub use git_hub::{
     validate_repo_full_name_for_kind,
 };
 pub use governance::GovernanceMode;
+pub use host_diagnostics::{
+    ApplySysctlDropInRequest, ApplySysctlDropInResponse, AuthorizedKeySummary, DEFAULT_DU_DEPTH,
+    DEFAULT_DU_TOP_N, DEFAULT_KERNEL_JOURNAL_LINES, DEFAULT_NET_PROBE_TIMEOUT_MS, DiskUsageNode,
+    DiskUsageRequest, DiskUsageResponse, HostSshPostureReport, InspectSysctlRequest,
+    InspectSysctlResponse, KernelPriorityJournalRequest, LoginUserSummary, MANAGED_SYSCTL_FILENAME,
+    MAX_DIAGNOSTICS_RESPONSE_FRAME_BYTES, MAX_DU_DEADLINE_MS, MAX_DU_DEPTH, MAX_DU_ROOT_PATH_LEN,
+    MAX_DU_TOP_N, MAX_DU_TREE_NODES, MAX_DU_VISITED_ENTRIES, MAX_KERNEL_JOURNAL_LINES,
+    MAX_KERNEL_JOURNAL_SINCE_SECS, MAX_NET_PROBE_BODY_SNIPPET_BYTES, MAX_NET_PROBE_RESOLVED_IPS,
+    MAX_NET_PROBE_TARGET_LEN, MAX_NET_PROBE_TIMEOUT_MS, MAX_SSH_AUTHORIZED_KEYS,
+    MAX_SSH_LOGIN_USERS, MAX_SSH_POSTURE_WARNINGS, MAX_SSH_SUDO_NOPASSWD, MAX_SYSCTL_ENTRIES,
+    MAX_SYSCTL_KEY_LEN, MAX_SYSCTL_MUTATION_ENTRIES, MAX_SYSCTL_VALUE_LEN, MAX_TCP_REMOTE_PEERS,
+    MAX_UPTIME_RECENT_SAMPLES, MIN_KERNEL_JOURNAL_SINCE_SECS, MIN_NET_PROBE_TIMEOUT_MS,
+    NET_PROBE_CONCURRENCY, NetProbeHttpMethod, NetProbeKind, NetProbeRequest, NetProbeResult,
+    RemotePeerCount, SudoNopasswdSummary, SysctlEntry, SysctlKeyValue, TcpSocketState,
+    TcpSocketSummary, validate_sysctl_key, validate_sysctl_prefix, validate_sysctl_response_key,
+    validate_sysctl_value,
+};
 pub use host_files::{
     AbortHostFileWriteRequest, AppendHostFileChunkRequest, BeginHostFileWriteRequest,
     CommitHostFileWriteRequest, CreateHostDirRequest, DeleteHostPathRequest, HOST_FILE_CHUNK_BYTES,
@@ -310,6 +329,13 @@ pub use ssrf::{
     validate_https_url_allowing_loopback_for_test,
     validate_resolved_addrs_allowing_loopback_for_test,
     validate_url_allowing_http_loopback_for_test,
+};
+pub use swarm_ops::{
+    DEFAULT_SWARM_SERVICE_LOG_TAIL_LINES, MAX_DOCKER_MOUNTPOINT_LEN,
+    MAX_SWARM_OPS_RESPONSE_FRAME_BYTES, MAX_SWARM_SERVICE_LOG_TAIL_LINES,
+    MAX_SWARM_SERVICE_REPLICAS, MAX_SWARM_TASKS_RETURNED, MAX_SWARM_UPDATE_ENV_VARS,
+    MAX_SWARM_UPDATE_LABELS, MAX_SWARM_WARNING_LEN, MAX_SWARM_WARNINGS, ResolvedDockerVolumeMount,
+    SwarmNodeAvailability, SwarmTaskSummary, UpdateSwarmServiceRequest, validate_swarm_tasks,
 };
 pub use tunnel::{
     AgentCommand, AgentResponse, BackupDestKind, BackupManifestInfo,

@@ -4,6 +4,7 @@ pub mod audit;
 pub mod audit_export;
 pub mod audit_siem;
 pub mod dispatch;
+pub mod effective_policy;
 pub mod gitops;
 pub mod invitations;
 pub mod members;
@@ -30,6 +31,10 @@ pub use dispatch::{
     ChannelKind, ChannelTestOutcome, PLAYBOOK_RPC_TIMEOUT, PlaybookExecutionDto,
     TestChannelRequest, execute_channel_test, execute_playbook_command,
 };
+pub use effective_policy::{
+    EffectiveWorkspacePolicy, RetentionPolicySummary, load_effective_workspace_policy,
+    load_effective_workspace_policy_for_state, load_effective_workspace_policy_in_tx,
+};
 pub use invitations::{
     AcceptInvitationRequest, AcceptInvitationResponse, InviteMemberRequest, InviteMemberResponse,
 };
@@ -48,10 +53,8 @@ pub use schedule_matrix::{
     MAX_SCHEDULE_ITEMS_PER_SOURCE, ScheduleSourceKind,
 };
 pub use settings::{
-    EffectiveWorkspacePolicy, RetentionPolicySummary, UpdateWorkspaceSettingsRequest,
-    WorkspaceSettingsDto, load_effective_workspace_policy,
-    load_effective_workspace_policy_for_state, load_effective_workspace_policy_in_tx,
-    mask_workspace_settings_with_policy, merge_settings_json_with_config,
+    UpdateWorkspaceSettingsRequest, WorkspaceSettingsDto, mask_workspace_settings_with_policy,
+    merge_settings_json_with_config,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use settings::{mask_workspace_settings, merge_settings_json};

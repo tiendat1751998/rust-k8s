@@ -27,6 +27,7 @@ use crate::docker_ops_contracts::{
     serialize_wire_create_container, serialize_wire_recreate_container,
     serialize_wire_stream_compose_stack_action, serialize_wire_stream_docker_pull,
 };
+use crate::docker_ops_wire::serialize_wire_update_swarm_service;
 use crate::docker_stacks::{
     DockerStackSpec, EphemeralRegistryAuth, MAX_CONTAINER_LOG_TAIL_LINES,
     MAX_CONTAINER_STOP_TIMEOUT_SECS, is_reserved_network_name, is_valid_docker_name,
@@ -38,6 +39,7 @@ use crate::git_deploy::{
     serialize_wire_git_fetch_manifest, serialize_wire_stream_git_deploy_build,
 };
 use crate::ids::BackupRunId;
+use crate::swarm_ops::MAX_SWARM_SERVICE_LOG_TAIL_LINES;
 
 use super::commands::AgentCommand;
 use super::dtos::{
@@ -165,6 +167,9 @@ impl serde::Serialize for WireCmd<'_> {
             }
             AgentCommand::DbExplain(req) => serialize_wire_db_explain(req, serializer),
             AgentCommand::DbInspectLocks(req) => serialize_wire_db_inspect_locks(req, serializer),
+            AgentCommand::UpdateSwarmService(req) => {
+                serialize_wire_update_swarm_service(req, serializer)
+            }
             other => other.serialize(serializer),
         }
     }
@@ -556,6 +561,35 @@ pub(super) fn validate_agent_command(cmd: &AgentCommand) -> Result<(), DomainErr
         AgentCommand::DbInspectLocks(r) => return r.validate(),
         AgentCommand::InspectHostNginxTraffic(r) => return r.validate(),
         AgentCommand::QueryHostNginxLogs(r) => return r.validate(),
+        AgentCommand::RunNodeNetProbe(r) => return r.validate(),
+        AgentCommand::ReadKernelAndPriorityJournal(r) => return r.validate(),
+        AgentCommand::InspectSysctl(r) => return r.validate(),
+        AgentCommand::ApplySysctlDropIn(r) => return r.validate(),
+        AgentCommand::AnalyzeDiskUsage(r) => return r.validate(),
+        AgentCommand::SetSwarmNodeAvailability { target_node, .. }
+            if !valid_docker_ident(target_node) =>
+        {
+            "invalid target_node"
+        }
+        AgentCommand::ListSwarmTasks { service_id } if !valid_docker_ident(service_id) => {
+            "invalid service_id"
+        }
+        AgentCommand::UpdateSwarmService(r) => return r.validate(),
+        AgentCommand::StreamSwarmServiceLogs {
+            service_id,
+            tail_lines,
+            follow,
+        } if !valid_docker_ident(service_id)
+            || *tail_lines > MAX_SWARM_SERVICE_LOG_TAIL_LINES
+            || (*tail_lines == 0 && !*follow) =>
+        {
+            "invalid stream_swarm_service_logs params"
+        }
+        AgentCommand::ResolveDockerVolumeMount { volume_name }
+            if !is_valid_docker_name(volume_name) =>
+        {
+            "invalid volume_name"
+        }
         AgentCommand::ShipLogArchives { s3_uri } => {
             crate::s3::parse_s3_uri_parts(s3_uri, false).map_err(bad_in)?;
             return Ok(());

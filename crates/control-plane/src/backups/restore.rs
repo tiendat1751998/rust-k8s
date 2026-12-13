@@ -221,7 +221,10 @@ pub async fn restore_run(
     };
     tx1.commit().await?;
 
-    if policy.dest_kind == BackupDestKind::S3Worm && build_s3_auditor_from_config(&state)?.is_none()
+    if matches!(
+        policy.dest_kind,
+        BackupDestKind::S3Worm | BackupDestKind::S3Standard
+    ) && build_s3_auditor_from_config(&state)?.is_none()
     {
         return Err(AppError::new(
             ErrorCode::InternalError,
@@ -555,7 +558,7 @@ async fn execute_restore_job(state: &AppState, spec: RestoreJobSpec) -> Result<(
         .unwrap_or(1_800)
         .clamp(300, 3_600);
     let presigned_get_url = match policy.dest_kind {
-        BackupDestKind::S3Worm => {
+        BackupDestKind::S3Worm | BackupDestKind::S3Standard => {
             let Some(auditor) = build_s3_auditor_from_config(state)? else {
                 let msg = "S3 auditor credentials not configured on control-plane";
                 record_restore_failure_logged(

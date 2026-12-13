@@ -238,7 +238,7 @@ pub(crate) async fn execute_verify_run_with_mode(
     let auditor_bg = s3_auditor.cloned();
     tokio::spawn(async move {
         let verify_res = match dest_kind {
-            BackupDestKind::S3Worm => {
+            BackupDestKind::S3Worm | BackupDestKind::S3Standard => {
                 if let Some(ref client) = auditor_bg {
                     verify_s3_artifact_with_client(
                         client,

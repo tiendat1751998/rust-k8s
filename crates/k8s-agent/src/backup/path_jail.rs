@@ -436,11 +436,11 @@ pub(crate) async fn stream_source_artifact(
             .map_err(|e| BackupExecError::Process(format!("local_nfs reader failed: {e}")))??;
             Ok(())
         }
-        BackupDestKind::S3Worm => {
+        BackupDestKind::S3Worm | BackupDestKind::S3Standard => {
             let _ = ParsedS3Uri::parse(artifact_uri)?;
             let signed_url = presigned_get_url.ok_or_else(|| {
                 BackupExecError::InvalidInput(
-                    "s3_worm restore requires control-plane presigned_get_url".to_owned(),
+                    "S3 restore requires control-plane presigned_get_url".to_owned(),
                 )
             })?;
             let limiter = super::storage_guard::SharedBwLimiter::new(bwlimit_kbps)?;

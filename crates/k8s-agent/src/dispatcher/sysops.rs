@@ -3,7 +3,7 @@
 #[cfg(any(test, feature = "test-support"))]
 use std::path::PathBuf;
 
-use common::{AgentCommand, TunnelFrame};
+use common::{AgentCommand, AgentResponse, ErrorCode, TunnelFrame};
 use tokio::sync::mpsc;
 
 use crate::baseline;
@@ -219,6 +219,17 @@ impl AgentDispatcher {
                 self.sysops.inspect_nginx_traffic(req).await
             }
             AgentCommand::QueryHostNginxLogs(req) => self.sysops.query_nginx_logs(req).await,
+            AgentCommand::RunNodeNetProbe(_)
+            | AgentCommand::InspectTcpSocketSummary
+            | AgentCommand::ReadKernelAndPriorityJournal(_)
+            | AgentCommand::InspectSysctl(_)
+            | AgentCommand::ApplySysctlDropIn(_)
+            | AgentCommand::AuditHostSshAndUsers
+            | AgentCommand::AnalyzeDiskUsage(_) => AgentResponse::Error {
+                code: ErrorCode::UnprocessableEntity,
+                message: "host diagnostics command pending Stage 9 Wave 9.1 implementation"
+                    .to_owned(),
+            },
             other => return DispatchOutcome::unhandled(other),
         };
         DispatchOutcome::handled(resp)

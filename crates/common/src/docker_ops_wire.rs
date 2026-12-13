@@ -13,6 +13,7 @@ use crate::docker_ops_contracts::{
     RecreateContainerRequest,
 };
 use crate::docker_stacks::EphemeralRegistryAuth;
+use crate::swarm_ops::UpdateSwarmServiceRequest;
 
 #[derive(Serialize)]
 struct WireContainerEnvSecret<'a> {
@@ -222,6 +223,52 @@ pub(crate) fn serialize_wire_stream_docker_pull<S: Serializer>(
     WirePull {
         kind: "stream_docker_pull",
         image: &req.image,
+        registry: req.registry.as_ref(),
+    }
+    .serialize(serializer)
+}
+
+pub(crate) fn serialize_wire_update_swarm_service<S: Serializer>(
+    req: &UpdateSwarmServiceRequest,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct WireUpdateSwarmService<'a> {
+        kind: &'static str,
+        service_id: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        image: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        replicas: Option<u16>,
+        force_update: bool,
+        rollback: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        env: Option<Vec<WireContainerEnvSecret<'a>>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        labels: Option<&'a BTreeMap<String, String>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        registry: Option<&'a EphemeralRegistryAuth>,
+    }
+
+    let env = req.env.as_ref().map(|items| {
+        items
+            .iter()
+            .map(|e| WireContainerEnvSecret {
+                key: &e.key,
+                value: e.value.expose_secret(),
+            })
+            .collect()
+    });
+
+    WireUpdateSwarmService {
+        kind: "update_swarm_service",
+        service_id: &req.service_id,
+        image: req.image.as_deref(),
+        replicas: req.replicas,
+        force_update: req.force_update,
+        rollback: req.rollback,
+        env,
+        labels: req.labels.as_ref(),
         registry: req.registry.as_ref(),
     }
     .serialize(serializer)

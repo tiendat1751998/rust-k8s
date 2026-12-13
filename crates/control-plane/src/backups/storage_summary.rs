@@ -16,7 +16,7 @@ use crate::error::AppError;
 use crate::http::middleware::RequestId;
 use crate::http::ok_json;
 
-/// Storage and verification rollup for a single `dest_kind` (`s3_worm` or `local_nfs`).
+/// Storage and verification rollup for a single `dest_kind` (`s3_worm`, `s3_standard`, or `local_nfs`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DestStorageSummaryDto {
     pub dest_kind: BackupDestKind,
@@ -85,6 +85,7 @@ pub async fn get_storage_summary(
     tx.commit().await?;
 
     let mut s3_slot: Option<DestStorageSummaryDto> = None;
+    let mut s3_standard_slot: Option<DestStorageSummaryDto> = None;
     let mut nfs_slot: Option<DestStorageSummaryDto> = None;
     for row in rows {
         let kind_raw: String = row.try_get("dest_kind")?;
@@ -99,6 +100,7 @@ pub async fn get_storage_summary(
         };
         match dest_kind {
             BackupDestKind::S3Worm => s3_slot = Some(dto),
+            BackupDestKind::S3Standard => s3_standard_slot = Some(dto),
             BackupDestKind::LocalNfs => nfs_slot = Some(dto),
         }
     }
@@ -114,6 +116,7 @@ pub async fn get_storage_summary(
 
     let destinations = vec![
         s3_slot.unwrap_or_else(|| empty_for(BackupDestKind::S3Worm)),
+        s3_standard_slot.unwrap_or_else(|| empty_for(BackupDestKind::S3Standard)),
         nfs_slot.unwrap_or_else(|| empty_for(BackupDestKind::LocalNfs)),
     ];
 

@@ -394,5 +394,7 @@ pub enum SystemdAction {
 #[serde(rename_all = "snake_case")]
 pub enum BackupDestKind {
     S3Worm,
+    #[serde(rename = "s3_standard")]
+    S3Standard,
     LocalNfs,
 }

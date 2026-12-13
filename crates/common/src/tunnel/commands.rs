@@ -30,6 +30,10 @@ use crate::git_deploy::{
     GitDeployBuildRequest, GitDeployRollbackRequest, GitDeployTeardownRequest,
     GitFetchManifestRequest,
 };
+use crate::host_diagnostics::{
+    ApplySysctlDropInRequest, DiskUsageRequest, InspectSysctlRequest, KernelPriorityJournalRequest,
+    NetProbeRequest,
+};
 use crate::host_files::{
     AbortHostFileWriteRequest, AppendHostFileChunkRequest, BeginHostFileWriteRequest,
     CommitHostFileWriteRequest, CreateHostDirRequest, DeleteHostPathRequest, ListHostDirRequest,
@@ -46,6 +50,9 @@ use crate::k8s_relay::K8sApiProxyRequest;
 use crate::k8s_rescue::{InspectK8sNodeHealthRequest, RemediateK8sNodeRequest};
 use crate::pg_ha::{InspectPgReplicationRequest, PromotePgStandbyRequest};
 use crate::script_runner::RunHostScriptRequest;
+use crate::swarm_ops::{
+    DEFAULT_SWARM_SERVICE_LOG_TAIL_LINES, SwarmNodeAvailability, UpdateSwarmServiceRequest,
+};
 use crate::sysops::{
     AddFirewallRuleRequest, ApplyHostNginxVhostRequest, DeleteFirewallRuleRequest,
     DeleteHostNginxVhostRequest, DeleteManagedCronJobRequest, InspectHostFirewallRequest,
@@ -379,6 +386,31 @@ pub enum AgentCommand {
     DbInspectLocks(Box<DbInspectLocksRequest>),
     InspectHostNginxTraffic(InspectHostNginxTrafficRequest),
     QueryHostNginxLogs(QueryHostNginxLogsRequest),
+    RunNodeNetProbe(NetProbeRequest),
+    InspectTcpSocketSummary,
+    ReadKernelAndPriorityJournal(KernelPriorityJournalRequest),
+    InspectSysctl(InspectSysctlRequest),
+    ApplySysctlDropIn(ApplySysctlDropInRequest),
+    AuditHostSshAndUsers,
+    AnalyzeDiskUsage(DiskUsageRequest),
+    SetSwarmNodeAvailability {
+        target_node: String,
+        availability: SwarmNodeAvailability,
+    },
+    ListSwarmTasks {
+        service_id: String,
+    },
+    UpdateSwarmService(UpdateSwarmServiceRequest),
+    StreamSwarmServiceLogs {
+        service_id: String,
+        #[serde(default = "default_swarm_service_log_tail")]
+        tail_lines: u32,
+        #[serde(default)]
+        follow: bool,
+    },
+    ResolveDockerVolumeMount {
+        volume_name: String,
+    },
 }
 
 const fn default_stream_docker_log_tail() -> u32 {
@@ -387,6 +419,10 @@ const fn default_stream_docker_log_tail() -> u32 {
 
 const fn default_stream_journal_lines() -> u32 {
     100
+}
+
+const fn default_swarm_service_log_tail() -> u32 {
+    DEFAULT_SWARM_SERVICE_LOG_TAIL_LINES
 }
 
 #[derive(Deserialize)]
@@ -706,6 +742,31 @@ enum AgentCommandDef {
     DbInspectLocks(Box<DbInspectLocksRequest>),
     InspectHostNginxTraffic(InspectHostNginxTrafficRequest),
     QueryHostNginxLogs(QueryHostNginxLogsRequest),
+    RunNodeNetProbe(NetProbeRequest),
+    InspectTcpSocketSummary,
+    ReadKernelAndPriorityJournal(KernelPriorityJournalRequest),
+    InspectSysctl(InspectSysctlRequest),
+    ApplySysctlDropIn(ApplySysctlDropInRequest),
+    AuditHostSshAndUsers,
+    AnalyzeDiskUsage(DiskUsageRequest),
+    SetSwarmNodeAvailability {
+        target_node: String,
+        availability: SwarmNodeAvailability,
+    },
+    ListSwarmTasks {
+        service_id: String,
+    },
+    UpdateSwarmService(UpdateSwarmServiceRequest),
+    StreamSwarmServiceLogs {
+        service_id: String,
+        #[serde(default = "default_swarm_service_log_tail")]
+        tail_lines: u32,
+        #[serde(default)]
+        follow: bool,
+    },
+    ResolveDockerVolumeMount {
+        volume_name: String,
+    },
 }
 
 impl<'de> Deserialize<'de> for AgentCommand {

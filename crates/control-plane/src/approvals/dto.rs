@@ -81,6 +81,10 @@ pub const ACTION_IAM_ROLE_DELETE: &str = "iam.role.delete";
 pub const ACTION_IAM_MEMBER_POLICY_UPDATE: &str = "iam.member_policy.update";
 pub const ACTION_GIT_PROVIDER_MUTATE: &str = "git_provider.mutate";
 pub const ACTION_GIT_PROVIDER_DELETE: &str = "git_provider.delete";
+pub const ACTION_HOST_SYSCTL_WRITE: &str = "host.sysctl_mutate";
+pub const ACTION_SWARM_NODE_AVAILABILITY: &str = "swarm.node.availability";
+pub const ACTION_SCRIPT_SCHEDULE_MUTATE: &str = "automation.script_schedule.mutate";
+pub const ACTION_BACKUP_ETCD_POLICY_MUTATE: &str = "backup_policy.etcd_mutate";
 
 const MIN_APPROVAL_TTL_SECS: i64 = 60;
 const MAX_APPROVAL_TTL_SECS: i64 = 86_400;

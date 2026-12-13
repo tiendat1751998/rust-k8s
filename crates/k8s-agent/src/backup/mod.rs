@@ -367,7 +367,7 @@ pub async fn execute_run_backup_with_options(
                 "AGENT_ALLOWED_LOCAL_NFS_ROOTS",
             )?
         }
-        BackupDestKind::S3Worm => {
+        BackupDestKind::S3Worm | BackupDestKind::S3Standard => {
             let _ = ParsedS3Uri::parse(&req.dest_uri)?;
             std::env::temp_dir()
         }
@@ -404,6 +404,9 @@ pub async fn execute_run_backup_with_options(
             BackupDriver::Valkey => {
                 execute_valkey_backup(cfg, &req, &opts, pub_key, &emitter, deadline).await
             }
+            BackupDriver::Etcd => Err(BackupExecError::InvalidInput(
+                "etcd backup driver pending Stage 9 Wave 9.2 implementation".to_owned(),
+            )),
         }
     };
 
@@ -500,7 +503,7 @@ where
                 run_metadata: serde_json::Value::Null,
             })
         }
-        BackupDestKind::S3Worm => {
+        BackupDestKind::S3Worm | BackupDestKind::S3Standard => {
             let parsed = ParsedS3Uri::parse(&req.dest_uri)?;
             let key = parsed.build_artifact_key(policy_id, run_id);
             let client = build_s3_client_for_backup(cfg)?;
@@ -802,6 +805,9 @@ pub async fn execute_run_restore_with_options(
                 )
                 .await
             }
+            BackupDriver::Etcd => Err(BackupExecError::InvalidInput(
+                "etcd restore driver pending Stage 9 Wave 9.2 implementation".to_owned(),
+            )),
         };
 
         let source_res = source_task

@@ -1,6 +1,7 @@
 //! Zero-Knowledge `X25519` backups domain module (`Group 8`: `/api/v1/backups/*`, scheduler, S3 auditor verify & step-up restore).
 
 pub mod backup_alerts;
+pub mod cron_schedule;
 pub mod gfs_retention;
 pub mod net_guard;
 pub mod policies;
@@ -29,9 +30,10 @@ use tokio::task::JoinHandle;
 use crate::AppState;
 use crate::error::AppError;
 
+pub use cron_schedule::{CronSchedule, next_cron_after, validate_cron_expr};
 pub use policies::{
-    CreateBackupPolicyRequest, UpdateBackupPolicyRequest, next_cron_after, parse_x25519_key_b32,
-    validate_create_policy_request, validate_cron_expr, validate_dest_uri, validate_policy_name,
+    CreateBackupPolicyRequest, UpdateBackupPolicyRequest, parse_x25519_key_b32,
+    validate_create_policy_request, validate_dest_uri, validate_policy_name,
     validate_target_path_or_db, validate_x25519_public_key,
 };
 pub use progress::BackupJobRuntime;
@@ -142,6 +144,7 @@ pub(crate) fn parse_driver(raw: &str) -> Result<BackupDriver, AppError> {
 pub(crate) const fn dest_kind_as_str(kind: BackupDestKind) -> &'static str {
     match kind {
         BackupDestKind::S3Worm => "s3_worm",
+        BackupDestKind::S3Standard => "s3_standard",
         BackupDestKind::LocalNfs => "local_nfs",
     }
 }
@@ -149,6 +152,7 @@ pub(crate) const fn dest_kind_as_str(kind: BackupDestKind) -> &'static str {
 pub(crate) fn parse_dest_kind(raw: &str) -> Result<BackupDestKind, AppError> {
     match raw.trim() {
         "s3_worm" => Ok(BackupDestKind::S3Worm),
+        "s3_standard" => Ok(BackupDestKind::S3Standard),
         "local_nfs" => Ok(BackupDestKind::LocalNfs),
         other => Err(AppError::new(
             ErrorCode::InvalidInput,

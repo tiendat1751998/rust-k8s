@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue';
 import { isFourEyesApprovalRequiredError } from '@/api/approvals';
+import { CAPABILITY } from '@/api/iam';
 import {
   listK8sEvents,
   WORKLOAD_RUNTIME,
@@ -11,6 +12,7 @@ import {
   K8S_OPS_EXPLORER_KIND,
   K8S_OPS_EXPLORER_KINDS_LIST,
   isElevatedK8sSecret,
+  isExtendedInspectableK8sKind,
   isHelmReleaseSecret,
   isK8sOpsClusterScoped,
   isK8sOpsRolloutKind,
@@ -19,15 +21,20 @@ import {
   listK8sOpsExplorerResources,
   normalizeK8sOpsKind,
   parseSecretTypeFromSummary,
+  toK8sMultiPodLogKind,
   triggerK8sCronJob,
+  type K8sMultiPodLogKind,
   type K8sOpsExplorerKind,
 } from '@/api/k8sOps';
+import { useAuthStore } from '@/stores/authStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import CopyButton from '@/components/common/CopyButton.vue';
 import EmptyState from '@/components/common/EmptyState.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
 import K8sConfigMapEditorDrawer from '@/components/workloads/K8sConfigMapEditorDrawer.vue';
+import K8sCreateSecretDrawer from '@/components/workloads/K8sCreateSecretDrawer.vue';
 import K8sExplorerGuardModal from '@/components/workloads/K8sExplorerGuardModal.vue';
+import K8sExtendedResourceInspectorDrawer from '@/components/workloads/K8sExtendedResourceInspectorDrawer.vue';
 import K8sLiveYamlDrawer from '@/components/workloads/K8sLiveYamlDrawer.vue';
 import K8sNodeDrainModal from '@/components/workloads/K8sNodeDrainModal.vue';
 import K8sRolloutDrawer from '@/components/workloads/K8sRolloutDrawer.vue';
@@ -44,7 +51,12 @@ const FILTER_STATUS = { HEALTHY: 'healthy', DEGRADED: 'degraded' } as const;
 const INSPECTABLE_K8S_KINDS: ReadonlySet<K8sOpsExplorerKind> = new Set([
   K8S_OPS_EXPLORER_KIND.POD,
   K8S_OPS_EXPLORER_KIND.DEPLOYMENT,
+  K8S_OPS_EXPLORER_KIND.STATEFULSET,
+  K8S_OPS_EXPLORER_KIND.DAEMONSET,
+  K8S_OPS_EXPLORER_KIND.JOB,
   K8S_OPS_EXPLORER_KIND.SERVICE,
+  K8S_OPS_EXPLORER_KIND.INGRESS,
+  K8S_OPS_EXPLORER_KIND.PVC,
   K8S_OPS_EXPLORER_KIND.CONFIGMAP,
 ]);
 const MENU_UI = {
@@ -77,11 +89,13 @@ const emit = defineEmits<{
   inspect: [workload: WorkloadSummary];
   'open-exec': [workload: WorkloadSummary, container?: string];
   'open-logs': [workload: WorkloadSummary, container?: string];
+  'open-multipod-logs': [payload: { kind: K8sMultiPodLogKind; namespace: string; name: string; clusterId?: string }];
   notice: [message: string];
   error: [message: string];
   'count-change': [count: number];
 }>();
 
+const auth = useAuthStore();
 const selectedKind = ref<K8sOpsExplorerKind>(K8S_OPS_EXPLORER_KIND.POD);
 const items = ref<K8sExplorerItemDto[]>([]);
 const resolvedClusterId = ref<string>('');
@@ -92,11 +106,16 @@ const deleteTarget = ref<K8sExplorerItemDto | null>(null);
 const cordonTarget = ref<K8sExplorerItemDto | null>(null);
 const yamlTarget = ref<K8sExplorerItemDto | null>(null);
 const secretTarget = ref<K8sExplorerItemDto | null>(null);
+const createSecretOpen = ref(false);
+const extendedInspectTarget = ref<K8sExplorerItemDto | null>(null);
 const configMapTarget = ref<K8sExplorerItemDto | null>(null);
 const rolloutTarget = ref<K8sExplorerItemDto | null>(null);
 const drainTarget = ref<K8sExplorerItemDto | null>(null);
 const cronTriggerTarget = ref<K8sExplorerItemDto | null>(null);
 const triggeringCronKey = ref<string | null>(null);
+
+const canManageSecrets = computed(() => auth.can(CAPABILITY.K8S_SECRETS_MANAGE));
+const canReadK8s = computed(() => auth.can(CAPABILITY.K8S_READ));
 
 let activeController: AbortController | null = null;
 let loadEpoch = 0;
@@ -155,6 +174,29 @@ function toWorkloadSummary(item: K8sExplorerItemDto): WorkloadSummary {
 
 function canInspectItem(item: K8sExplorerItemDto): boolean {
   return INSPECTABLE_K8S_KINDS.has(normalizeK8sOpsKind(item.kind));
+}
+
+function handleInspectItem(item: K8sExplorerItemDto): void {
+  if (isExtendedInspectableK8sKind(item.kind)) {
+    extendedInspectTarget.value = item;
+    return;
+  }
+  emit('inspect', toWorkloadSummary(item));
+}
+
+function canStreamMultiPodLogs(item: K8sExplorerItemDto): boolean {
+  return canReadK8s.value && toK8sMultiPodLogKind(item.kind) !== null;
+}
+
+function openMultiPodLogsForItem(item: K8sExplorerItemDto): void {
+  const kind = toK8sMultiPodLogKind(item.kind);
+  if (!kind) return;
+  emit('open-multipod-logs', {
+    kind,
+    namespace: item.namespace || 'default',
+    name: item.name,
+    clusterId: item.cluster_id || resolvedClusterId.value || (props.clusterId !== 'all' ? props.clusterId : undefined),
+  });
 }
 
 function mapFallbackItems(kind: K8sOpsExplorerKind): K8sExplorerItemDto[] {
@@ -339,6 +381,8 @@ watch(
     cordonTarget.value = null;
     yamlTarget.value = null;
     secretTarget.value = null;
+    createSecretOpen.value = false;
+    extendedInspectTarget.value = null;
     rolloutTarget.value = null;
     drainTarget.value = null;
     cronTriggerTarget.value = null;
@@ -383,6 +427,16 @@ defineExpose({ refresh });
         </button>
       </div>
       <div class="explorer-head-actions">
+        <button
+          v-if="isSecretKind && canManageSecrets"
+          type="button"
+          class="btn btn-primary btn-sm"
+          data-testid="k8s-create-secret-btn"
+          @click="createSecretOpen = true"
+        >
+          <BaseIcon name="plus" :size="14" />
+          <span>Create Secret</span>
+        </button>
         <span class="badge badge-neutral font-mono">{{ visibleItems.length }} items</span>
         <button
           type="button"
@@ -607,11 +661,20 @@ defineExpose({ refresh });
                     Drain
                   </button>
                   <button
+                    v-if="canStreamMultiPodLogs(item)"
+                    type="button"
+                    class="btn btn-ghost btn-xs"
+                    :data-testid="`k8s-multipod-logs-btn-${item.namespace ?? 'default'}-${item.name}`"
+                    @click="openMultiPodLogsForItem(item)"
+                  >
+                    Multi-Pod Logs
+                  </button>
+                  <button
                     v-if="canInspectItem(item)"
                     type="button"
                     class="btn btn-secondary btn-xs"
-                    :data-testid="`k8s-inspect-btn-${item.namespace ?? '_'}-${item.name}`"
-                    @click="emit('inspect', toWorkloadSummary(item))"
+                    :data-testid="`${isExtendedInspectableK8sKind(item.kind) ? 'k8s-detail-inspect-btn' : 'k8s-inspect-btn'}-${item.namespace ?? '_'}-${item.name}`"
+                    @click="handleInspectItem(item)"
                   >
                     Inspect
                   </button>
@@ -706,6 +769,23 @@ defineExpose({ refresh });
       :require-four-eyes="requireFourEyes"
       @close="drainTarget = null"
       @drained="handleGuardCompleted"
+    />
+
+    <K8sCreateSecretDrawer
+      :open="createSecretOpen"
+      :cluster-id="resolvedClusterId || (clusterId !== 'all' ? clusterId : '')"
+      :default-namespace="namespace !== 'all' ? namespace : 'default'"
+      :require-four-eyes="requireFourEyes"
+      @close="createSecretOpen = false"
+      @created="handleGuardCompleted"
+    />
+
+    <K8sExtendedResourceInspectorDrawer
+      :open="Boolean(extendedInspectTarget)"
+      :cluster-id="resolvedClusterId || (clusterId !== 'all' ? clusterId : '')"
+      :target="extendedInspectTarget"
+      @close="extendedInspectTarget = null"
+      @open-multipod-logs="extendedInspectTarget = null; emit('open-multipod-logs', $event)"
     />
   </section>
 </template>

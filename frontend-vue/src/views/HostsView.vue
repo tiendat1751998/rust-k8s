@@ -107,7 +107,8 @@ const canReadFiles = computed<boolean>(
   () => !auth.isCustomPolicyOnly || auth.can(CAPABILITY.HOST_FILES_READ),
 );
 const canReadSysOps = computed<boolean>(() =>
-  auth.canAny([CAPABILITY.SYSOPS_READ, CAPABILITY.NGINX_READ]),
+  auth.canAny([CAPABILITY.SYSOPS_READ, CAPABILITY.NGINX_READ]) ||
+  ((auth.isCustomPolicyOnly || auth.isOperatorOrHigher) && auth.can(CAPABILITY.HOSTS_READ)),
 );
 const canReadSettings = computed<boolean>(() => auth.can(CAPABILITY.SETTINGS_MANAGE));
 

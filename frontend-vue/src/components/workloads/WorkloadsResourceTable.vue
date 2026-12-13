@@ -10,6 +10,9 @@ export type WorkloadResourceTab =
 
 <script setup lang="ts">
 import { computed, ref } from 'vue';
+import { CAPABILITY } from '@/api/iam';
+import type { K8sMultiPodLogKind } from '@/api/k8sOps';
+import { K8S_MULTIPOD_LOG_KIND } from '@/api/k8sOps';
 import {
   classifyWorkloadHealth,
   extractRawWorkloadId,
@@ -18,6 +21,8 @@ import {
   WORKLOAD_RUNTIME,
   type WorkloadSummary,
 } from '@/api/workloads';
+import type { SwarmDetailTab } from '@/components/workloads/SwarmServiceDetailDrawer.vue';
+import { useAuthStore } from '@/stores/authStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import CopyButton from '@/components/common/CopyButton.vue';
 import FilterToolbar from '@/components/common/FilterToolbar.vue';
@@ -90,11 +95,14 @@ const emit = defineEmits<{
   'docker-pause': [workload: WorkloadSummary, pause: boolean];
   'docker-recreate': [workload: WorkloadSummary];
   'docker-remove': [workload: WorkloadSummary];
+  'open-swarm-detail': [workload: WorkloadSummary, tab: SwarmDetailTab];
+  'open-multipod-logs': [payload: { kind: K8sMultiPodLogKind; namespace: string; name: string; clusterId?: string }];
   notice: [message: string];
   error: [message: string];
   'explorer-count-change': [count: number];
 }>();
 
+const auth = useAuthStore();
 const search = ref('');
 const statusFilter = ref<WorkloadStatusFilter>(STATUS_FILTER.ALL);
 const explorerPanelRef = ref<InstanceType<typeof K8sResourceExplorerPanel> | null>(null);
@@ -107,20 +115,22 @@ const namespaceModel = computed({
 const asWorkload = (row: Record<string, unknown>): WorkloadSummary =>
   row as unknown as WorkloadSummary;
 const isDockerRow = (w: WorkloadSummary): boolean => w.runtime === WORKLOAD_RUNTIME.DOCKER;
+const isSwarmRow = (w: WorkloadSummary): boolean => w.runtime === WORKLOAD_RUNTIME.SWARM;
+const canWriteDocker = computed(() => auth.can(CAPABILITY.DOCKER_WRITE));
+const canReadDocker = computed(() => auth.can(CAPABILITY.DOCKER_READ));
 const isContainerRunning = (w: WorkloadSummary): boolean =>
   classifyWorkloadHealth(w.status) === WORKLOAD_HEALTH.RUNNING;
 const canScale = (w: WorkloadSummary): boolean =>
-  props.isOperatorOrHigher &&
-  ((w.runtime === WORKLOAD_RUNTIME.K8S && w.kind === WORKLOAD_KIND.DEPLOYMENT) ||
-    w.runtime === WORKLOAD_RUNTIME.SWARM);
+  (props.isOperatorOrHigher && w.runtime === WORKLOAD_RUNTIME.K8S && w.kind === WORKLOAD_KIND.DEPLOYMENT) ||
+  (w.runtime === WORKLOAD_RUNTIME.SWARM && canWriteDocker.value);
 const canRestart = (w: WorkloadSummary): boolean =>
-  props.isOperatorOrHigher &&
-  ((w.runtime === WORKLOAD_RUNTIME.K8S && w.kind === WORKLOAD_KIND.DEPLOYMENT) ||
-    w.runtime === WORKLOAD_RUNTIME.DOCKER);
+  (props.isOperatorOrHigher &&
+    ((w.runtime === WORKLOAD_RUNTIME.K8S && w.kind === WORKLOAD_KIND.DEPLOYMENT) ||
+      w.runtime === WORKLOAD_RUNTIME.DOCKER)) ||
+  (w.runtime === WORKLOAD_RUNTIME.SWARM && canWriteDocker.value);
 const canRollback = (w: WorkloadSummary): boolean =>
-  props.isOperatorOrHigher &&
-  w.runtime === WORKLOAD_RUNTIME.K8S &&
-  w.kind === WORKLOAD_KIND.DEPLOYMENT;
+  (props.isOperatorOrHigher && w.runtime === WORKLOAD_RUNTIME.K8S && w.kind === WORKLOAD_KIND.DEPLOYMENT) ||
+  (w.runtime === WORKLOAD_RUNTIME.SWARM && canWriteDocker.value);
 const canExec = (w: WorkloadSummary): boolean =>
   props.isOperatorOrHigher &&
   (w.runtime === WORKLOAD_RUNTIME.DOCKER ||
@@ -206,6 +216,28 @@ function workloadMenuItems(w: WorkloadSummary) {
       { label: 'Unpause', icon: 'lucide:play', disabled: props.dockerBusyId === w.id, onSelect: () => emit('docker-pause', w, false) },
       { label: 'Recreate / Pull Latest', icon: 'lucide:refresh-cw', onSelect: () => emit('docker-recreate', w) },
     );
+  }
+  if (isSwarmRow(w) && canReadDocker.value) {
+    menu.push(
+      { label: 'Service Tasks', icon: 'lucide:layers', onSelect: () => emit('open-swarm-detail', w, 'tasks') },
+      { label: 'Live Service Logs', icon: 'lucide:terminal', onSelect: () => emit('open-swarm-detail', w, 'logs') },
+    );
+    if (canWriteDocker.value) {
+      menu.push({ label: 'Rolling Update', icon: 'lucide:refresh-cw', onSelect: () => emit('open-swarm-detail', w, 'update') });
+    }
+  }
+  if (w.runtime === WORKLOAD_RUNTIME.K8S && w.kind === WORKLOAD_KIND.DEPLOYMENT) {
+    menu.push({
+      label: 'Multi-Pod Logs',
+      icon: 'lucide:terminal',
+      onSelect: () =>
+        emit('open-multipod-logs', {
+          kind: K8S_MULTIPOD_LOG_KIND.DEPLOYMENT,
+          namespace: w.namespace || 'default',
+          name: w.name,
+          clusterId: w.cluster_id ?? (props.selectedClusterId !== 'all' ? props.selectedClusterId : undefined),
+        }),
+    });
   }
   if (canScale(w)) {
     menu.push({ label: 'Scale', icon: 'lucide:sliders-horizontal', onSelect: () => emit('scale', w) });
@@ -308,6 +340,7 @@ defineExpose({
     @inspect="emit('inspect', $event)"
     @open-exec="(w, c) => emit('open-exec', w, c)"
     @open-logs="(w, c) => emit('open-pod-logs', w, c)"
+    @open-multipod-logs="emit('open-multipod-logs', $event)"
     @notice="emit('notice', $event)"
     @error="emit('error', $event)"
     @count-change="emit('explorer-count-change', $event)"
@@ -381,6 +414,24 @@ defineExpose({
             Shell
           </button>
         </template>
+        <template v-else-if="isSwarmRow(asWorkload(row)) && canReadDocker">
+          <button
+            type="button"
+            class="btn btn-secondary btn-xs"
+            :data-testid="`swarm-tasks-btn-${extractRawWorkloadId(asWorkload(row))}`"
+            @click="emit('open-swarm-detail', asWorkload(row), 'tasks')"
+          >
+            Tasks
+          </button>
+          <button
+            type="button"
+            class="btn btn-ghost btn-xs"
+            :data-testid="`swarm-logs-btn-${extractRawWorkloadId(asWorkload(row))}`"
+            @click="emit('open-swarm-detail', asWorkload(row), 'logs')"
+          >
+            Logs
+          </button>
+        </template>
         <button type="button" class="btn btn-secondary btn-xs" @click="emit('inspect', asWorkload(row))">Inspect</button>
         <UDropdownMenu
           :items="workloadMenuItems(asWorkload(row))"
@@ -405,6 +456,22 @@ defineExpose({
         <span v-if="asWorkload(row).replicas_desired !== null">{{ asWorkload(row).replicas_ready ?? 0 }} / {{ asWorkload(row).replicas_desired }}</span>
       </div>
       <div class="row-actions mobile-card-actions">
+        <template v-if="isSwarmRow(asWorkload(row)) && canReadDocker">
+          <button
+            type="button"
+            class="btn btn-secondary btn-xs"
+            @click="emit('open-swarm-detail', asWorkload(row), 'tasks')"
+          >
+            Tasks
+          </button>
+          <button
+            type="button"
+            class="btn btn-ghost btn-xs"
+            @click="emit('open-swarm-detail', asWorkload(row), 'logs')"
+          >
+            Logs
+          </button>
+        </template>
         <button type="button" class="btn btn-secondary btn-xs" @click="emit('inspect', asWorkload(row))">Inspect</button>
         <button v-if="canScale(asWorkload(row))" type="button" class="btn btn-secondary btn-xs" @click="emit('scale', asWorkload(row))">Scale</button>
         <button v-if="canExec(asWorkload(row))" type="button" class="btn btn-secondary btn-xs" :disabled="openingExecId === asWorkload(row).id" @click="emit('open-exec', asWorkload(row))">{{ isDockerRow(asWorkload(row)) ? 'Shell' : 'Exec' }}</button>

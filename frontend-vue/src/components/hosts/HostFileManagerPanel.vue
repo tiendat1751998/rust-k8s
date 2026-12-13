@@ -28,16 +28,18 @@ import {
   type HostFileSearchHit,
 } from '@/api/hostFiles';
 import type { HostSummaryDto } from '@/api/hosts';
+import { CAPABILITY, RESOURCE_KIND } from '@/api/iam';
 import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import EmptyState from '@/components/common/EmptyState.vue';
-import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
+import HostDiskUsageModal from '@/components/hosts/HostDiskUsageModal.vue';
 import HostFileEditorModal from '@/components/hosts/HostFileEditorModal.vue';
 import HostFileOpsModal, {
   HOST_FILE_OP_KIND,
   type HostFileOpKind,
 } from '@/components/hosts/HostFileOpsModal.vue';
+import HostFileQuickActionModals from '@/components/hosts/HostFileQuickActionModals.vue';
 import HostFileSearchPanel from '@/components/hosts/HostFileSearchPanel.vue';
 import HostFileUploadQueue from '@/components/hosts/HostFileUploadQueue.vue';
 import { formatBytes, formatRelativeTime, isAbortError } from '@/utils/format';
@@ -60,8 +62,6 @@ const auth = useAuthStore();
 const uid = useId();
 const hostSelectId = `fm-host-${uid}`;
 const pathInputId = `fm-path-${uid}`;
-const mkdirInputId = `fm-mkdir-${uid}`;
-const uploadBakId = `fm-upbak-${uid}`;
 
 const selectedNodeId = ref('');
 const currentPath = ref(DEFAULT_HOST_FILES_PATH);
@@ -91,9 +91,18 @@ const uploadCreateBackup = ref(true);
 const uploadApprovalId = ref('');
 
 const searchPanelOpen = ref(false);
+const diskUsageOpen = ref(false);
 const selectedPaths = ref<string[]>([]);
 const activeFileOp = ref<HostFileOpKind | null>(null);
 const fileOpTarget = ref<HostFileEntryDto | null>(null);
+const canReadDiskUsage = computed(() =>
+  Boolean(selectedNodeId.value) &&
+  auth.can(CAPABILITY.HOST_FILES_READ, {
+    resourceKind: RESOURCE_KIND.NODE,
+    resourceId: selectedNodeId.value,
+    clusterId: selectedHost.value?.cluster_id ?? null,
+  }),
+);
 
 let dirController: AbortController | null = null;
 let opController: AbortController | null = null;
@@ -559,6 +568,7 @@ watch(
     uploadSha256.value = null;
     subDialogError.value = null;
     searchPanelOpen.value = false;
+    diskUsageOpen.value = false;
     selectedPaths.value = [];
     activeFileOp.value = null;
     fileOpTarget.value = null;
@@ -618,76 +628,27 @@ defineExpose({ refreshDir });
             </span>
           </div>
           <div class="fm-action-btns">
-            <button
-              type="button"
-              class="btn btn-primary btn-sm"
-              data-testid="files-new-file-btn"
-              :disabled="!selectedNodeId || busy"
-              @click="openFileOp(HOST_FILE_OP_KIND.NEW_FILE)"
-            >
-              <BaseIcon name="lucide:file-plus" :size="14" />
-              <span>New File</span>
+            <button type="button" class="btn btn-primary btn-sm" data-testid="files-new-file-btn" :disabled="!selectedNodeId || busy" @click="openFileOp(HOST_FILE_OP_KIND.NEW_FILE)">
+              <BaseIcon name="lucide:file-plus" :size="14" /><span>New File</span>
             </button>
-            <button
-              type="button"
-              class="btn btn-secondary btn-sm"
-              data-testid="files-mkdir-btn"
-              :disabled="!selectedNodeId || busy"
-              @click="openMkdirDialog"
-            >
-              <BaseIcon name="plus" :size="14" />
-              <span>New Folder</span>
+            <button type="button" class="btn btn-secondary btn-sm" data-testid="files-mkdir-btn" :disabled="!selectedNodeId || busy" @click="openMkdirDialog">
+              <BaseIcon name="plus" :size="14" /><span>New Folder</span>
             </button>
-            <button
-              type="button"
-              class="btn btn-secondary btn-sm"
-              :class="{ 'is-shortcut-active': searchPanelOpen }"
-              data-testid="files-search-toggle-btn"
-              :disabled="!selectedNodeId"
-              @click="searchPanelOpen = !searchPanelOpen"
-            >
-              <BaseIcon name="search" :size="14" />
-              <span>Search</span>
+            <button type="button" class="btn btn-secondary btn-sm" :class="{ 'is-shortcut-active': searchPanelOpen }" data-testid="files-search-toggle-btn" :disabled="!selectedNodeId" @click="searchPanelOpen = !searchPanelOpen">
+              <BaseIcon name="search" :size="14" /><span>Search</span>
             </button>
-            <button
-              v-if="selectedPaths.length > 0"
-              type="button"
-              class="btn btn-secondary btn-sm"
-              data-testid="files-compress-selected-btn"
-              :disabled="!selectedNodeId || busy"
-              @click="openFileOp(HOST_FILE_OP_KIND.COMPRESS)"
-            >
-              <BaseIcon name="lucide:archive" :size="14" />
-              <span>Compress ({{ selectedPaths.length }})</span>
+            <button v-if="canReadDiskUsage" type="button" class="btn btn-secondary btn-sm" data-testid="files-disk-usage-btn" :disabled="!selectedNodeId" @click="diskUsageOpen = true">
+              <BaseIcon name="hard-drive" :size="14" /><span>Disk Usage</span>
             </button>
-            <button
-              type="button"
-              class="btn btn-secondary btn-sm"
-              data-testid="files-upload-trigger-btn"
-              :disabled="!selectedNodeId || busy"
-              @click="uploadInputRef?.click()"
-            >
-              <BaseIcon name="arrow-up" :size="14" />
-              <span>Upload</span>
+            <button v-if="selectedPaths.length > 0" type="button" class="btn btn-secondary btn-sm" data-testid="files-compress-selected-btn" :disabled="!selectedNodeId || busy" @click="openFileOp(HOST_FILE_OP_KIND.COMPRESS)">
+              <BaseIcon name="lucide:archive" :size="14" /><span>Compress ({{ selectedPaths.length }})</span>
             </button>
-            <input
-              ref="uploadInputRef"
-              type="file"
-              class="sr-only"
-              data-testid="files-upload-input"
-              aria-label="Upload file to host"
-              @change="handleUploadSelected"
-            />
-            <button
-              type="button"
-              class="btn btn-secondary btn-sm"
-              data-testid="files-refresh-btn"
-              :disabled="!selectedNodeId || loading"
-              @click="refreshDir()"
-            >
-              <span v-if="loading" class="spinner" aria-hidden="true" />
-              <BaseIcon v-else name="refresh" :size="14" />
-              <span>Refresh</span>
+            <button type="button" class="btn btn-secondary btn-sm" data-testid="files-upload-trigger-btn" :disabled="!selectedNodeId || busy" @click="uploadInputRef?.click()">
+              <BaseIcon name="arrow-up" :size="14" /><span>Upload</span>
+            </button>
+            <input ref="uploadInputRef" type="file" class="sr-only" data-testid="files-upload-input" aria-label="Upload file to host" @change="handleUploadSelected" />
+            <button type="button" class="btn btn-secondary btn-sm" data-testid="files-refresh-btn" :disabled="!selectedNodeId || loading" @click="refreshDir()">
+              <span v-if="loading" class="spinner" aria-hidden="true" /><BaseIcon v-else name="refresh" :size="14" /><span>Refresh</span>
             </button>
           </div>
         </div>
@@ -977,111 +938,49 @@ defineExpose({ refreshDir });
         @created-file="handleCreatedFile"
       />
 
-      <Teleport to="body">
-        <div v-if="mkdirOpen" class="modal-backdrop z-100" @click.self="closeSubDialogs">
-          <section class="modal-dialog fm-submodal" role="dialog" aria-modal="true" aria-label="Create Folder">
-            <header class="modal-head">
-              <h2 class="modal-title">Create Folder</h2>
-              <button type="button" class="btn btn-ghost icon-btn" aria-label="Close modal" :disabled="busy" @click="closeSubDialogs">
-                <BaseIcon name="x" :size="16" />
-              </button>
-            </header>
-            <div v-if="subDialogError" class="alert-banner" role="alert" data-testid="files-submodal-error">
-              <BaseIcon name="alert-circle" :size="15" />
-              <span>{{ subDialogError }}</span>
-            </div>
-            <div class="field-group">
-              <label :for="mkdirInputId" class="field-label">Folder Name (inside <code class="font-mono">{{ currentPath }}</code>)</label>
-              <input :id="mkdirInputId" v-model="mkdirName" type="text" class="input font-mono" data-testid="files-mkdir-name-input" placeholder="conf.d" :disabled="busy" />
-            </div>
-            <FourEyesApprovalBar
-              v-model="mkdirApprovalId"
-              :action-kind="ACTION_HOST_FILE_MUTATE"
-              :target-id="selectedNodeId"
-              :target-label="mkdirFullPath || currentPath"
-              :payload="mkdirPayload"
-              :mandatory="true"
-              :disabled="busy"
-            />
-            <div class="modal-actions">
-              <button type="button" class="btn btn-secondary" :disabled="busy" @click="closeSubDialogs">Cancel</button>
-              <button type="button" class="btn btn-primary" data-testid="files-mkdir-submit-btn" :disabled="busy || !mkdirName.trim() || needsTicket(mkdirApprovalId)" @click="submitMkdir">
-                Create Folder
-              </button>
-            </div>
-          </section>
-        </div>
+      <HostDiskUsageModal
+        :open="diskUsageOpen"
+        :node-id="selectedNodeId"
+        :cluster-id="selectedHost?.cluster_id ?? null"
+        :hostname="selectedHost?.hostname ?? selectedNodeId"
+        :initial-path="currentPath"
+        @close="diskUsageOpen = false"
+      />
 
-        <div v-if="uploadFile" class="modal-backdrop z-100" @click.self="closeSubDialogs">
-          <section class="modal-dialog fm-submodal" role="dialog" aria-modal="true" aria-label="Confirm File Upload">
-            <header class="modal-head">
-              <h2 class="modal-title">Upload File</h2>
-              <button type="button" class="btn btn-ghost icon-btn" aria-label="Close modal" :disabled="busy" @click="closeSubDialogs">
-                <BaseIcon name="x" :size="16" />
-              </button>
-            </header>
-            <div v-if="subDialogError" class="alert-banner" role="alert" data-testid="files-submodal-error">
-              <BaseIcon name="alert-circle" :size="15" />
-              <span>{{ subDialogError }}</span>
-            </div>
-            <p class="sub-copy font-mono">Destination: {{ uploadTargetPath }} ({{ formatBytes(uploadFile.size) }})</p>
-            <label :for="uploadBakId" class="backup-check">
-              <input :id="uploadBakId" v-model="uploadCreateBackup" type="checkbox" class="ui-switch" :disabled="busy" />
-              <span>Create <code>.bak</code> backup if destination exists</span>
-            </label>
-            <FourEyesApprovalBar
-              v-model="uploadApprovalId"
-              :action-kind="ACTION_HOST_FILE_MUTATE"
-              :target-id="selectedNodeId"
-              :target-label="uploadTargetPath"
-              :payload="uploadPayload"
-              :mandatory="true"
-              :disabled="busy"
-            />
-            <div class="modal-actions">
-              <button type="button" class="btn btn-secondary" :disabled="busy" @click="closeSubDialogs">Cancel</button>
-              <button type="button" class="btn btn-primary" data-testid="files-upload-submit-btn" :disabled="busy || needsTicket(uploadApprovalId)" @click="submitUpload">
-                Confirm Upload
-              </button>
-            </div>
-          </section>
-        </div>
-
-        <div v-if="deleteTarget" class="modal-backdrop z-100" @click.self="closeSubDialogs">
-          <section class="modal-dialog fm-submodal" role="dialog" aria-modal="true" aria-label="Confirm Delete Path">
-            <header class="modal-head">
-              <h2 class="modal-title">Delete Host Path</h2>
-              <button type="button" class="btn btn-ghost icon-btn" aria-label="Close modal" :disabled="busy" @click="closeSubDialogs">
-                <BaseIcon name="x" :size="16" />
-              </button>
-            </header>
-            <div v-if="subDialogError" class="alert-banner" role="alert" data-testid="files-submodal-error">
-              <BaseIcon name="alert-circle" :size="15" />
-              <span>{{ subDialogError }}</span>
-            </div>
-            <p class="sub-copy">Permanently remove <code class="font-mono">{{ deleteTarget.path }}</code> on <strong class="font-mono">{{ selectedHost?.hostname }}</strong>?</p>
-            <label v-if="deleteTarget.kind === HOST_FILE_ENTRY_KIND.DIR" class="backup-check">
-              <input v-model="deleteRecursive" type="checkbox" class="ui-switch" :disabled="busy" />
-              <span>Delete directory contents recursively</span>
-            </label>
-            <FourEyesApprovalBar
-              v-model="deleteApprovalId"
-              :action-kind="ACTION_HOST_FILE_MUTATE"
-              :target-id="selectedNodeId"
-              :target-label="deleteTarget.path"
-              :payload="deletePayload"
-              :mandatory="true"
-              :disabled="busy"
-            />
-            <div class="modal-actions">
-              <button type="button" class="btn btn-secondary" :disabled="busy" @click="closeSubDialogs">Cancel</button>
-              <button type="button" class="btn btn-danger" data-testid="files-delete-submit-btn" :disabled="busy || needsTicket(deleteApprovalId)" @click="submitDelete">
-                Confirm Delete
-              </button>
-            </div>
-          </section>
-        </div>
-      </Teleport>
+      <HostFileQuickActionModals
+        :busy="busy"
+        :selected-node-id="selectedNodeId"
+        :selected-hostname="selectedHost?.hostname ?? selectedNodeId"
+        :current-path="currentPath"
+        :sub-dialog-error="subDialogError"
+        :mkdir-open="mkdirOpen"
+        :mkdir-name="mkdirName"
+        :mkdir-full-path="mkdirFullPath"
+        :mkdir-approval-id="mkdirApprovalId"
+        :mkdir-payload="mkdirPayload"
+        :mkdir-needs-ticket="needsTicket(mkdirApprovalId)"
+        :upload-file="uploadFile"
+        :upload-target-path="uploadTargetPath"
+        :upload-create-backup="uploadCreateBackup"
+        :upload-approval-id="uploadApprovalId"
+        :upload-payload="uploadPayload"
+        :upload-needs-ticket="needsTicket(uploadApprovalId)"
+        :delete-target="deleteTarget"
+        :delete-recursive="deleteRecursive"
+        :delete-approval-id="deleteApprovalId"
+        :delete-payload="deletePayload"
+        :delete-needs-ticket="needsTicket(deleteApprovalId)"
+        @close="closeSubDialogs"
+        @update:mkdir-name="mkdirName = $event"
+        @update:mkdir-approval-id="mkdirApprovalId = $event"
+        @submit-mkdir="submitMkdir"
+        @update:upload-create-backup="uploadCreateBackup = $event"
+        @update:upload-approval-id="uploadApprovalId = $event"
+        @submit-upload="submitUpload"
+        @update:delete-recursive="deleteRecursive = $event"
+        @update:delete-approval-id="deleteApprovalId = $event"
+        @submit-delete="submitDelete"
+      />
     </template>
   </div>
 </template>
@@ -1112,10 +1011,5 @@ defineExpose({ refreshDir });
 .entry-link:hover { color: var(--color-primary); text-decoration: underline; }
 .row-actions { display: inline-flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
 .empty-row-cell { text-align: center; color: var(--text-muted); font-size: var(--text-caption); padding: 18px; }
-.fm-submodal { width: min(520px, 95vw); display: flex; flex-direction: column; gap: 12px; }
-.modal-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.modal-title { font-size: var(--text-title-sm); font-weight: 600; }
-.modal-actions { display: flex; justify-content: flex-end; gap: 8px; }
-.backup-check { display: inline-flex; align-items: center; gap: 8px; font-size: var(--text-body-sm); color: var(--text-primary); cursor: pointer; }
 .sub-copy { font-size: 11px; color: var(--text-muted); }
 </style>

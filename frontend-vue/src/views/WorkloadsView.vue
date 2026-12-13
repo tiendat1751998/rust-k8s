@@ -9,8 +9,11 @@ import {
   type RecreateContainerResult,
 } from '@/api/dockerOps';
 import { listClusters, listConnectedAgents, listHosts, type ClusterSummaryDto, type ConnectedAgentDto, type HostSummaryDto } from '@/api/hosts';
+import { CAPABILITY } from '@/api/iam';
+import type { K8sMultiPodLogKind } from '@/api/k8sOps';
 import { listRegistries, type ContainerRegistryDto } from '@/api/registries';
 import { getWorkspaceSettings, type WorkspaceSettingsDto } from '@/api/settings';
+import { updateSwarmService } from '@/api/swarmOps';
 import {
   classifyWorkloadHealth, dockerCompositeContainerId, extractRawWorkloadId, listDockerStacks, listWorkloads,
   restartWorkload, rollbackK8sWorkload, startDockerContainer, stopDockerContainer,
@@ -33,7 +36,10 @@ import CreateContainerModal from '@/components/workloads/CreateContainerModal.vu
 import RecreateContainerModal from '@/components/workloads/RecreateContainerModal.vue';
 import ComposeStudioModal from '@/components/workloads/ComposeStudioModal.vue';
 import DockerContainerRemoveModal from '@/components/workloads/DockerContainerRemoveModal.vue';
+import K8sMultiPodLogsDrawer from '@/components/workloads/K8sMultiPodLogsDrawer.vue';
 import KubeSystemExecApprovalModal from '@/components/workloads/KubeSystemExecApprovalModal.vue';
+import SwarmNodesDrawer from '@/components/workloads/SwarmNodesDrawer.vue';
+import SwarmServiceDetailDrawer, { type SwarmDetailTab } from '@/components/workloads/SwarmServiceDetailDrawer.vue';
 import HelmReleasesTab from '@/components/workloads/HelmReleasesTab.vue';
 import K8sTopologyTab from '@/components/workloads/K8sTopologyTab.vue';
 import K8sRbacTab from '@/components/workloads/K8sRbacTab.vue';
@@ -126,8 +132,17 @@ const removeTarget = ref<WorkloadSummary | null>(null);
 const createContainerOpen = ref(false);
 const recreateTarget = ref<WorkloadSummary | null>(null);
 const kubeSysExecTarget = ref<{ workload: WorkloadSummary; container?: string } | null>(null);
+const swarmNodesOpen = ref(false);
+const swarmDetailTarget = ref<WorkloadSummary | null>(null);
+const swarmDetailTab = ref<SwarmDetailTab>('tasks');
+const multiPodLogsTarget = ref<{ kind: K8sMultiPodLogKind; namespace: string; name: string; clusterId?: string } | null>(null);
 const dockerBusyId = ref<string | null>(null);
 const explorerLiveCount = ref<number | null>(null);
+
+const canReadK8s = computed(() => auth.can(CAPABILITY.K8S_READ));
+const canReadDocker = computed(() => auth.can(CAPABILITY.DOCKER_READ));
+const canReadHosts = computed(() => auth.can(CAPABILITY.HOSTS_READ));
+const canReadSettings = computed(() => auth.isAdmin && auth.can(CAPABILITY.SETTINGS_MANAGE));
 
 const stackDeployOpen = ref(false);
 const editingStack = ref<DockerStackDto | null>(null);
@@ -321,15 +336,27 @@ async function loadAllWorkloads(): Promise<void> {
 
   try {
     const [wlRes, hostRes, clsRes, agentsRes, stacksRes, regsRes, settingsRes] = await Promise.all([
-      listWorkloads({ cluster_id: app.selectedClusterId, limit: 100 }, reqController.signal).catch(
-        (err) => ({ err }),
-      ),
-      listHosts({ limit: 100 }, reqController.signal).catch(() => null),
-      listClusters(100, reqController.signal).catch(() => null),
-      listConnectedAgents(reqController.signal).catch(() => null),
-      listDockerStacks({ limit: 100 }, reqController.signal).catch((err) => ({ err })),
-      listRegistries({ limit: 100 }, reqController.signal).catch((err) => ({ err })),
-      auth.isAdmin
+      canReadK8s.value || canReadDocker.value
+        ? listWorkloads({ cluster_id: app.selectedClusterId, limit: 100 }, reqController.signal).catch(
+            (err) => ({ err }),
+          )
+        : Promise.resolve({ data: { k8s_configured: false, items: [] } }),
+      canReadHosts.value
+        ? listHosts({ limit: 100 }, reqController.signal).catch(() => null)
+        : Promise.resolve(null),
+      canReadK8s.value
+        ? listClusters(100, reqController.signal).catch(() => null)
+        : Promise.resolve(null),
+      canReadHosts.value
+        ? listConnectedAgents(reqController.signal).catch(() => null)
+        : Promise.resolve(null),
+      canReadDocker.value
+        ? listDockerStacks({ limit: 100 }, reqController.signal).catch((err) => ({ err }))
+        : Promise.resolve({ data: [] as DockerStackDto[] }),
+      canReadDocker.value
+        ? listRegistries({ limit: 100 }, reqController.signal).catch((err) => ({ err }))
+        : Promise.resolve({ data: [] as ContainerRegistryDto[] }),
+      canReadSettings.value
         ? getWorkspaceSettings(reqController.signal).catch(() => null)
         : Promise.resolve(null),
     ]);
@@ -462,8 +489,16 @@ function upsertStackInList(nextStack: DockerStackDto): void {
 async function handleRestart(w: WorkloadSummary): Promise<void> {
   errorMessage.value = null;
   try {
-    await restartWorkload(w, app.selectedClusterId);
-    actionNotice.value = `Triggered restart for ${w.name}.`;
+    if (w.runtime === WORKLOAD_RUNTIME.SWARM) {
+      await updateSwarmService(extractRawWorkloadId(w), {
+        node_id: w.node_id ?? undefined,
+        force_update: true,
+      });
+      actionNotice.value = `Triggered rolling restart for Swarm service ${w.name}.`;
+    } else {
+      await restartWorkload(w, app.selectedClusterId);
+      actionNotice.value = `Triggered restart for ${w.name}.`;
+    }
     await loadAllWorkloads();
   } catch (err) {
     errorMessage.value = err instanceof Error ? err.message : 'Restart operation failed.';
@@ -473,12 +508,25 @@ async function handleRestart(w: WorkloadSummary): Promise<void> {
 async function handleRollback(w: WorkloadSummary): Promise<void> {
   errorMessage.value = null;
   try {
-    await rollbackK8sWorkload(w, undefined, app.selectedClusterId);
-    actionNotice.value = `Rolled back ${w.name} to previous ReplicaSet.`;
+    if (w.runtime === WORKLOAD_RUNTIME.SWARM) {
+      await updateSwarmService(extractRawWorkloadId(w), {
+        node_id: w.node_id ?? undefined,
+        rollback: true,
+      });
+      actionNotice.value = `Rolled back Swarm service ${w.name} to previous specification.`;
+    } else {
+      await rollbackK8sWorkload(w, undefined, app.selectedClusterId);
+      actionNotice.value = `Rolled back ${w.name} to previous ReplicaSet.`;
+    }
     await loadAllWorkloads();
   } catch (err) {
     errorMessage.value = err instanceof Error ? err.message : 'Rollback operation failed.';
   }
+}
+
+function openSwarmDetail(w: WorkloadSummary, tab: SwarmDetailTab = 'tasks'): void {
+  swarmDetailTab.value = tab;
+  swarmDetailTarget.value = w;
 }
 
 async function runDockerContainerOp(w: WorkloadSummary, verb: string, fn: (cid: string) => Promise<unknown>): Promise<void> {
@@ -586,6 +634,7 @@ watch(
     userSelectedTab.value = false; logsTarget.value = null; logsLive.value = false;
     statsTarget.value = null; removeTarget.value = null; createContainerOpen.value = false;
     recreateTarget.value = null; kubeSysExecTarget.value = null; resetExecState();
+    swarmNodesOpen.value = false; swarmDetailTarget.value = null; multiPodLogsTarget.value = null;
     explorerLiveCount.value = null; stackDeployOpen.value = false; editingStack.value = null;
     composeStudioOpen.value = false; composeStudioStack.value = null;
     void loadAllWorkloads();
@@ -603,6 +652,15 @@ onUnmounted(() => {
   <div class="view-container">
     <PageHeader title="Workloads">
       <template #actions>
+        <button
+          v-if="activeSection === 'workloads' && k8sSubView === 'resources' && canReadDocker && (activeTab === WORKLOAD_TAB.CONTAINERS || dockerNodes.length > 0)"
+          type="button"
+          class="btn btn-secondary btn-sm"
+          data-testid="open-swarm-nodes-btn"
+          @click="swarmNodesOpen = true"
+        >
+          <BaseIcon name="server" :size="14" /><span>Swarm Nodes</span>
+        </button>
         <button v-if="activeSection === 'workloads' && k8sSubView === 'resources' && auth.isOperatorOrHigher && activeTab !== WORKLOAD_TAB.CONTAINERS && k8sConfigured" type="button" class="btn btn-primary btn-sm" data-testid="open-k8s-apply-btn" @click="applyOpen = true">
           <BaseIcon name="plus" :size="14" /><span>Deploy YAML</span>
         </button>
@@ -730,6 +788,8 @@ onUnmounted(() => {
         @docker-pause="(w, pause) => void handleDockerPause(w, pause)"
         @docker-recreate="recreateTarget = $event"
         @docker-remove="removeTarget = $event"
+        @open-swarm-detail="(w, tab) => openSwarmDetail(w, tab)"
+        @open-multipod-logs="multiPodLogsTarget = $event"
         @notice="actionNotice = $event"
         @error="errorMessage = $event"
         @explorer-count-change="explorerLiveCount = $event"
@@ -835,6 +895,9 @@ onUnmounted(() => {
     <CreateContainerModal :open="createContainerOpen" :docker-nodes="dockerNodes" :registries="registries" :require-four-eyes="requireFourEyes" @close="createContainerOpen = false" @created="handleContainerCreated" />
     <RecreateContainerModal :open="Boolean(recreateTarget)" :workload="recreateTarget" :registries="registries" :require-four-eyes="requireFourEyes" @close="recreateTarget = null" @recreated="handleContainerRecreated" />
     <ComposeStudioModal :open="composeStudioOpen" :docker-nodes="dockerNodes" :registries="registries" :initial-stack="composeStudioStack" :initial-tab="composeStudioTab" :require-four-eyes="requireFourEyes" @close="composeStudioOpen = false; composeStudioStack = null" @saved="handleComposeStackSaved" @action-completed="() => void refreshStacksOnly()" @deleted="handleComposeStackDeleted" />
+    <SwarmNodesDrawer :open="swarmNodesOpen" :docker-nodes="dockerNodes" :require-four-eyes="requireFourEyes" @close="swarmNodesOpen = false" @updated="(msg) => { actionNotice = msg; void loadAllWorkloads(); }" />
+    <SwarmServiceDetailDrawer :open="Boolean(swarmDetailTarget)" :workload="swarmDetailTarget" :registries="registries" :initial-tab="swarmDetailTab" @close="swarmDetailTarget = null" @updated="(msg) => { actionNotice = msg; void loadAllWorkloads(); }" />
+    <K8sMultiPodLogsDrawer :open="Boolean(multiPodLogsTarget)" :cluster-id="multiPodLogsTarget?.clusterId" :kind="multiPodLogsTarget?.kind ?? 'deployment'" :namespace="multiPodLogsTarget?.namespace ?? 'default'" :name="multiPodLogsTarget?.name ?? ''" @close="multiPodLogsTarget = null" />
   </div>
 </template>
 

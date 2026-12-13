@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, useId, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
+import { DIAGNOSTICS_SUB_PANEL, type DiagnosticsSubPanelKind } from '@/api/hostDiagnostics';
 import type { HostSummaryDto } from '@/api/hosts';
 import { CAPABILITY } from '@/api/iam';
 import { SYSOPS_PANEL, type SysOpsPanelKind } from '@/api/sysops';
@@ -11,23 +12,37 @@ import HostFirewallPanel from '@/components/hosts/sysops/HostFirewallPanel.vue';
 import HostPackagesPanel from '@/components/hosts/sysops/HostPackagesPanel.vue';
 import HostSchedulesPanel from '@/components/hosts/sysops/HostSchedulesPanel.vue';
 import HostNginxPanel from '@/components/hosts/sysops/HostNginxPanel.vue';
+import HostNetProbePanel from '@/components/hosts/diagnostics/HostNetProbePanel.vue';
+import HostKernelJournalPanel from '@/components/hosts/diagnostics/HostKernelJournalPanel.vue';
+import HostSysctlPanel from '@/components/hosts/diagnostics/HostSysctlPanel.vue';
+import HostSshPosturePanel from '@/components/hosts/diagnostics/HostSshPosturePanel.vue';
+
+type CombinedSysOpsPanelKind = SysOpsPanelKind | DiagnosticsSubPanelKind;
 
 const HOST_STATUS = {
   ONLINE: 'online',
 } as const;
 
-const SUB_TABS: ReadonlyArray<{ id: SysOpsPanelKind; label: string; icon: string }> = [
+const SUB_TABS: ReadonlyArray<{ id: CombinedSysOpsPanelKind; label: string; icon: string }> = [
   { id: SYSOPS_PANEL.FIREWALL, label: 'Firewall', icon: 'shield' },
   { id: SYSOPS_PANEL.PACKAGES, label: 'OS Packages', icon: 'lucide:package' },
   { id: SYSOPS_PANEL.SCHEDULES, label: 'Cron & Timers', icon: 'lucide:clock' },
   { id: SYSOPS_PANEL.NGINX, label: 'Nginx Proxy', icon: 'globe' },
+  { id: DIAGNOSTICS_SUB_PANEL.NET_PROBE, label: 'Net Probe', icon: 'network' },
+  { id: DIAGNOSTICS_SUB_PANEL.KERNEL_JOURNAL, label: 'Kernel Journal', icon: 'terminal' },
+  { id: DIAGNOSTICS_SUB_PANEL.SYSCTL, label: 'Sysctl', icon: 'wrench' },
+  { id: DIAGNOSTICS_SUB_PANEL.SSH_POSTURE, label: 'SSH Posture', icon: 'key-round' },
 ];
 
-function normalizePanel(raw: unknown): SysOpsPanelKind | null {
+function normalizePanel(raw: unknown): CombinedSysOpsPanelKind | null {
   if (raw === SYSOPS_PANEL.FIREWALL) return SYSOPS_PANEL.FIREWALL;
   if (raw === SYSOPS_PANEL.PACKAGES) return SYSOPS_PANEL.PACKAGES;
   if (raw === SYSOPS_PANEL.SCHEDULES) return SYSOPS_PANEL.SCHEDULES;
   if (raw === SYSOPS_PANEL.NGINX) return SYSOPS_PANEL.NGINX;
+  if (raw === DIAGNOSTICS_SUB_PANEL.NET_PROBE) return DIAGNOSTICS_SUB_PANEL.NET_PROBE;
+  if (raw === DIAGNOSTICS_SUB_PANEL.KERNEL_JOURNAL) return DIAGNOSTICS_SUB_PANEL.KERNEL_JOURNAL;
+  if (raw === DIAGNOSTICS_SUB_PANEL.SYSCTL) return DIAGNOSTICS_SUB_PANEL.SYSCTL;
+  if (raw === DIAGNOSTICS_SUB_PANEL.SSH_POSTURE) return DIAGNOSTICS_SUB_PANEL.SSH_POSTURE;
   return null;
 }
 
@@ -43,19 +58,22 @@ const router = useRouter();
 const auth = useAuthStore();
 const hostSelectId = `sysops-host-${useId()}`;
 
+const canReadHosts = computed<boolean>(() => auth.can(CAPABILITY.HOSTS_READ));
 const canReadSysOps = computed<boolean>(() => auth.can(CAPABILITY.SYSOPS_READ));
 const canWriteSysOps = computed<boolean>(() => auth.can(CAPABILITY.SYSOPS_WRITE));
 const canReadNginx = computed<boolean>(() => auth.can(CAPABILITY.NGINX_READ));
 const canWriteNginx = computed<boolean>(() => auth.can(CAPABILITY.NGINX_WRITE));
 
 const visibleSubTabs = computed(() =>
-  SUB_TABS.filter((tab) =>
-    tab.id === SYSOPS_PANEL.NGINX ? canReadNginx.value : canReadSysOps.value,
-  ),
+  SUB_TABS.filter((tab) => {
+    if (tab.id === SYSOPS_PANEL.NGINX) return canReadNginx.value;
+    if (tab.id === DIAGNOSTICS_SUB_PANEL.NET_PROBE) return canReadHosts.value;
+    return canReadSysOps.value;
+  }),
 );
 const visibleSubTabKey = computed(() => visibleSubTabs.value.map((t) => t.id).join(','));
 
-function resolveAllowedPanel(raw: unknown): SysOpsPanelKind {
+function resolveAllowedPanel(raw: unknown): CombinedSysOpsPanelKind {
   const allowed = visibleSubTabs.value;
   const normalized = normalizePanel(raw);
   if (normalized && allowed.some((t) => t.id === normalized)) {
@@ -65,22 +83,37 @@ function resolveAllowedPanel(raw: unknown): SysOpsPanelKind {
 }
 
 const selectedNodeId = ref('');
-const activePanel = ref<SysOpsPanelKind>(resolveAllowedPanel(route.query.panel));
+const activePanel = ref<CombinedSysOpsPanelKind>(resolveAllowedPanel(route.query.panel));
 
-const canWriteActivePanel = computed<boolean>(() =>
-  activePanel.value === SYSOPS_PANEL.NGINX ? canWriteNginx.value : canWriteSysOps.value,
-);
+const canWriteActivePanel = computed<boolean>(() => {
+  if (activePanel.value === SYSOPS_PANEL.NGINX) return canWriteNginx.value;
+  if (
+    activePanel.value === DIAGNOSTICS_SUB_PANEL.NET_PROBE ||
+    activePanel.value === DIAGNOSTICS_SUB_PANEL.KERNEL_JOURNAL ||
+    activePanel.value === DIAGNOSTICS_SUB_PANEL.SSH_POSTURE
+  ) {
+    return true;
+  }
+  if (activePanel.value === DIAGNOSTICS_SUB_PANEL.SYSCTL) {
+    return (auth.isCustomPolicyOnly || (props.isAdmin && auth.isAdmin)) && canWriteSysOps.value;
+  }
+  return canWriteSysOps.value;
+});
 
 const firewallRef = ref<InstanceType<typeof HostFirewallPanel> | null>(null);
 const packagesRef = ref<InstanceType<typeof HostPackagesPanel> | null>(null);
 const schedulesRef = ref<InstanceType<typeof HostSchedulesPanel> | null>(null);
 const nginxRef = ref<InstanceType<typeof HostNginxPanel> | null>(null);
+const netProbeRef = ref<InstanceType<typeof HostNetProbePanel> | null>(null);
+const kernelJournalRef = ref<InstanceType<typeof HostKernelJournalPanel> | null>(null);
+const sysctlRef = ref<InstanceType<typeof HostSysctlPanel> | null>(null);
+const sshPostureRef = ref<InstanceType<typeof HostSshPosturePanel> | null>(null);
 
 const selectedHost = computed<HostSummaryDto | null>(
   () => props.hosts.find((h) => h.id === selectedNodeId.value) ?? null,
 );
 
-function syncUrl(nodeId: string, panel: SysOpsPanelKind): void {
+function syncUrl(nodeId: string, panel: CombinedSysOpsPanelKind): void {
   if (route.path !== '/hosts' || route.query.tab !== 'sysops') return;
   if (route.query.node === (nodeId || undefined) && route.query.panel === panel) return;
   void router.replace({
@@ -109,7 +142,7 @@ function pickInitialNode(): void {
   selectedNodeId.value = preferred?.id ?? '';
 }
 
-function selectPanel(panel: SysOpsPanelKind): void {
+function selectPanel(panel: CombinedSysOpsPanelKind): void {
   if (!visibleSubTabs.value.some((t) => t.id === panel)) return;
   activePanel.value = panel;
   syncUrl(selectedNodeId.value, panel);
@@ -126,8 +159,16 @@ function refresh(): void {
     void packagesRef.value?.refresh();
   } else if (activePanel.value === SYSOPS_PANEL.SCHEDULES) {
     void schedulesRef.value?.refresh();
-  } else {
+  } else if (activePanel.value === SYSOPS_PANEL.NGINX) {
     void nginxRef.value?.refresh();
+  } else if (activePanel.value === DIAGNOSTICS_SUB_PANEL.NET_PROBE) {
+    netProbeRef.value?.refresh();
+  } else if (activePanel.value === DIAGNOSTICS_SUB_PANEL.KERNEL_JOURNAL) {
+    kernelJournalRef.value?.refresh();
+  } else if (activePanel.value === DIAGNOSTICS_SUB_PANEL.SYSCTL) {
+    sysctlRef.value?.refresh();
+  } else if (activePanel.value === DIAGNOSTICS_SUB_PANEL.SSH_POSTURE) {
+    sshPostureRef.value?.refresh();
   }
 }
 
@@ -292,6 +333,31 @@ defineExpose({ refresh });
       ref="nginxRef"
       :host="selectedHost"
       :is-admin="canWriteNginx"
+      :workspace-id="workspaceId"
+    />
+    <HostNetProbePanel
+      v-else-if="activePanel === DIAGNOSTICS_SUB_PANEL.NET_PROBE && canReadHosts"
+      ref="netProbeRef"
+      :host="selectedHost"
+      :workspace-id="workspaceId"
+    />
+    <HostKernelJournalPanel
+      v-else-if="activePanel === DIAGNOSTICS_SUB_PANEL.KERNEL_JOURNAL && canReadSysOps"
+      ref="kernelJournalRef"
+      :host="selectedHost"
+      :workspace-id="workspaceId"
+    />
+    <HostSysctlPanel
+      v-else-if="activePanel === DIAGNOSTICS_SUB_PANEL.SYSCTL && canReadSysOps"
+      ref="sysctlRef"
+      :host="selectedHost"
+      :is-admin="isAdmin || auth.isCustomPolicyOnly"
+      :workspace-id="workspaceId"
+    />
+    <HostSshPosturePanel
+      v-else-if="activePanel === DIAGNOSTICS_SUB_PANEL.SSH_POSTURE && canReadSysOps"
+      ref="sshPostureRef"
+      :host="selectedHost"
       :workspace-id="workspaceId"
     />
   </div>

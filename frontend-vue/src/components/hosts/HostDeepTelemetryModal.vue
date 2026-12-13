@@ -9,6 +9,7 @@ import {
   type HostMountTelemetryDto,
   type HostProcessTelemetryDto,
 } from '@/api/hosts';
+import { CAPABILITY, RESOURCE_KIND } from '@/api/iam';
 import type { HostSummaryDto } from '@/api/hosts';
 import {
   ACTION_HOST_PROCESS_SIGNAL,
@@ -25,6 +26,7 @@ import { useAuthStore } from '@/stores/authStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import EmptyState from '@/components/common/EmptyState.vue';
 import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
+import HostSocketSummaryCard from '@/components/hosts/HostSocketSummaryCard.vue';
 import MetricBar from '@/components/common/MetricBar.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
 import {
@@ -76,6 +78,14 @@ const { openingExecId, execError, openDockerContainerShell, resetExecState } = u
 const titleId = `deep-tel-title-${useId()}`;
 
 const activeTab = ref<TelemetryTab>(TELEMETRY_TAB.CPU_MEM);
+const canReadHostSockets = computed(() =>
+  Boolean(props.host?.id) &&
+  auth.can(CAPABILITY.HOSTS_READ, {
+    resourceKind: RESOURCE_KIND.NODE,
+    resourceId: props.host?.id,
+    clusterId: props.host?.cluster_id ?? null,
+  }),
+);
 const procSort = ref<ProcSort>(PROC_SORT.CPU);
 const procSearch = ref('');
 const loading = ref(false);
@@ -574,34 +584,14 @@ onUnmounted(() => {
               <button type="button" class="btn btn-ghost btn-xs" @click="signalNotice = null">Dismiss</button>
             </div>
 
-            <section
-              v-if="signalTarget"
-              class="panel-card proc-confirm-card"
-              data-testid="proc-signal-confirm-panel"
-              aria-label="Confirm process signal"
-            >
+            <section v-if="signalTarget" class="panel-card proc-confirm-card" data-testid="proc-signal-confirm-panel" aria-label="Confirm process signal">
               <div class="proc-confirm-head">
                 <div class="head-title-row">
-                  <span
-                    class="badge font-mono"
-                    :class="signalTarget.signal === HOST_PROCESS_SIGNAL.SIGKILL ? 'badge-rose' : 'badge-amber'"
-                  >
-                    {{ signalTarget.signal }}
-                  </span>
-                  <strong class="spec-val">
-                    Signal {{ signalTarget.proc.name }} (PID {{ signalTarget.proc.pid }})
-                  </strong>
-                  <span class="sub-copy font-mono">
-                    ticks:{{ signalTarget.proc.start_time_ticks }}
-                  </span>
+                  <span class="badge font-mono" :class="signalTarget.signal === HOST_PROCESS_SIGNAL.SIGKILL ? 'badge-rose' : 'badge-amber'">{{ signalTarget.signal }}</span>
+                  <strong class="spec-val">Signal {{ signalTarget.proc.name }} (PID {{ signalTarget.proc.pid }})</strong>
+                  <span class="sub-copy font-mono">ticks:{{ signalTarget.proc.start_time_ticks }}</span>
                 </div>
-                <button
-                  type="button"
-                  class="btn btn-ghost icon-btn"
-                  aria-label="Cancel process signal"
-                  :disabled="signalSubmitting"
-                  @click="closeSignalConfirm"
-                >
+                <button type="button" class="btn btn-ghost icon-btn" aria-label="Cancel process signal" :disabled="signalSubmitting" @click="closeSignalConfirm">
                   <BaseIcon name="x" :size="14" />
                 </button>
               </div>
@@ -617,15 +607,7 @@ onUnmounted(() => {
               <div v-if="signalError" class="alert-banner" role="alert" data-testid="proc-signal-error">
                 <BaseIcon name="alert-circle" :size="15" />
                 <span class="flex-1">{{ signalError }}</span>
-                <button
-                  v-if="signalConflict"
-                  type="button"
-                  class="btn btn-secondary btn-xs"
-                  :disabled="loading || signalSubmitting"
-                  @click="closeSignalConfirm(); loadTelemetry(true)"
-                >
-                  Refresh Processes
-                </button>
+                <button v-if="signalConflict" type="button" class="btn btn-secondary btn-xs" :disabled="loading || signalSubmitting" @click="closeSignalConfirm(); loadTelemetry(true)">Refresh Processes</button>
               </div>
               <FourEyesApprovalBar
                 v-model="signalApprovalId"
@@ -640,22 +622,8 @@ onUnmounted(() => {
                 :disabled="signalSubmitting"
               />
               <div class="proc-confirm-actions">
-                <button
-                  type="button"
-                  class="btn btn-secondary btn-sm"
-                  :disabled="signalSubmitting"
-                  @click="closeSignalConfirm"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  class="btn btn-sm"
-                  :class="signalTarget.signal === HOST_PROCESS_SIGNAL.SIGKILL ? 'btn-danger' : 'btn-primary'"
-                  data-testid="proc-signal-confirm-btn"
-                  :disabled="!canConfirmSignal"
-                  @click="confirmProcessSignal"
-                >
+                <button type="button" class="btn btn-secondary btn-sm" :disabled="signalSubmitting" @click="closeSignalConfirm">Cancel</button>
+                <button type="button" class="btn btn-sm" :class="signalTarget.signal === HOST_PROCESS_SIGNAL.SIGKILL ? 'btn-danger' : 'btn-primary'" data-testid="proc-signal-confirm-btn" :disabled="!canConfirmSignal" @click="confirmProcessSignal">
                   <span v-if="signalSubmitting" class="spinner" aria-hidden="true" />
                   <span>{{ signalSubmitting ? 'Signaling...' : `Send ${signalTarget.signal}` }}</span>
                 </button>
@@ -863,6 +831,8 @@ onUnmounted(() => {
                 </table>
               </div>
             </section>
+
+            <HostSocketSummaryCard v-if="canReadHostSockets" :host="host" />
           </template>
 
           <template v-else-if="snapshot && activeTab === TELEMETRY_TAB.CONTAINERS">

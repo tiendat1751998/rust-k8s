@@ -1,10 +1,11 @@
-import { ApiError, apiClient, type ApiEnvelope, type RequestOptions } from '@/api/client';
+import { ApiError, apiClient, requireWorkspaceId, type ApiEnvelope, type ApiErrorEnvelope, type RequestOptions } from '@/api/client';
 import { sanitizeStepUpToken } from '@/api/dockerOps';
 import { NIL_CLUSTER_UUID, normalizeClusterTargetId, type HelmManifestResourceDto, type K8sManifestDiffDocDto } from '@/api/k8sExtended';
 import {
   K8S_EXPLORER_KIND, K8S_EXPLORER_KINDS_LIST, MAX_K8S_EXPLORER_LIMIT, isClusterScopedExplorerKind,
-  k8sExplorerCanonicalKind, normalizeK8sExplorerKind, type K8sExplorerKind, type K8sExplorerListResponse,
+  k8sExplorerCanonicalKind, normalizeK8sExplorerKind, type K8sExplorerItemDto, type K8sExplorerKind, type K8sExplorerListResponse,
 } from '@/api/workloads';
+import { useAuthStore } from '@/stores/authStore';
 
 const enc = encodeURIComponent;
 
@@ -639,4 +640,362 @@ export function upgradeHelmRelease(ns: string, name: string, payload: HelmReleas
   const cleanNs = ns.trim();
   const cleanName = name.trim();
   return submitHelmDeploy(`/api/v1/workloads/helm/releases/${enc(cleanNs)}/${enc(cleanName)}/upgrade`, cleanNs, cleanName, buildHelmMutateBody(payload), STEP_UP_HELM_UPGRADE, 'Upgrade', stepUpToken, opts);
+}
+
+// =============================================================================
+// Stage 9 M9.4 — K8s Secret Create, Multi-Pod SSE Log Multiplexer & 5-Kind Explorer Details
+// =============================================================================
+
+export const CREATE_K8S_SECRET_TYPE = {
+  OPAQUE: 'Opaque',
+  DOCKER_CONFIG_JSON: 'kubernetes.io/dockerconfigjson',
+  TLS: 'kubernetes.io/tls',
+} as const;
+export type CreateK8sSecretType = (typeof CREATE_K8S_SECRET_TYPE)[keyof typeof CREATE_K8S_SECRET_TYPE];
+
+export const K8S_MULTIPOD_LOG_KIND = {
+  DEPLOYMENT: 'deployment',
+  STATEFUL_SET: 'statefulset',
+  DAEMON_SET: 'daemonset',
+  JOB: 'job',
+} as const;
+export type K8sMultiPodLogKind = (typeof K8S_MULTIPOD_LOG_KIND)[keyof typeof K8S_MULTIPOD_LOG_KIND];
+
+export const K8S_EXPLORER_DETAIL_KIND = {
+  JOB: 'job',
+  STATEFUL_SET: 'stateful_set',
+  DAEMON_SET: 'daemon_set',
+  INGRESS: 'ingress',
+  PVC: 'pvc',
+} as const;
+export type K8sExplorerDetailKind = (typeof K8S_EXPLORER_DETAIL_KIND)[keyof typeof K8S_EXPLORER_DETAIL_KIND];
+
+export const MAX_MULTIPOD_LOG_BUFFER_LINES = 2_000;
+export const K8S_MULTIPOD_TAIL_BOUNDS = { MIN: 10, DEFAULT: 100, MAX: 500 } as const;
+
+const MULTIPOD_SSE_EVENT = {
+  PODS: 'pods',
+  LOG: 'log',
+  ERROR: 'error',
+  DONE: 'done',
+} as const;
+
+export interface CreateK8sSecretRequest {
+  cluster_id?: string;
+  namespace: string;
+  name: string;
+  secret_type: CreateK8sSecretType;
+  entries: SecretEntryInput[];
+  immutable?: boolean;
+  labels?: Record<string, string>;
+}
+
+export interface K8sSecretCreateResponse {
+  created: boolean;
+  cluster_id: string;
+  name: string;
+  namespace: string;
+  secret_type: string;
+  keys: string[];
+  keys_count: number;
+  resource_version: string | null;
+  immutable: boolean;
+}
+
+export interface MultiplexPodSummary {
+  name: string;
+  phase: string;
+  container: string | null;
+  ready: boolean;
+}
+
+export interface MultiplexPodsHeaderEvent {
+  matched_pods: number;
+  streaming_pods: number;
+  truncated: boolean;
+  pods: MultiplexPodSummary[];
+}
+
+export interface MultiplexLogLineEvent {
+  pod: string;
+  container: string | null;
+  ts: string | null;
+  line: string;
+}
+
+export interface StreamK8sWorkloadLogsParams {
+  kind: K8sMultiPodLogKind;
+  namespace: string;
+  name: string;
+  clusterId?: string;
+  container?: string;
+  tailLines?: number;
+  follow?: boolean;
+  timestamps?: boolean;
+}
+
+export interface StreamK8sWorkloadLogsCallbacks {
+  onPodsHeader?: (header: MultiplexPodsHeaderEvent) => void;
+  onLogLine?: (entry: MultiplexLogLineEvent) => void;
+  onStreamError?: (message: string) => void;
+}
+
+export interface K8sContainerImageDto { name: string; image: string }
+export interface K8sConditionDto {
+  condition_type: string; status: string;
+  reason?: string | null; message?: string | null; last_transition_time?: string | null;
+}
+export interface K8sVolumeClaimTemplateDto {
+  name: string; storage_class_name?: string | null; access_modes: string[]; storage_request?: string | null;
+}
+export interface JobStructuredDetail {
+  detail_kind: typeof K8S_EXPLORER_DETAIL_KIND.JOB;
+  completions: number | null; parallelism: number | null; backoff_limit: number | null;
+  active_deadline_seconds: number | null; ttl_seconds_after_finished: number | null;
+  completion_mode: string | null; suspend: boolean; active: number; succeeded: number; failed: number;
+  start_time: string | null; completion_time: string | null;
+  conditions: K8sConditionDto[]; containers: K8sContainerImageDto[];
+}
+export interface StatefulSetStructuredDetail {
+  detail_kind: typeof K8S_EXPLORER_DETAIL_KIND.STATEFUL_SET;
+  service_name: string | null; pod_management_policy: string | null; update_strategy: string | null;
+  replicas: number; ready_replicas: number; current_replicas: number; updated_replicas: number; available_replicas: number;
+  current_revision: string | null; update_revision: string | null;
+  volume_claim_templates: K8sVolumeClaimTemplateDto[]; containers: K8sContainerImageDto[];
+}
+export interface DaemonSetStructuredDetail {
+  detail_kind: typeof K8S_EXPLORER_DETAIL_KIND.DAEMON_SET;
+  update_strategy: string | null; desired_number_scheduled: number; current_number_scheduled: number;
+  number_ready: number; updated_number_scheduled: number; number_available: number; number_misscheduled: number;
+  node_selector: Record<string, string>; tolerations_count: number; containers: K8sContainerImageDto[];
+}
+export interface IngressBackendDto { service_name: string; service_port?: string | null }
+export interface IngressPathDto { path: string; path_type: string; backend?: IngressBackendDto | null }
+export interface IngressRuleDto { host?: string | null; paths: IngressPathDto[] }
+export interface IngressTlsDto { hosts: string[]; secret_name?: string | null }
+export interface IngressLoadBalancerAddressDto { ip?: string | null; hostname?: string | null }
+export interface IngressStructuredDetail {
+  detail_kind: typeof K8S_EXPLORER_DETAIL_KIND.INGRESS;
+  ingress_class_name: string | null; rules: IngressRuleDto[]; tls: IngressTlsDto[];
+  load_balancer_addresses: IngressLoadBalancerAddressDto[]; default_backend: IngressBackendDto | null;
+}
+export interface PvcStructuredDetail {
+  detail_kind: typeof K8S_EXPLORER_DETAIL_KIND.PVC;
+  phase: string; volume_name: string | null; storage_class_name: string | null; volume_mode: string | null;
+  access_modes: string[]; requested_storage: string | null; capacity_storage: string | null;
+  conditions: K8sConditionDto[];
+}
+export type K8sResourceStructuredDetails =
+  | JobStructuredDetail
+  | StatefulSetStructuredDetail
+  | DaemonSetStructuredDetail
+  | IngressStructuredDetail
+  | PvcStructuredDetail;
+
+export interface K8sExplorerDetailResponse {
+  cluster_id: string;
+  item: K8sExplorerItemDto;
+  resource_version: string | null;
+  uid: string | null;
+  labels: Record<string, string>;
+  annotations_count: number;
+  details?: K8sResourceStructuredDetails | null;
+}
+
+const EXTENDED_INSPECTABLE_SET: ReadonlySet<K8sOpsExplorerKind> = new Set([
+  K8S_OPS_EXPLORER_KIND.JOB,
+  K8S_OPS_EXPLORER_KIND.STATEFULSET,
+  K8S_OPS_EXPLORER_KIND.DAEMONSET,
+  K8S_OPS_EXPLORER_KIND.INGRESS,
+  K8S_OPS_EXPLORER_KIND.PVC,
+]);
+
+export function isExtendedInspectableK8sKind(kind: K8sOpsExplorerKind | string): boolean {
+  return EXTENDED_INSPECTABLE_SET.has(normalizeK8sOpsKind(kind));
+}
+
+export function toK8sMultiPodLogKind(kind: K8sOpsExplorerKind | string): K8sMultiPodLogKind | null {
+  const norm = normalizeK8sOpsKind(kind);
+  if (norm === K8S_OPS_EXPLORER_KIND.DEPLOYMENT) return K8S_MULTIPOD_LOG_KIND.DEPLOYMENT;
+  if (norm === K8S_OPS_EXPLORER_KIND.STATEFULSET) return K8S_MULTIPOD_LOG_KIND.STATEFUL_SET;
+  if (norm === K8S_OPS_EXPLORER_KIND.DAEMONSET) return K8S_MULTIPOD_LOG_KIND.DAEMON_SET;
+  if (norm === K8S_OPS_EXPLORER_KIND.JOB) return K8S_MULTIPOD_LOG_KIND.JOB;
+  return null;
+}
+
+export function createK8sSecret(
+  payload: CreateK8sSecretRequest,
+  stepUpToken?: string,
+  opts: K8sOpsCallOptions = {},
+): Promise<ApiEnvelope<K8sSecretCreateResponse>> {
+  const cid = cleanCid(payload.cluster_id);
+  const ns = payload.namespace.trim();
+  const name = payload.name.trim();
+  const body: CreateK8sSecretRequest = {
+    ...(cid ? { cluster_id: cid } : {}),
+    namespace: ns,
+    name,
+    secret_type: payload.secret_type,
+    entries: payload.entries.map((e) => ({ key: e.key.trim(), encoding: e.encoding, value: e.value })),
+    ...(payload.immutable ? { immutable: true } : {}),
+    ...(payload.labels && Object.keys(payload.labels).length > 0 ? { labels: payload.labels } : {}),
+  };
+  return apiClient.request<K8sSecretCreateResponse>(
+    '/api/v1/workloads/k8s/secrets',
+    govOpts('POST', {
+      body,
+      stepUpToken,
+      callOpts: opts,
+      stepUpMeta: {
+        action: STEP_UP_K8S_SECRET_MUTATE,
+        targetId: `${cid ?? NIL_CLUSTER_UUID}:${ns}:${name}`,
+        summary: `Create Kubernetes Secret (${ns}/${name})`,
+      },
+    }),
+  );
+}
+
+export function getK8sExplorerDetail(
+  kind: K8sOpsExplorerKind | string,
+  namespace: string | null | undefined,
+  name: string,
+  clusterId?: string,
+  signal?: AbortSignal,
+): Promise<ApiEnvelope<K8sExplorerDetailResponse>> {
+  const canonical = k8sOpsCanonicalKind(kind);
+  const seg = effNs(kind, namespace);
+  return apiClient.request<K8sExplorerDetailResponse>(
+    `/api/v1/workloads/k8s/explorer/${enc(canonical)}/${enc(seg)}/${enc(name.trim())}${cidQs(clusterId)}`,
+    { method: 'GET', signal },
+  );
+}
+
+function parseSseHttpErr(resp: Response, text: string): ApiError {
+  if (text) {
+    try {
+      const parsed = JSON.parse(text) as ApiErrorEnvelope;
+      if (parsed?.error) {
+        return new ApiError({
+          status: resp.status,
+          code: parsed.error.code || 'INTERNAL_ERROR',
+          message: parsed.error.message || `Stream failed (${resp.status})`,
+          requestId: parsed.error.request_id,
+        });
+      }
+    } catch {
+      // Fallback to status message below.
+    }
+  }
+  return new ApiError({
+    status: resp.status,
+    code: resp.status === 401 ? 'UNAUTHORIZED' : resp.status === 403 ? 'FORBIDDEN' : 'INTERNAL_ERROR',
+    message: text.trim() || `Multi-pod log stream failed (${resp.status})`,
+  });
+}
+
+function dispatchMultiPodBlock(rawBlock: string, callbacks: StreamK8sWorkloadLogsCallbacks): void {
+  let eventName = '';
+  const dataLines: string[] = [];
+  for (const rawLine of rawBlock.split('\n')) {
+    if (!rawLine || rawLine.startsWith(':')) continue;
+    const idx = rawLine.indexOf(':');
+    const field = idx === -1 ? rawLine : rawLine.slice(0, idx);
+    let val = idx === -1 ? '' : rawLine.slice(idx + 1);
+    if (val.startsWith(' ')) val = val.slice(1);
+    if (field === 'event') eventName = val.trim().toLowerCase();
+    else if (field === 'data') dataLines.push(val);
+  }
+  if (dataLines.length === 0) return;
+  let parsed: Record<string, unknown>;
+  try {
+    const raw = JSON.parse(dataLines.join('\n')) as unknown;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
+    parsed = raw as Record<string, unknown>;
+  } catch {
+    return;
+  }
+  if (eventName === MULTIPOD_SSE_EVENT.PODS) {
+    callbacks.onPodsHeader?.({
+      matched_pods: Number(parsed.matched_pods ?? 0),
+      streaming_pods: Number(parsed.streaming_pods ?? 0),
+      truncated: Boolean(parsed.truncated),
+      pods: Array.isArray(parsed.pods) ? (parsed.pods as MultiplexPodSummary[]) : [],
+    });
+  } else if (eventName === MULTIPOD_SSE_EVENT.LOG) {
+    callbacks.onLogLine?.({
+      pod: typeof parsed.pod === 'string' ? parsed.pod : '',
+      container: typeof parsed.container === 'string' ? parsed.container : null,
+      ts: typeof parsed.ts === 'string' ? parsed.ts : null,
+      line: typeof parsed.line === 'string' ? parsed.line : '',
+    });
+  } else if (eventName === MULTIPOD_SSE_EVENT.ERROR) {
+    const msg = typeof parsed.message === 'string' && parsed.message.trim() ? parsed.message.trim() : 'Multi-pod log stream error.';
+    callbacks.onStreamError?.(msg);
+  }
+}
+
+export async function streamK8sWorkloadLogs(
+  params: StreamK8sWorkloadLogsParams,
+  callbacks: StreamK8sWorkloadLogsCallbacks,
+  signal?: AbortSignal,
+): Promise<void> {
+  const auth = useAuthStore();
+  const qs = buildQs({
+    cluster_id: cleanCid(params.clusterId),
+    container: params.container?.trim() || undefined,
+    tail_lines: String(clampInt(params.tailLines ?? K8S_MULTIPOD_TAIL_BOUNDS.DEFAULT, K8S_MULTIPOD_TAIL_BOUNDS.MIN, K8S_MULTIPOD_TAIL_BOUNDS.MAX)),
+    follow: params.follow !== undefined ? String(params.follow) : undefined,
+    timestamps: params.timestamps !== undefined ? String(params.timestamps) : undefined,
+  });
+  const url = `/api/v1/workloads/k8s/workloads/${enc(params.kind)}/${enc(params.namespace.trim())}/${enc(params.name.trim())}/logs${qs}`;
+
+  async function openResp(retried: boolean, tokenOverride?: string | null): Promise<Response> {
+    const headers = new Headers({ Accept: 'text/event-stream', 'X-Workspace-Id': requireWorkspaceId(auth.workspaceId) });
+    const tok = tokenOverride ?? auth.accessToken;
+    if (tok) headers.set('Authorization', `Bearer ${tok}`);
+    const resp = await fetch(url, { method: 'GET', credentials: 'include', headers, signal });
+    if (resp.status === 401 && !retried) {
+      const txt = await resp.text().catch(() => '');
+      const apiErr = parseSseHttpErr(resp, txt);
+      if (apiErr.code === 'TOKEN_EXPIRED' || apiErr.code === 'UNAUTHORIZED') {
+        const refreshed = await apiClient.refreshAccessToken();
+        if (refreshed && !signal?.aborted) return openResp(true, refreshed);
+      }
+      throw apiErr;
+    }
+    return resp;
+  }
+
+  const resp = await openResp(false);
+  if (!resp.ok) {
+    throw parseSseHttpErr(resp, await resp.text().catch(() => ''));
+  }
+  if (!resp.body) return;
+
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (signal?.aborted) break;
+      if (done) {
+        buffer += decoder.decode().replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+        break;
+      }
+      if (value) {
+        buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+      }
+      let sep = buffer.indexOf('\n\n');
+      while (sep !== -1) {
+        dispatchMultiPodBlock(buffer.slice(0, sep), callbacks);
+        buffer = buffer.slice(sep + 2);
+        sep = buffer.indexOf('\n\n');
+      }
+    }
+    const trailing = buffer.trim();
+    if (trailing && !signal?.aborted) dispatchMultiPodBlock(trailing, callbacks);
+  } finally {
+    reader.releaseLock();
+  }
 }

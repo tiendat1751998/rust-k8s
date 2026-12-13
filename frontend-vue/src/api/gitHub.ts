@@ -587,7 +587,7 @@ function buildGovernanceRequestOpts(
   method: 'POST' | 'PUT' | 'DELETE',
   body: unknown,
   opts: GitHubCallOptions | undefined,
-  stepUpMeta: { action: string; targetId: string; summary: string },
+  stepUpMeta: { action: string; targetId?: string; summary: string },
 ): RequestOptions {
   return {
     method,
@@ -596,7 +596,7 @@ function buildGovernanceRequestOpts(
     stepUpToken: opts?.stepUpToken,
     approvalRequestId: opts?.approvalRequestId?.trim() || undefined,
     stepUpAction: stepUpMeta.action,
-    stepUpTargetId: stepUpMeta.targetId,
+    ...(stepUpMeta.targetId ? { stepUpTargetId: stepUpMeta.targetId } : {}),
     stepUpSummary: stepUpMeta.summary,
   };
 }
@@ -788,6 +788,62 @@ export function listGitWebhookDeliveries(
   return apiClient.request<GitCursorListResponse<GitWebhookDeliveryDto>>(
     `/api/v1/git-hub/deliveries${q ? `?${q}` : ''}`,
     { method: 'GET', signal },
+  );
+}
+
+export interface ReplayDeliveryReleaseDto {
+  app_id: string;
+  app_slug: string;
+  release_id: string;
+  release_number: number;
+  branch: string;
+  commit_sha: string | null;
+  trigger_source: string;
+}
+
+export interface ReplayGitWebhookDeliveryResponse {
+  delivery_id: string;
+  provider_id: string;
+  trigger_source: string;
+  triggered_releases: ReplayDeliveryReleaseDto[];
+  skipped_unauthorized_count: number;
+  skipped_conflict_count: number;
+  matched_count: number;
+}
+
+export interface ReplayGitWebhookDeliveryOptions extends GitHubCallOptions {
+  linkedDeployAppId?: string | null;
+}
+
+const REPLAYABLE_EVENT_KINDS: ReadonlySet<string> = new Set(['push', 'tag_push']);
+
+export function isDeliveryReplayable(delivery: GitWebhookDeliveryDto): boolean {
+  if (!delivery.signature_valid) return false;
+  if (!REPLAYABLE_EVENT_KINDS.has(delivery.event_kind.trim().toLowerCase())) return false;
+  const summary = delivery.payload_summary_json;
+  if (
+    summary &&
+    typeof summary === 'object' &&
+    (summary as Record<string, unknown>).ref_deleted === true
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function replayGitWebhookDelivery(
+  deliveryId: string,
+  opts?: ReplayGitWebhookDeliveryOptions,
+): Promise<ApiEnvelope<ReplayGitWebhookDeliveryResponse>> {
+  const cleanId = deliveryId.trim();
+  const linkedAppId = opts?.linkedDeployAppId?.trim() || undefined;
+  return apiClient.request<ReplayGitWebhookDeliveryResponse>(
+    `/api/v1/git-hub/deliveries/${enc(cleanId)}/replay`,
+    buildGovernanceRequestOpts('POST', undefined, opts, {
+      action: 'deploy.app.trigger',
+      ...(linkedAppId ? { targetId: linkedAppId } : {}),
+      summary: `Replay Git Webhook Delivery (${cleanId.slice(0, 8)})`,
+    }),
   );
 }
 

@@ -26,6 +26,8 @@ import {
   validateDeployDockerNetworkClient,
   validateDeployHealthcheckPathClient,
   validateDeployVolumeBindingClient,
+  validateTagPatternClient,
+  validateWatchPathsClient,
   type CreateDeployAppRequest,
   type DeployAppDto,
   type DeployBuildKind,
@@ -113,6 +115,9 @@ const cpuMillicores = ref<string | number>('');
 const dockerNetwork = ref('');
 const volumeBindings = ref<DeployVolumeBinding[]>([]);
 const allowExistingVolumes = ref(false);
+const watchPaths = ref<string[]>([]);
+const tagPattern = ref('');
+const clearTagPattern = ref(false);
 
 const submitting = ref(false);
 const errorMessage = ref<string | null>(null);
@@ -233,6 +238,8 @@ const approvalPayload = computed<Record<string, unknown> | null>(() => {
       : (ex?.healthcheck_timeout_secs ?? DEFAULT_DEPLOY_HEALTHCHECK_TIMEOUT_SECS),
     auto_deploy: autoDeploy.value,
     require_approval: requireApproval.value,
+    watch_paths: watchPaths.value,
+    tag_pattern: clearTagPattern.value ? null : tagPattern.value.trim() || ex?.tag_pattern || null,
     target_port: isK8sKind.value ? null : clearPorts.value ? null : parseOptPort(targetPort.value) ?? ex?.target_port ?? null,
     host_port: isK8sKind.value ? null : clearPorts.value ? null : parseOptPort(hostPort.value) ?? ex?.host_port ?? null,
   };
@@ -241,6 +248,7 @@ const approvalPayload = computed<Record<string, unknown> | null>(() => {
         clear_memory_mb: clearMemoryMb,
         clear_cpu_millicores: clearCpuMillicores,
         clear_docker_network: clearDockerNetwork,
+        clear_tag_pattern: clearTagPattern.value,
       })
     : buildDeployAppCreateApprovalPayload(specInput);
 });
@@ -333,6 +341,12 @@ const validationError = computed<string | null>(() => {
       }
     }
   }
+  const wpErr = validateWatchPathsClient(watchPaths.value);
+  if (wpErr) return wpErr;
+  if (!clearTagPattern.value) {
+    const tagErr = validateTagPatternClient(tagPattern.value);
+    if (tagErr) return tagErr;
+  }
   if (requiresGovernance.value && !auth.canBypassFourEyes) {
     if (!APPROVAL_UUID_REGEX.test(approvalRequestId.value.trim())) {
       return 'Approved 4-Eyes ticket UUID is required in Team 4-Eyes mode.';
@@ -365,6 +379,7 @@ function hydrateFromProps(): void {
   clearDeployToken.value = false;
   clearPorts.value = false;
   clearPublicDomain.value = false;
+  clearTagPattern.value = false;
   if (props.app) {
     name.value = props.app.name;
     slug.value = props.app.slug;
@@ -400,6 +415,8 @@ function hydrateFromProps(): void {
       read_only: Boolean(v.read_only),
     }));
     allowExistingVolumes.value = Boolean(props.app.allow_existing_volumes);
+    watchPaths.value = Array.isArray(props.app.watch_paths) ? [...props.app.watch_paths] : [];
+    tagPattern.value = props.app.tag_pattern ?? '';
   } else {
     name.value = '';
     slug.value = '';
@@ -430,6 +447,8 @@ function hydrateFromProps(): void {
     dockerNetwork.value = '';
     volumeBindings.value = [];
     allowExistingVolumes.value = false;
+    watchPaths.value = [];
+    tagPattern.value = '';
   }
 }
 
@@ -653,6 +672,12 @@ async function handleSubmit(): Promise<void> {
           : publicDomain.value.trim()
             ? { public_domain: publicDomain.value.trim() }
             : {}),
+        watch_paths: watchPaths.value,
+        ...(clearTagPattern.value
+          ? { clear_tag_pattern: true }
+          : tagPattern.value.trim()
+            ? { tag_pattern: tagPattern.value.trim() }
+            : {}),
       };
       const res = await updateDeployApp(props.app.id, req, stepUpToken, {
         approvalRequestId: cleanApproval,
@@ -689,6 +714,8 @@ async function handleSubmit(): Promise<void> {
         ...(parsedTargetPort !== null ? { target_port: parsedTargetPort } : {}),
         ...(parsedHostPort !== null ? { host_port: parsedHostPort } : {}),
         ...(publicDomain.value.trim() ? { public_domain: publicDomain.value.trim() } : {}),
+        ...(watchPaths.value.length > 0 ? { watch_paths: watchPaths.value } : {}),
+        ...(tagPattern.value.trim() ? { tag_pattern: tagPattern.value.trim() } : {}),
       };
       const res = await createDeployApp(req, stepUpToken, {
         approvalRequestId: cleanApproval,
@@ -855,7 +882,6 @@ async function handleSubmit(): Promise<void> {
           </div>
 
           <DeployAdvancedConfigSection
-            v-if="!isK8sKind"
             v-model:healthcheck-kind="healthcheckKind"
             v-model:healthcheck-path="healthcheckPath"
             v-model:healthcheck-timeout-secs="healthcheckTimeoutSecs"
@@ -865,6 +891,12 @@ async function handleSubmit(): Promise<void> {
             v-model:docker-network="dockerNetwork"
             v-model:volume-bindings="volumeBindings"
             v-model:allow-existing-volumes="allowExistingVolumes"
+            v-model:watch-paths="watchPaths"
+            v-model:tag-pattern="tagPattern"
+            v-model:clear-tag-pattern="clearTagPattern"
+            :is-k8s="isK8sKind"
+            :is-edit-mode="isEditMode"
+            :has-saved-tag-pattern="Boolean(app?.tag_pattern)"
             :is-dockerfile="isDockerfileKind"
             :allow-bind-mounts="allowBindMounts"
             :disabled="submitting"

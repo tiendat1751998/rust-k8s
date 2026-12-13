@@ -1,7 +1,10 @@
+import { ACTION_BACKUP_ETCD_POLICY_MUTATE } from '@/api/approvals';
 import { apiClient, type ApiEnvelope } from '@/api/client';
 
 export const SECRET_REF_REGEX = /^env:[A-Z0-9_]+$/;
 export const BACKUP_UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const DOCKER_VOLUME_NAME_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/;
+export const DEFAULT_ETCD_ENDPOINT_HINT = 'https://127.0.0.1:2379'; // hardcode-allow: default local loopback etcd endpoint hint
 
 export const MIN_BACKUP_TIMEOUT_SECS = 60;
 export const MAX_BACKUP_TIMEOUT_SECS = 14_400;
@@ -12,8 +15,23 @@ export const MAX_GFS_RETENTION_COUNT = 3_650;
 export const MAX_REPLICA_LAG_SECS = 86_400;
 export const MAX_MIN_FREE_BYTES = 1_125_899_906_842_624;
 
-export type BackupDriver = 'postgres' | 'volume_dir' | 'mysql' | 'mongodb' | 'valkey';
-export type BackupDestKind = 's3_worm' | 'local_nfs';
+export const BACKUP_DRIVER = {
+  POSTGRES: 'postgres',
+  VOLUME_DIR: 'volume_dir',
+  MYSQL: 'mysql',
+  MONGODB: 'mongodb',
+  VALKEY: 'valkey',
+  ETCD: 'etcd',
+} as const;
+export type BackupDriver = (typeof BACKUP_DRIVER)[keyof typeof BACKUP_DRIVER];
+
+export const BACKUP_DEST_KIND = {
+  S3_WORM: 's3_worm',
+  S3_STANDARD: 's3_standard',
+  LOCAL_NFS: 'local_nfs',
+} as const;
+export type BackupDestKind = (typeof BACKUP_DEST_KIND)[keyof typeof BACKUP_DEST_KIND];
+
 export type BackupTriggerKind = 'cron' | 'manual' | 'verify' | 'restore' | 'pre_restore';
 export type BackupRunStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'archived';
 export type BackupJobPhase =
@@ -36,6 +54,13 @@ export interface BackupDriverOptions {
   mysql_gtid_purged_off?: boolean;
   strip_definer?: boolean;
   create_pre_restore_snapshot?: boolean | null;
+  docker_volume_name?: string | null;
+}
+
+export interface BackupPolicyCallOptions {
+  stepUpToken?: string;
+  approvalRequestId?: string;
+  signal?: AbortSignal;
 }
 
 export interface RetentionPolicySpec {
@@ -66,6 +91,7 @@ export interface BackupPolicyDto {
   auto_verify: boolean;
   retention_policy: RetentionPolicySpec;
   driver_options: BackupDriverOptions;
+  docker_volume_name?: string | null;
   created_at: string;
 }
 
@@ -73,7 +99,8 @@ export interface CreateBackupPolicyRequest {
   node_id: string;
   name: string;
   driver: BackupDriver;
-  target_path_or_db: string;
+  target_path_or_db?: string;
+  docker_volume_name?: string | null;
   secret_ref: string;
   x25519_public_key: string;
   dest_kind: BackupDestKind;
@@ -93,6 +120,7 @@ export interface UpdateBackupPolicyRequest {
   name?: string;
   driver?: BackupDriver;
   target_path_or_db?: string;
+  docker_volume_name?: string | null;
   secret_ref?: string;
   x25519_public_key?: string;
   dest_kind?: BackupDestKind;
@@ -271,15 +299,112 @@ function validateDbIdentifier(db: string): string | null {
 }
 
 export function driverSupportsReplica(driver: BackupDriver): boolean {
-  return driver === 'postgres' || driver === 'mysql' || driver === 'mongodb';
+  return (
+    driver === BACKUP_DRIVER.POSTGRES ||
+    driver === BACKUP_DRIVER.MYSQL ||
+    driver === BACKUP_DRIVER.MONGODB
+  );
 }
 
-export function validateTargetPathOrDb(driver: BackupDriver, raw: string): string | null {
+export function formatBackupDriverLabel(driver: BackupDriver | string): string {
+  switch (driver) {
+    case BACKUP_DRIVER.POSTGRES:
+      return 'PostgreSQL';
+    case BACKUP_DRIVER.MYSQL:
+      return 'MySQL / MariaDB';
+    case BACKUP_DRIVER.MONGODB:
+      return 'MongoDB';
+    case BACKUP_DRIVER.VALKEY:
+      return 'Valkey / Redis';
+    case BACKUP_DRIVER.VOLUME_DIR:
+      return 'Volume Directory';
+    case BACKUP_DRIVER.ETCD:
+      return 'etcd (Kubernetes)';
+    default:
+      return driver;
+  }
+}
+
+export function formatBackupDestLabel(dest: BackupDestKind | string): string {
+  switch (dest) {
+    case BACKUP_DEST_KIND.S3_WORM:
+      return 'S3 WORM';
+    case BACKUP_DEST_KIND.S3_STANDARD:
+      return 'S3 Standard';
+    case BACKUP_DEST_KIND.LOCAL_NFS:
+      return 'Local NFS';
+    default:
+      return dest;
+  }
+}
+
+export function isWormDowngrade(
+  existingDest: BackupDestKind | null | undefined,
+  nextDest: BackupDestKind,
+): boolean {
+  return existingDest === BACKUP_DEST_KIND.S3_WORM && nextDest !== BACKUP_DEST_KIND.S3_WORM;
+}
+
+export function validateDockerVolumeName(raw: string | null | undefined): string | null {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return null;
+  if (trimmed.includes('..') || !DOCKER_VOLUME_NAME_REGEX.test(trimmed)) {
+    return 'Docker volume name must match ^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$ without "..".';
+  }
+  return null;
+}
+
+function isEtcdAllowedPrivateHost(hostRaw: string): boolean {
+  const host = hostRaw.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (host === 'localhost' || host === '::1') return true;
+  const ipv4Parts = host.split('.');
+  if (ipv4Parts.length !== 4 || ipv4Parts.some((p) => !/^\d{1,3}$/.test(p))) {
+    return false;
+  }
+  const octets = ipv4Parts.map((p) => Number(p));
+  if (octets.some((o) => o < 0 || o > 255)) return false;
+  const [a, b] = octets;
+  if (a === 127) return true;
+  if (a === 10) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  return a === 192 && b === 168;
+}
+
+export function validateTargetPathOrDb(
+  driver: BackupDriver,
+  raw: string,
+  dockerVolumeName?: string | null,
+): string | null {
   const trimmed = raw.trim();
+  if (driver === BACKUP_DRIVER.VOLUME_DIR && !trimmed && (dockerVolumeName ?? '').trim()) {
+    return validateDockerVolumeName(dockerVolumeName);
+  }
   if (!trimmed || trimmed.length > 512 || CONTROL_CHAR_REGEX.test(trimmed) || SHELL_META_REGEX.test(trimmed)) {
     return 'Target must be 1–512 characters without control characters or shell metacharacters.';
   }
-  if (driver === 'postgres' || driver === 'mysql' || driver === 'mongodb') {
+  if (driver === BACKUP_DRIVER.ETCD) {
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      return 'etcd endpoint must be a valid https:// URL (e.g. https://127.0.0.1:2379).';
+    }
+    if (parsed.protocol !== 'https:') {
+      return 'etcd endpoint must use https:// (mTLS required).';
+    }
+    if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+      return 'etcd endpoint must not contain credentials, query strings, or fragments.';
+    }
+    if (!isEtcdAllowedPrivateHost(parsed.hostname)) {
+      return 'etcd endpoint host must be localhost, loopback, or RFC1918 private IPv4.';
+    }
+    return null;
+  }
+  if (
+    driver === BACKUP_DRIVER.POSTGRES ||
+    driver === BACKUP_DRIVER.MYSQL ||
+    driver === BACKUP_DRIVER.MONGODB
+  ) {
     if (trimmed.startsWith('docker:')) {
       const rest = trimmed.slice('docker:'.length);
       const slashIdx = rest.indexOf('/');
@@ -292,7 +417,7 @@ export function validateTargetPathOrDb(driver: BackupDriver, raw: string): strin
     }
     return validateDbIdentifier(trimmed);
   }
-  if (driver === 'volume_dir') {
+  if (driver === BACKUP_DRIVER.VOLUME_DIR) {
     if (trimmed.startsWith('docker:') || trimmed.includes('://')) {
       return 'Volume directory target must be an absolute host directory path.';
     }
@@ -360,6 +485,33 @@ export function validateSecretRef(raw: string): string | null {
   return null;
 }
 
+export function normalizeX25519PublicKeyToHex64(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes('BEGIN') || trimmed.includes('PRIVATE KEY')) {
+    return null;
+  }
+  if (/^[0-9a-fA-F]{64}$/.test(trimmed)) {
+    const lower = trimmed.toLowerCase();
+    return /^0{64}$/.test(lower) ? null : lower;
+  }
+  try {
+    const normalized = trimmed.replace(/-/g, '+').replace(/_/g, '/');
+    const pad = normalized.length % 4 === 0 ? '' : '='.repeat(4 - (normalized.length % 4));
+    const bin = atob(`${normalized}${pad}`);
+    if (bin.length !== 32) return null;
+    let allZero = true;
+    const hexChars: string[] = [];
+    for (let i = 0; i < bin.length; i += 1) {
+      const code = bin.charCodeAt(i);
+      if (code !== 0) allZero = false;
+      hexChars.push(code.toString(16).padStart(2, '0'));
+    }
+    return allZero ? null : hexChars.join('');
+  } catch {
+    return null;
+  }
+}
+
 export function validateX25519KeyInput(raw: string, label = 'X25519 key'): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return `${label} is required.`;
@@ -393,15 +545,16 @@ export function validateDestUri(destKind: BackupDestKind, raw: string): string |
   if (!trimmed || trimmed.length > 512 || CONTROL_CHAR_REGEX.test(trimmed) || trimmed.split(/[/\\]/).some((s) => s === '..')) {
     return 'Destination URI/path is required and cannot contain "..".';
   }
-  if (destKind === 's3_worm') {
-    if (!trimmed.startsWith('s3://')) return 'S3 WORM destination must start with s3://.';
+  if (destKind === BACKUP_DEST_KIND.S3_WORM || destKind === BACKUP_DEST_KIND.S3_STANDARD) {
+    const label = destKind === BACKUP_DEST_KIND.S3_WORM ? 'S3 WORM' : 'S3 Standard';
+    if (!trimmed.startsWith('s3://')) return `${label} destination must start with s3://.`;
     const rest = trimmed.slice('s3://'.length);
     const bucket = rest.split('/')[0] ?? '';
     if (bucket.length < 3 || bucket.length > 63 || !/^[a-z0-9.-]+$/.test(bucket)) {
-      return 'S3 WORM destination bucket name must be 3–63 lowercase characters.';
+      return `${label} destination bucket name must be 3–63 lowercase characters.`;
     }
   }
-  if (destKind === 'local_nfs') {
+  if (destKind === BACKUP_DEST_KIND.LOCAL_NFS) {
     if (trimmed.includes('://')) return 'Local NFS destination must be a filesystem path.';
     if (isForbiddenSystemDir(trimmed)) return 'Local NFS destination must not target protected system directories.';
   }
@@ -444,11 +597,18 @@ export function validateDriverOptions(driver: BackupDriver, opts: BackupDriverOp
       return `Max replica lag must be an integer between 1 and ${MAX_REPLICA_LAG_SECS} seconds.`;
     }
   }
-  if (opts.mongo_oplog && driver !== 'mongodb') {
+  if (opts.mongo_oplog && driver !== BACKUP_DRIVER.MONGODB) {
     return 'MongoDB oplog capture is only supported for MongoDB policies.';
   }
-  if ((opts.mysql_gtid_purged_off || opts.strip_definer) && driver !== 'mysql') {
+  if ((opts.mysql_gtid_purged_off || opts.strip_definer) && driver !== BACKUP_DRIVER.MYSQL) {
     return 'GTID purged and DEFINER stripping options are only supported for MySQL policies.';
+  }
+  if (opts.docker_volume_name?.trim()) {
+    if (driver !== BACKUP_DRIVER.VOLUME_DIR) {
+      return 'Docker named volume option is only supported for volume_dir policies.';
+    }
+    const volErr = validateDockerVolumeName(opts.docker_volume_name);
+    if (volErr) return volErr;
   }
   return null;
 }
@@ -491,26 +651,71 @@ export async function listBackupPolicies(
   return apiClient.request<BackupPolicyDto[]>(`/api/v1/backups/policies?${params.toString()}`, { method: 'GET', signal });
 }
 
-export async function createBackupPolicy(
-  payload: CreateBackupPolicyRequest,
+function resolvePolicyCallOpts(
+  signalOrOpts?: AbortSignal | BackupPolicyCallOptions,
+): BackupPolicyCallOptions {
+  if (!signalOrOpts) return {};
+  if (typeof AbortSignal !== 'undefined' && signalOrOpts instanceof AbortSignal) {
+    return { signal: signalOrOpts };
+  }
+  if ('aborted' in signalOrOpts) {
+    return { signal: signalOrOpts as AbortSignal };
+  }
+  return signalOrOpts as BackupPolicyCallOptions;
+}
+
+export async function getBackupPolicy(
+  id: string,
   signal?: AbortSignal,
 ): Promise<ApiEnvelope<BackupPolicyDto>> {
+  return apiClient.request<BackupPolicyDto>(`/api/v1/backups/policies/${encodeURIComponent(id)}`, {
+    method: 'GET',
+    signal,
+  });
+}
+
+export async function createBackupPolicy(
+  payload: CreateBackupPolicyRequest,
+  signalOrOpts?: AbortSignal | BackupPolicyCallOptions,
+): Promise<ApiEnvelope<BackupPolicyDto>> {
+  const opts = resolvePolicyCallOpts(signalOrOpts);
+  const isEtcd = payload.driver === BACKUP_DRIVER.ETCD;
   return apiClient.request<BackupPolicyDto>('/api/v1/backups/policies', {
     method: 'POST',
     body: JSON.stringify(payload),
-    signal,
+    signal: opts.signal,
+    ...(opts.stepUpToken ? { stepUpToken: opts.stepUpToken } : {}),
+    ...(opts.approvalRequestId?.trim() ? { approvalRequestId: opts.approvalRequestId.trim() } : {}),
+    ...(isEtcd
+      ? {
+          stepUpAction: ACTION_BACKUP_ETCD_POLICY_MUTATE,
+          stepUpTargetId: payload.node_id,
+          stepUpSummary: `Create etcd Backup Policy (${payload.name})`,
+        }
+      : {}),
   });
 }
 
 export async function updateBackupPolicy(
   id: string,
   payload: UpdateBackupPolicyRequest,
-  signal?: AbortSignal,
+  signalOrOpts?: AbortSignal | BackupPolicyCallOptions,
 ): Promise<ApiEnvelope<BackupPolicyDto>> {
+  const opts = resolvePolicyCallOpts(signalOrOpts);
+  const isEtcd = payload.driver === BACKUP_DRIVER.ETCD;
   return apiClient.request<BackupPolicyDto>(`/api/v1/backups/policies/${encodeURIComponent(id)}`, {
     method: 'PUT',
     body: JSON.stringify(payload),
-    signal,
+    signal: opts.signal,
+    ...(opts.stepUpToken ? { stepUpToken: opts.stepUpToken } : {}),
+    ...(opts.approvalRequestId?.trim() ? { approvalRequestId: opts.approvalRequestId.trim() } : {}),
+    ...(isEtcd
+      ? {
+          stepUpAction: ACTION_BACKUP_ETCD_POLICY_MUTATE,
+          stepUpTargetId: id,
+          stepUpSummary: `Update etcd Backup Policy (${payload.name ?? id.slice(0, 8)})`,
+        }
+      : {}),
   });
 }
 

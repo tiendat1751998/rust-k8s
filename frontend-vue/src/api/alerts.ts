@@ -4,6 +4,13 @@ export const MIN_WINDOW_SECS = 15;
 export const MAX_WINDOW_SECS = 86_400;
 export const MIN_ESCALATION_MINS = 1;
 export const MAX_ESCALATION_MINS = 1_440;
+export const MIN_RESOLVE_CONSECUTIVE_CYCLES = 1;
+export const MAX_RESOLVE_CONSECUTIVE_CYCLES = 20;
+export const DEFAULT_RESOLVE_CONSECUTIVE_CYCLES = 2;
+export const MASKED_CONFIGURED_PLACEHOLDER = '[CONFIGURED]' as const;
+export const MIN_PAGERDUTY_ROUTING_KEY_LEN = 8;
+export const MAX_PAGERDUTY_ROUTING_KEY_LEN = 128;
+const PAGERDUTY_ROUTING_KEY_RE = /^[A-Za-z0-9_-]{8,128}$/;
 
 export const METRIC_KIND = {
   CPU_PCT: 'cpu_pct',
@@ -116,17 +123,24 @@ export interface EmailChannelConfig {
   to_emails?: string[];
 }
 
+export interface PagerDutyChannelConfig {
+  kind: 'pagerduty';
+  routing_key?: string;
+}
+
 export type NotifyChannelConfig =
   | 'webhook'
   | 'telegram'
   | 'slack'
   | 'discord'
   | 'email'
+  | 'pagerduty'
   | WebhookChannelConfig
   | TelegramChannelConfig
   | SlackChannelConfig
   | DiscordChannelConfig
-  | EmailChannelConfig;
+  | EmailChannelConfig
+  | PagerDutyChannelConfig;
 
 export interface AlertRuleTargetScope {
   node_id?: string | null;
@@ -147,6 +161,8 @@ export interface AlertRuleDto {
   notify_channels: NotifyChannelConfig[];
   escalation_after_mins?: number | null;
   escalation_channels?: unknown[];
+  resolve_consecutive_cycles?: number;
+  notify_on_resolve?: boolean;
   silenced_until: string | null;
   enabled: boolean;
   created_at: string;
@@ -164,6 +180,8 @@ export interface CreateAlertRuleRequest {
   notify_channels?: NotifyChannelConfig[];
   escalation_after_mins?: number | null;
   escalation_channels?: unknown[];
+  resolve_consecutive_cycles?: number;
+  notify_on_resolve?: boolean;
   silenced_until?: string | null;
   enabled?: boolean;
 }
@@ -179,6 +197,8 @@ export interface UpdateAlertRuleRequest {
   notify_channels?: NotifyChannelConfig[];
   escalation_after_mins?: number | null;
   escalation_channels?: unknown[];
+  resolve_consecutive_cycles?: number;
+  notify_on_resolve?: boolean;
   silenced_until?: string | null;
   enabled?: boolean;
 }
@@ -197,6 +217,10 @@ export interface IncidentDto {
   opened_at: string;
   resolved_at: string | null;
   escalated_at?: string | null;
+  recovery_streak?: number;
+  auto_resolved?: boolean;
+  resolved_value?: number | null;
+  duration_secs?: number | null;
 }
 
 export interface SloSummaryDto {
@@ -227,7 +251,42 @@ export interface ListRulesFilter {
 
 export function isMaskedSecretPlaceholder(raw: string): boolean {
   const trimmed = raw.trim();
-  return trimmed === '[REDACTED]' || trimmed.startsWith('****');
+  return (
+    trimmed === '[REDACTED]' ||
+    trimmed === MASKED_CONFIGURED_PLACEHOLDER ||
+    trimmed.startsWith('****')
+  );
+}
+
+export function validatePagerDutyRoutingKey(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return 'PagerDuty routing key is required.';
+  if (isMaskedSecretPlaceholder(trimmed)) return null;
+  if (!PAGERDUTY_ROUTING_KEY_RE.test(trimmed)) {
+    return `PagerDuty routing key must be ${MIN_PAGERDUTY_ROUTING_KEY_LEN}–${MAX_PAGERDUTY_ROUTING_KEY_LEN} ASCII letters, digits, underscores, or hyphens.`;
+  }
+  return null;
+}
+
+export function formatIncidentDuration(secs: number | null | undefined): string {
+  if (secs === null || secs === undefined || !Number.isFinite(secs) || secs < 0) {
+    return '--';
+  }
+  const whole = Math.floor(secs);
+  if (whole < 60) return `${whole}s`;
+  const totalMins = Math.floor(whole / 60);
+  const remSecs = whole % 60;
+  if (totalMins < 60) {
+    return remSecs > 0 ? `${totalMins}m ${remSecs}s` : `${totalMins}m`;
+  }
+  const hours = Math.floor(totalMins / 60);
+  const remMins = totalMins % 60;
+  if (hours < 24) {
+    return remMins > 0 ? `${hours}h ${remMins}m` : `${hours}h`;
+  }
+  const days = Math.floor(hours / 24);
+  const remHours = hours % 24;
+  return remHours > 0 ? `${days}d ${remHours}h` : `${days}d`;
 }
 
 export async function listIncidents(
@@ -320,6 +379,29 @@ export interface AlertRuleDryRunResultDto {
   evaluated_at: string;
 }
 
+export const UPTIME_FAILURE_KIND = {
+  INVALID_URL: 'invalid_url',
+  SSRF_BLOCKED: 'ssrf_blocked',
+  DNS_ERROR: 'dns_error',
+  TIMEOUT: 'timeout',
+  CONNECT_ERROR: 'connect_error',
+  TLS_ERROR: 'tls_error',
+  TLS_EXPIRY: 'tls_expiry',
+  STATUS_MISMATCH: 'status_mismatch',
+  BODY_MISMATCH: 'body_mismatch',
+  BODY_READ_ERROR: 'body_read_error',
+} as const;
+export type UptimeFailureKind = (typeof UPTIME_FAILURE_KIND)[keyof typeof UPTIME_FAILURE_KIND];
+
+export interface UptimeSampleDto {
+  ts: string;
+  ok: boolean;
+  status_code: number | null;
+  latency_ms: number | null;
+  tls_expiry_days: number | null;
+  failure_kind: UptimeFailureKind | null;
+}
+
 export interface HttpUptimeProbeDto {
   id: string;
   workspace_id: string;
@@ -327,6 +409,8 @@ export interface HttpUptimeProbeDto {
   url: string;
   method: HttpProbeMethod;
   expected_status: number;
+  expected_body_contains?: string | null;
+  request_header_names?: string[];
   interval_secs: number;
   timeout_ms: number;
   enabled: boolean;
@@ -336,6 +420,9 @@ export interface HttpUptimeProbeDto {
   last_error: string | null;
   consecutive_failures: number;
   last_checked_at: string | null;
+  tls_expiry_days?: number | null;
+  tls_warn_days?: number;
+  recent_samples?: UptimeSampleDto[];
   created_at: string;
   updated_at: string;
 }
@@ -345,8 +432,11 @@ export interface CreateUptimeProbeRequest {
   url: string;
   method?: HttpProbeMethod;
   expected_status?: number;
+  expected_body_contains?: string | null;
+  request_headers?: Record<string, string> | null;
   interval_secs?: number;
   timeout_ms?: number;
+  tls_warn_days?: number;
   enabled?: boolean;
 }
 
@@ -358,6 +448,93 @@ export const MIN_PROBE_TIMEOUT_MS = 500;
 export const MAX_PROBE_TIMEOUT_MS = 30_000;
 export const MIN_PROBE_STATUS_CODE = 100;
 export const MAX_PROBE_STATUS_CODE = 599;
+export const MAX_UPTIME_BODY_LEN = 1024;
+export const MAX_UPTIME_REQUEST_HEADERS = 16;
+export const MIN_UPTIME_TLS_WARN_DAYS = 1;
+export const MAX_UPTIME_TLS_WARN_DAYS = 365;
+export const DEFAULT_UPTIME_TLS_WARN_DAYS = 14;
+
+export const FORBIDDEN_UPTIME_HEADER_NAMES: ReadonlySet<string> = new Set([
+  'host',
+  'content-length',
+  'transfer-encoding',
+  'connection',
+  'keep-alive',
+  'te',
+  'trailer',
+  'upgrade',
+  'proxy-authorization',
+  'proxy-authenticate',
+  'proxy-connection',
+  'forwarded',
+  'x-forwarded-for',
+  'x-forwarded-host',
+  'x-forwarded-proto',
+  'x-real-ip',
+]);
+
+const HTTP_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,64}$/;
+
+export interface UptimeHeaderEntryDraft {
+  name: string;
+  value: string;
+}
+
+export interface UptimeProbeDeepValidationInput {
+  method: HttpProbeMethod;
+  expected_body_contains: string;
+  tls_warn_days: number;
+  headers: readonly UptimeHeaderEntryDraft[];
+}
+
+export function validateUptimeProbeDeepFields(input: UptimeProbeDeepValidationInput): string | null {
+  const body = input.expected_body_contains.trim();
+  if (body) {
+    if (input.method !== HTTP_PROBE_METHOD.GET) {
+      return 'Expected body substring is only supported for GET probes.';
+    }
+    if (body.length > MAX_UPTIME_BODY_LEN) {
+      return `Expected body substring must be at most ${MAX_UPTIME_BODY_LEN} characters.`;
+    }
+  }
+  if (
+    !Number.isInteger(input.tls_warn_days) ||
+    input.tls_warn_days < MIN_UPTIME_TLS_WARN_DAYS ||
+    input.tls_warn_days > MAX_UPTIME_TLS_WARN_DAYS
+  ) {
+    return `TLS expiry warning threshold must be ${MIN_UPTIME_TLS_WARN_DAYS}–${MAX_UPTIME_TLS_WARN_DAYS} days.`;
+  }
+  const activeHeaders = input.headers.filter((h) => h.name.trim() || h.value.trim());
+  if (activeHeaders.length > MAX_UPTIME_REQUEST_HEADERS) {
+    return `At most ${MAX_UPTIME_REQUEST_HEADERS} custom request headers are allowed.`;
+  }
+  const seen = new Set<string>();
+  for (const hdr of activeHeaders) {
+    const cleanName = hdr.name.trim();
+    const cleanValue = hdr.value;
+    if (!cleanName || !HTTP_HEADER_NAME_RE.test(cleanName)) {
+      return `Invalid HTTP header name "${cleanName || '(empty)'}".`;
+    }
+    const lower = cleanName.toLowerCase();
+    if (FORBIDDEN_UPTIME_HEADER_NAMES.has(lower)) {
+      return `Header "${cleanName}" is forbidden for SSRF and transport safety.`;
+    }
+    if (seen.has(lower)) {
+      return `Duplicate header name "${cleanName}".`;
+    }
+    seen.add(lower);
+    if (!cleanValue.trim()) {
+      return `Header "${cleanName}" requires a value.`;
+    }
+    if (/[\r\n]/.test(cleanValue)) {
+      return `Header "${cleanName}" must not contain CR/LF characters.`;
+    }
+    if (isMaskedSecretPlaceholder(cleanValue)) {
+      return `Header "${cleanName}" cannot use a masked secret placeholder; enter the real value or omit headers to preserve existing ones.`;
+    }
+  }
+  return null;
+}
 
 export function deriveUptimeProbeStatus(lastOk: boolean | null | undefined): UptimeProbeStatus {
   if (lastOk === true) return PROBE_STATUS.UP;

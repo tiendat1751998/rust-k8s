@@ -4,11 +4,14 @@ import {
   GIT_DELIVERY_STATUS,
   gitDeliveryStatusBadgeClass,
   gitDeliveryStatusLabel,
+  isDeliveryReplayable,
   listGitWebhookDeliveries,
+  replayGitWebhookDelivery,
   type GitDeliveryStatus,
   type GitProviderDto,
   type GitWebhookDeliveryDto,
 } from '@/api/gitHub';
+import { CAPABILITY, RESOURCE_KIND } from '@/api/iam';
 import { useAuthStore } from '@/stores/authStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import CopyButton from '@/components/common/CopyButton.vue';
@@ -43,7 +46,48 @@ const nextCursor = ref<string | null>(null);
 const loading = ref(true);
 const loadingMore = ref(false);
 const errorMessage = ref<string | null>(null);
+const replayNotice = ref<string | null>(null);
+const busyReplayId = ref<string | null>(null);
 const expandedIds = ref<Set<string>>(new Set());
+
+function canReplayDelivery(row: GitWebhookDeliveryDto): boolean {
+  const providerAllowed = row.provider_id
+    ? auth.can(CAPABILITY.GITHUB_MANAGE, {
+        resourceKind: RESOURCE_KIND.GIT_PROVIDER,
+        resourceId: row.provider_id,
+      })
+    : auth.can(CAPABILITY.GITHUB_MANAGE);
+  return providerAllowed && auth.can(CAPABILITY.DEPLOY_TRIGGER);
+}
+
+async function handleReplay(delivery: GitWebhookDeliveryDto): Promise<void> {
+  if (!canReplayDelivery(delivery) || !isDeliveryReplayable(delivery) || busyReplayId.value) return;
+  busyReplayId.value = delivery.id;
+  errorMessage.value = null;
+  replayNotice.value = null;
+  try {
+    const res = await replayGitWebhookDelivery(delivery.id, {
+      linkedDeployAppId: delivery.linked_deploy_app_id,
+    });
+    const data = res.data;
+    const triggeredCount = data.triggered_releases.length;
+    const parts = [`Replay completed: ${triggeredCount} triggered`];
+    if (data.skipped_unauthorized_count > 0) {
+      parts.push(`${data.skipped_unauthorized_count} skipped (unauthorized)`);
+    }
+    if (data.skipped_conflict_count > 0) {
+      parts.push(`${data.skipped_conflict_count} skipped (conflict)`);
+    }
+    replayNotice.value = parts.join(' · ');
+    void fetchDeliveries(false);
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : 'Failed to replay webhook delivery.';
+  } finally {
+    if (busyReplayId.value === delivery.id) {
+      busyReplayId.value = null;
+    }
+  }
+}
 
 let activeController: AbortController | null = null;
 let loadEpoch = 0;
@@ -147,6 +191,7 @@ watch(
     repoFilter.value = '';
     statusFilter.value = '';
     expandedIds.value = new Set();
+    replayNotice.value = null;
     nextCursor.value = null;
   },
 );
@@ -155,6 +200,7 @@ watch(
   [() => auth.workspaceId, providerFilter, repoFilter, statusFilter],
   () => {
     expandedIds.value = new Set();
+    replayNotice.value = null;
     nextCursor.value = null;
     void fetchDeliveries(false);
   },
@@ -220,6 +266,11 @@ onUnmounted(() => {
         </button>
       </template>
     </FilterToolbar>
+
+    <div v-if="replayNotice" class="replay-notice" role="status" data-testid="delivery-replay-notice">
+      <span>{{ replayNotice }}</span>
+      <button type="button" class="btn btn-ghost btn-xs" @click="replayNotice = null">Dismiss</button>
+    </div>
 
     <OperationalTable
       :columns="columns"
@@ -314,14 +365,27 @@ onUnmounted(() => {
       </template>
 
       <template #cell-actions="{ row }">
-        <button
-          type="button"
-          class="btn btn-ghost btn-xs"
-          :data-testid="`delivery-expand-btn-${asDelivery(row).id}`"
-          @click="toggleExpand(asDelivery(row).id)"
-        >
-          {{ expandedIds.has(asDelivery(row).id) ? 'Hide JSON' : 'Inspect JSON' }}
-        </button>
+        <div class="cell-row">
+          <button
+            v-if="canReplayDelivery(asDelivery(row)) && isDeliveryReplayable(asDelivery(row))"
+            type="button"
+            class="btn btn-secondary btn-xs"
+            :data-testid="`delivery-replay-btn-${asDelivery(row).id}`"
+            :disabled="busyReplayId !== null"
+            @click="handleReplay(asDelivery(row))"
+          >
+            <span v-if="busyReplayId === asDelivery(row).id" class="spinner" aria-hidden="true" />
+            <span>Replay</span>
+          </button>
+          <button
+            type="button"
+            class="btn btn-ghost btn-xs"
+            :data-testid="`delivery-expand-btn-${asDelivery(row).id}`"
+            @click="toggleExpand(asDelivery(row).id)"
+          >
+            {{ expandedIds.has(asDelivery(row).id) ? 'Hide JSON' : 'Inspect JSON' }}
+          </button>
+        </div>
       </template>
     </OperationalTable>
 
@@ -427,5 +491,17 @@ onUnmounted(() => {
 .load-more-row {
   display: flex;
   justify-content: center;
+}
+
+.replay-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 14px;
+  border-radius: var(--rounded-lg);
+  background-color: var(--color-status-online-bg);
+  border: 1px solid var(--color-border-subtle);
+  font-size: var(--text-caption);
 }
 </style>

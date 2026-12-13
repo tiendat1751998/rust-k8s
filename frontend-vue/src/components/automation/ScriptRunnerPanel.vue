@@ -35,6 +35,7 @@ import EmptyState from '@/components/common/EmptyState.vue';
 import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
 import ScriptOutputCards from '@/components/automation/ScriptOutputCards.vue';
+import ScriptTemplateScheduleModal from '@/components/automation/ScriptTemplateScheduleModal.vue';
 import { formatBytes, formatRelativeTime, isAbortError, runtimeLabel } from '@/utils/format';
 
 const RUNTIME_FILTER = {
@@ -84,7 +85,16 @@ const loadingLists = ref(false);
 const running = ref(false);
 const savingTemplate = ref(false);
 const busyTemplateId = ref<string | null>(null);
+const schedulingTemplate = ref<ScriptTemplateDto | null>(null);
 const cancelling = ref(false);
+const canScheduleTemplates = computed(() => props.isAdmin && !auth.isCustomPolicyOnly);
+
+function handleScheduleSaved(updated: ScriptTemplateDto): void {
+  templates.value = templates.value.map((t) => (t.id === updated.id ? updated : t));
+  actionNotice.value = updated.cron_enabled
+    ? `Scheduled "${updated.name}" (${updated.cron_expr}).`
+    : `Paused schedule on "${updated.name}".`;
+}
 const polling = ref(false);
 const errorMessage = ref<string | null>(null);
 const actionNotice = ref<string | null>(null);
@@ -566,7 +576,14 @@ defineExpose({ refreshAll });
             <li v-for="tpl in templates" :key="tpl.id" class="tpl-row">
               <div class="tpl-info">
                 <span class="font-semibold text-xs">{{ tpl.name }}</span>
-                <span class="sub-copy font-mono">{{ tpl.shell }} · {{ tpl.timeout_secs }}s</span>
+                <span class="sub-copy font-mono">
+                  {{ tpl.shell }} · {{ tpl.timeout_secs }}s
+                  <template v-if="tpl.cron_expr">
+                    · <span class="badge font-mono" :class="tpl.cron_enabled ? 'badge-sky' : 'badge-neutral'">
+                      {{ tpl.cron_enabled ? `Cron: ${tpl.cron_expr}` : 'Cron paused' }}
+                    </span>
+                  </template>
+                </span>
               </div>
               <div class="tpl-actions">
                 <button
@@ -576,6 +593,15 @@ defineExpose({ refreshAll });
                   @click="loadTemplate(tpl)"
                 >
                   Load
+                </button>
+                <button
+                  v-if="canScheduleTemplates"
+                  type="button"
+                  class="btn btn-secondary btn-xs"
+                  :data-testid="`scripts-schedule-template-${tpl.id}`"
+                  @click="schedulingTemplate = tpl"
+                >
+                  Schedule
                 </button>
                 <button
                   v-if="isAdmin"
@@ -758,6 +784,14 @@ defineExpose({ refreshAll });
         </table>
       </div>
     </section>
+
+    <ScriptTemplateScheduleModal
+      :open="Boolean(schedulingTemplate)"
+      :template="schedulingTemplate"
+      :hosts="hosts"
+      @close="schedulingTemplate = null"
+      @saved="handleScheduleSaved"
+    />
   </div>
 </template>
 

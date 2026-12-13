@@ -23,8 +23,17 @@ export const SCHEDULE_SOURCE_KIND = {
   CRON_PLAYBOOK: 'cron_playbook',
   UPTIME_PROBE: 'uptime_probe',
   HOST_CRON: 'host_cron',
+  SCHEDULED_SCRIPT: 'scheduled_script',
 } as const;
 export type ScheduleSourceKind = (typeof SCHEDULE_SOURCE_KIND)[keyof typeof SCHEDULE_SOURCE_KIND];
+
+export const SCHEDULE_MATRIX_ACTION = {
+  PAUSE: 'pause',
+  RESUME: 'resume',
+  TRIGGER: 'trigger',
+} as const;
+export type ScheduleMatrixAction =
+  (typeof SCHEDULE_MATRIX_ACTION)[keyof typeof SCHEDULE_MATRIX_ACTION];
 
 export const DASHBOARD_TIME_RANGES = ['15m', '1h', '6h', '24h', '7d', '30d'] as const;
 export type DashboardTimeRange = (typeof DASHBOARD_TIME_RANGES)[number];
@@ -167,6 +176,25 @@ export interface FleetScheduleCountsDto {
   cron_playbook: number;
   uptime_probe: number;
   host_cron: number;
+  scheduled_script?: number;
+}
+
+export interface ScheduleMatrixActionResponse {
+  source_kind: ScheduleSourceKind;
+  id: string;
+  action: ScheduleMatrixAction;
+  enabled: boolean;
+  next_run_at: string | null;
+  detail?: Record<string, unknown> | string | null;
+}
+
+export interface ScheduleMatrixActionOptions {
+  stepUpToken?: string;
+  approvalRequestId?: string;
+  stepUpAction?: string;
+  stepUpTargetId?: string;
+  stepUpSummary?: string;
+  signal?: AbortSignal;
 }
 
 export interface FleetScheduleMatrixResponse {
@@ -228,4 +256,24 @@ export async function fetchFleetScheduleMatrix(
     method: 'GET',
     signal,
   });
+}
+
+export async function executeScheduleMatrixAction(
+  sourceKind: ScheduleSourceKind,
+  id: string,
+  action: ScheduleMatrixAction,
+  opts?: ScheduleMatrixActionOptions,
+): Promise<ApiEnvelope<ScheduleMatrixActionResponse>> {
+  return apiClient.request<ScheduleMatrixActionResponse>(
+    `/api/v1/automation/schedules/${encodeURIComponent(sourceKind)}/${encodeURIComponent(id)}/${encodeURIComponent(action)}`,
+    {
+      method: 'POST',
+      signal: opts?.signal,
+      ...(opts?.stepUpToken ? { stepUpToken: opts.stepUpToken } : {}),
+      ...(opts?.approvalRequestId?.trim() ? { approvalRequestId: opts.approvalRequestId.trim() } : {}),
+      ...(opts?.stepUpAction ? { stepUpAction: opts.stepUpAction } : {}),
+      ...(opts?.stepUpTargetId ? { stepUpTargetId: opts.stepUpTargetId } : {}),
+      ...(opts?.stepUpSummary ? { stepUpSummary: opts.stepUpSummary } : {}),
+    },
+  );
 }

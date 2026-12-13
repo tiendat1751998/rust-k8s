@@ -1,13 +1,24 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, useId, watch } from 'vue';
 import {
+  ACTION_BACKUP_ETCD_POLICY_MUTATE,
+  APPROVAL_UUID_REGEX,
+  buildBackupPolicyEtcdUpsertApprovalPayload,
+} from '@/api/approvals';
+import {
+  BACKUP_DEST_KIND,
+  BACKUP_DRIVER,
   DEFAULT_BACKUP_TIMEOUT_SECS,
+  DEFAULT_ETCD_ENDPOINT_HINT,
   createBackupPolicy,
   driverSupportsReplica,
+  isWormDowngrade,
+  normalizeX25519PublicKeyToHex64,
   updateBackupPolicy,
   validateBwlimitKbps,
   validateCronFiveFields,
   validateDestUri,
+  validateDockerVolumeName,
   validateDriverOptions,
   validateRetentionPolicy,
   validateSecretRef,
@@ -20,26 +31,24 @@ import {
   type BackupPolicyDto,
   type RetentionPolicySpec,
 } from '@/api/backups';
+import { listDockerVolumes, type DockerVolumeDto } from '@/api/dockerResources';
 import type { HostSummaryDto } from '@/api/hosts';
+import { CAPABILITY, RESOURCE_KIND } from '@/api/iam';
+import { useAppStore } from '@/stores/appStore';
+import { useAuthStore } from '@/stores/authStore';
+import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
 import SlideOverDrawer from '@/components/common/SlideOverDrawer.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import { formatBytes, isAbortError } from '@/utils/format';
 import { FORM_SELECT_UI } from '@/utils/selectUi';
 
-const BACKUP_DRIVER = {
-  POSTGRES: 'postgres',
-  MYSQL: 'mysql',
-  MONGODB: 'mongodb',
-  VALKEY: 'valkey',
-  VOLUME_DIR: 'volume_dir',
-} as const satisfies Record<string, BackupDriver>;
-
 const DRIVER_DEFAULTS: Record<BackupDriver, { target: string; secret: string }> = {
-  postgres: { target: 'app_prod', secret: 'env:PG_BACKUP_DSN' },
-  mysql: { target: 'app_prod', secret: 'env:MYSQL_BACKUP_DSN' },
-  mongodb: { target: 'app_prod', secret: 'env:MONGO_BACKUP_DSN' },
-  valkey: { target: '/var/lib/valkey/dump.rdb', secret: 'env:VALKEY_BACKUP_AUTH' },
-  volume_dir: { target: '/var/lib/app-data', secret: 'env:VOLUME_BACKUP_KEY' },
+  [BACKUP_DRIVER.POSTGRES]: { target: 'app_prod', secret: 'env:PG_BACKUP_DSN' },
+  [BACKUP_DRIVER.MYSQL]: { target: 'app_prod', secret: 'env:MYSQL_BACKUP_DSN' },
+  [BACKUP_DRIVER.MONGODB]: { target: 'app_prod', secret: 'env:MONGO_BACKUP_DSN' },
+  [BACKUP_DRIVER.VALKEY]: { target: '/var/lib/valkey/dump.rdb', secret: 'env:VALKEY_BACKUP_AUTH' },
+  [BACKUP_DRIVER.VOLUME_DIR]: { target: '/var/lib/app-data', secret: 'env:VOLUME_BACKUP_KEY' },
+  [BACKUP_DRIVER.ETCD]: { target: DEFAULT_ETCD_ENDPOINT_HINT, secret: 'env:ETCD_TLS_BUNDLE' },
 };
 
 const props = defineProps<{
@@ -54,11 +63,14 @@ const emit = defineEmits<{
   saved: [];
 }>();
 
+const auth = useAuthStore();
+const appStore = useAppStore();
 const uid = useId();
 const nameId = `bp-name-${uid}`;
 const nodeId = `bp-node-${uid}`;
 const driverId = `bp-driver-${uid}`;
 const targetId = `bp-target-${uid}`;
+const dockerVolId = `bp-dvol-${uid}`;
 const targetErrId = `bp-target-err-${uid}`;
 const secretRefId = `bp-sref-${uid}`;
 const secretRefErrId = `bp-sref-err-${uid}`;
@@ -88,8 +100,12 @@ const name = ref('');
 const selectedNodeId = ref('');
 const driver = ref<BackupDriver>(BACKUP_DRIVER.POSTGRES);
 const targetPathOrDb = ref('');
+const dockerVolumeName = ref('');
+const nodeVolumes = ref<DockerVolumeDto[]>([]);
+const loadingVolumes = ref(false);
 const secretRef = ref('env:PG_BACKUP_DSN');
-const destKind = ref<BackupDestKind>('s3_worm');
+const destKind = ref<BackupDestKind>(BACKUP_DEST_KIND.S3_WORM);
+const etcdApprovalId = ref('');
 const destUri = ref('s3://corp-backups/prod');
 const cronExpr = ref('0 2 * * *');
 const retentionCount = ref('14');
@@ -117,6 +133,8 @@ const secretDirty = ref(false);
 const submitting = ref(false);
 const errorMessage = ref<string | null>(null);
 let saveController: AbortController | null = null;
+let volController: AbortController | null = null;
+let awaitingStepUp = false;
 
 const DRIVER_ITEMS: { label: string; value: BackupDriver }[] = [
   { label: 'PostgreSQL', value: BACKUP_DRIVER.POSTGRES },
@@ -124,12 +142,65 @@ const DRIVER_ITEMS: { label: string; value: BackupDriver }[] = [
   { label: 'MongoDB', value: BACKUP_DRIVER.MONGODB },
   { label: 'Valkey / Redis', value: BACKUP_DRIVER.VALKEY },
   { label: 'Volume Directory', value: BACKUP_DRIVER.VOLUME_DIR },
+  { label: 'etcd (Kubernetes Control Plane)', value: BACKUP_DRIVER.ETCD },
 ];
 
-const DEST_KIND_ITEMS: { label: string; value: BackupDestKind }[] = [
-  { label: 'S3 WORM', value: 's3_worm' },
-  { label: 'Local NFS', value: 'local_nfs' },
-];
+const destKindItems = computed<{ label: string; value: BackupDestKind; disabled?: boolean }[]>(() => [
+  { label: 'S3 WORM', value: BACKUP_DEST_KIND.S3_WORM },
+  {
+    label: 'S3 Standard',
+    value: BACKUP_DEST_KIND.S3_STANDARD,
+    disabled: isWormLocked.value,
+  },
+  {
+    label: 'Local NFS',
+    value: BACKUP_DEST_KIND.LOCAL_NFS,
+    disabled: isWormLocked.value,
+  },
+]);
+
+const isEtcdDriver = computed(() => driver.value === BACKUP_DRIVER.ETCD);
+const isEtcdTransition = computed(
+  () => isEtcdDriver.value || props.policy?.driver === BACKUP_DRIVER.ETCD,
+);
+const isUnrestrictedAdmin = computed(() => auth.isAdmin && !auth.isCustomPolicyOnly);
+const isWormLocked = computed(() => props.policy?.dest_kind === BACKUP_DEST_KIND.S3_WORM);
+const canReadNodeDockerVolumes = computed(() =>
+  selectedNodeId.value
+    ? auth.can(CAPABILITY.DOCKER_READ, {
+        resourceKind: RESOURCE_KIND.NODE,
+        resourceId: selectedNodeId.value,
+        nodeId: selectedNodeId.value,
+      })
+    : auth.can(CAPABILITY.DOCKER_READ),
+);
+
+async function loadDockerVolumesForNode(): Promise<void> {
+  volController?.abort();
+  volController = null;
+  nodeVolumes.value = [];
+  if (
+    !props.open ||
+    driver.value !== BACKUP_DRIVER.VOLUME_DIR ||
+    !selectedNodeId.value ||
+    !canReadNodeDockerVolumes.value
+  ) {
+    loadingVolumes.value = false;
+    return;
+  }
+  const ctrl = new AbortController();
+  volController = ctrl;
+  loadingVolumes.value = true;
+  try {
+    const res = await listDockerVolumes(selectedNodeId.value, ctrl.signal);
+    if (volController !== ctrl || ctrl.signal.aborted) return;
+    nodeVolumes.value = Array.isArray(res.data?.items) ? res.data.items : [];
+  } catch {
+    if (volController === ctrl) nodeVolumes.value = [];
+  } finally {
+    if (volController === ctrl) loadingVolumes.value = false;
+  }
+}
 
 const nodeItems = computed<{ label: string; value: string }[]>(() => {
   const items = props.hosts.map((h) => ({ label: h.hostname, value: h.id }));
@@ -152,9 +223,17 @@ watch(
     if (!isOpen) {
       saveController?.abort();
       saveController = null;
+      volController?.abort();
+      volController = null;
+      etcdApprovalId.value = '';
+      if (awaitingStepUp) {
+        awaitingStepUp = false;
+        appStore.cancelStepUp();
+      }
       return;
     }
     errorMessage.value = null;
+    etcdApprovalId.value = '';
     nameTouched.value = false;
     targetDirty.value = Boolean(pol);
     secretDirty.value = Boolean(pol);
@@ -163,6 +242,7 @@ watch(
       selectedNodeId.value = pol.node_id;
       driver.value = pol.driver;
       targetPathOrDb.value = pol.target_path_or_db;
+      dockerVolumeName.value = pol.docker_volume_name ?? pol.driver_options?.docker_volume_name ?? '';
       secretRef.value = pol.secret_ref;
       destKind.value = pol.dest_kind;
       destUri.value = pol.dest_uri;
@@ -195,9 +275,10 @@ watch(
       name.value = '';
       selectedNodeId.value = props.hosts[0]?.id ?? '';
       driver.value = BACKUP_DRIVER.POSTGRES;
-      targetPathOrDb.value = DRIVER_DEFAULTS.postgres.target;
-      secretRef.value = DRIVER_DEFAULTS.postgres.secret;
-      destKind.value = 's3_worm';
+      targetPathOrDb.value = DRIVER_DEFAULTS[BACKUP_DRIVER.POSTGRES].target;
+      dockerVolumeName.value = '';
+      secretRef.value = DRIVER_DEFAULTS[BACKUP_DRIVER.POSTGRES].secret;
+      destKind.value = BACKUP_DEST_KIND.S3_WORM;
       destUri.value = 's3://corp-backups/prod';
       cronExpr.value = '0 2 * * *';
       retentionCount.value = '14';
@@ -235,6 +316,10 @@ watch(driver, (nextDriver) => {
     mysqlGtidPurgedOff.value = false;
     stripDefiner.value = false;
   }
+  if (nextDriver !== BACKUP_DRIVER.VOLUME_DIR) {
+    dockerVolumeName.value = '';
+    nodeVolumes.value = [];
+  }
   if (!props.policy) {
     if (!targetDirty.value) {
       targetPathOrDb.value = DRIVER_DEFAULTS[nextDriver].target;
@@ -243,14 +328,36 @@ watch(driver, (nextDriver) => {
       secretRef.value = DRIVER_DEFAULTS[nextDriver].secret;
     }
   }
+  if (nextDriver === BACKUP_DRIVER.VOLUME_DIR && props.open) {
+    void loadDockerVolumesForNode();
+  }
+});
+
+watch(selectedNodeId, () => {
+  if (driver.value === BACKUP_DRIVER.VOLUME_DIR && props.open) {
+    void loadDockerVolumesForNode();
+  }
+});
+
+watch(dockerVolumeName, (vol) => {
+  const clean = vol.trim();
+  if (driver.value === BACKUP_DRIVER.VOLUME_DIR && clean && !validateDockerVolumeName(clean)) {
+    targetPathOrDb.value = `/var/lib/docker/volumes/${clean}/_data`;
+  }
 });
 
 const supportsReplica = computed(() => driverSupportsReplica(driver.value));
 
 const targetFieldMeta = computed(() => {
+  if (driver.value === BACKUP_DRIVER.ETCD) {
+    return {
+      label: 'etcd Endpoint (HTTPS mTLS)',
+      placeholder: DEFAULT_ETCD_ENDPOINT_HINT,
+    };
+  }
   if (driver.value === BACKUP_DRIVER.VOLUME_DIR) {
     return {
-      label: 'Host Path',
+      label: 'Host Path (Auto-filled for Named Docker Volume)',
       placeholder: '/var/lib/app-data',
     };
   }
@@ -266,20 +373,17 @@ const targetFieldMeta = computed(() => {
   };
 });
 
-const minFreePreview = computed(() => {
-  const val = parseOptionalInt(minFreeBytes.value);
-  return val !== undefined && Number.isInteger(val) && val > 0 ? formatBytes(val) : null;
-});
-
 const builtDriverOptions = computed<BackupDriverOptions>(() => {
   const rep = supportsReplica.value;
   const lag = rep ? parseOptionalInt(maxReplicaLagSecs.value) : undefined;
+  const cleanVol = driver.value === BACKUP_DRIVER.VOLUME_DIR ? dockerVolumeName.value.trim() : '';
   return {
     prefer_replica: rep ? preferReplica.value : false,
     ...(lag !== undefined ? { max_replica_lag_secs: lag } : {}),
     mongo_oplog: driver.value === BACKUP_DRIVER.MONGODB ? mongoOplog.value : false,
     mysql_gtid_purged_off: driver.value === BACKUP_DRIVER.MYSQL ? mysqlGtidPurgedOff.value : false,
     strip_definer: driver.value === BACKUP_DRIVER.MYSQL ? stripDefiner.value : false,
+    ...(cleanVol ? { docker_volume_name: cleanVol } : {}),
     ...(preservePreRestoreDefault.value !== undefined && preservePreRestoreDefault.value !== null
       ? { create_pre_restore_snapshot: preservePreRestoreDefault.value }
       : {}),
@@ -299,7 +403,58 @@ const builtRetentionPolicy = computed<RetentionPolicySpec>(() => {
   };
 });
 
-const targetError = computed(() => validateTargetPathOrDb(driver.value, targetPathOrDb.value));
+const minFreePreview = computed(() => {
+  const val = parseOptionalInt(minFreeBytes.value);
+  return val !== undefined && Number.isInteger(val) && val > 0 ? formatBytes(val) : null;
+});
+
+const normalizedHex64PubKey = computed(() => normalizeX25519PublicKeyToHex64(x25519PublicKey.value));
+
+const etcdApprovalTargetId = computed(() => props.policy?.id ?? selectedNodeId.value);
+
+const etcdApprovalPayload = computed<Record<string, unknown> | null>(() => {
+  if (!isEtcdTransition.value || !selectedNodeId.value || !normalizedHex64PubKey.value) return null;
+  if (!name.value.trim() || !targetPathOrDb.value.trim() || !secretRef.value.trim()) return null;
+  if (!destUri.value.trim() || !cronExpr.value.trim()) return null;
+  try {
+    return buildBackupPolicyEtcdUpsertApprovalPayload({
+      node_id: selectedNodeId.value,
+      policy_id: props.policy?.id ?? null,
+      name: name.value.trim(),
+      driver: BACKUP_DRIVER.ETCD,
+      target_path_or_db: targetPathOrDb.value.trim(),
+      secret_ref: secretRef.value.trim(),
+      x25519_public_key: normalizedHex64PubKey.value,
+      dest_kind: destKind.value,
+      dest_uri: destUri.value.trim(),
+      cron_expr: cronExpr.value.trim(),
+    });
+  } catch {
+    return null;
+  }
+});
+
+const targetError = computed(() =>
+  validateTargetPathOrDb(driver.value, targetPathOrDb.value, dockerVolumeName.value),
+);
+const dockerVolError = computed(() =>
+  driver.value === BACKUP_DRIVER.VOLUME_DIR ? validateDockerVolumeName(dockerVolumeName.value) : null,
+);
+const wormDowngradeError = computed(() =>
+  isWormDowngrade(props.policy?.dest_kind, destKind.value)
+    ? 'S3 WORM immutability cannot be downgraded to S3 Standard or Local NFS.'
+    : null,
+);
+const etcdGovernanceError = computed(() => {
+  if (!isEtcdTransition.value) return null;
+  if (!isUnrestrictedAdmin.value) {
+    return 'etcd backup policies require an unrestricted Workspace Admin role.';
+  }
+  if (!auth.canBypassFourEyes && !APPROVAL_UUID_REGEX.test(etcdApprovalId.value.trim())) {
+    return 'Approved 4-Eyes ticket UUID is required for etcd backup policies.';
+  }
+  return null;
+});
 const secretRefError = computed(() => validateSecretRef(secretRef.value));
 const pubKeyError = computed(() => validateX25519KeyInput(x25519PublicKey.value, 'X25519 public key'));
 const destUriError = computed(() => validateDestUri(destKind.value, destUri.value));
@@ -317,6 +472,8 @@ const validationError = computed(
   () =>
     (!name.value.trim() ? POLICY_NAME_REQUIRED_MSG : null) ??
     (!selectedNodeId.value ? 'Target edge node is required.' : null) ??
+    wormDowngradeError.value ??
+    dockerVolError.value ??
     targetError.value ??
     secretRefError.value ??
     pubKeyError.value ??
@@ -327,6 +484,7 @@ const validationError = computed(
     bwlimitError.value ??
     driverOptsError.value ??
     gfsError.value ??
+    etcdGovernanceError.value ??
     null,
 );
 
@@ -346,13 +504,20 @@ async function submitPolicy(): Promise<void> {
   saveController = new AbortController();
 
   const bwParsed = parseOptionalInt(bwlimitKbps.value);
+  const cleanDockerVol =
+    driver.value === BACKUP_DRIVER.VOLUME_DIR ? dockerVolumeName.value.trim() || null : null;
+  const canonicalPubKey =
+    isEtcdTransition.value && normalizedHex64PubKey.value
+      ? normalizedHex64PubKey.value
+      : x25519PublicKey.value.trim();
   const basePayload = {
     node_id: selectedNodeId.value,
     name: name.value.trim(),
     driver: driver.value,
     target_path_or_db: targetPathOrDb.value.trim(),
+    ...(cleanDockerVol ? { docker_volume_name: cleanDockerVol } : {}),
     secret_ref: secretRef.value.trim(),
-    x25519_public_key: x25519PublicKey.value.trim(),
+    x25519_public_key: canonicalPubKey,
     dest_kind: destKind.value,
     dest_uri: destUri.value.trim(),
     cron_expr: cronExpr.value.trim(),
@@ -365,6 +530,31 @@ async function submitPolicy(): Promise<void> {
   };
 
   try {
+    let stepUpToken: string | undefined;
+    if (isEtcdTransition.value) {
+      awaitingStepUp = true;
+      try {
+        const tok = await appStore.requestStepUp({
+          actionSummary: props.policy
+            ? `Update etcd Backup Policy (${name.value.trim()})`
+            : `Create etcd Backup Policy (${name.value.trim()})`,
+          resourceId: etcdApprovalTargetId.value,
+          action: ACTION_BACKUP_ETCD_POLICY_MUTATE,
+          targetId: etcdApprovalTargetId.value,
+        });
+        if (!tok) return;
+        stepUpToken = tok;
+      } finally {
+        awaitingStepUp = false;
+      }
+    }
+    const callOpts = {
+      signal: saveController.signal,
+      ...(stepUpToken ? { stepUpToken } : {}),
+      ...(isEtcdTransition.value && etcdApprovalId.value.trim()
+        ? { approvalRequestId: etcdApprovalId.value.trim() }
+        : {}),
+    };
     if (props.policy) {
       await updateBackupPolicy(
         props.policy.id,
@@ -372,7 +562,7 @@ async function submitPolicy(): Promise<void> {
           ...basePayload,
           bwlimit_kbps: bwParsed ?? null,
         },
-        saveController.signal,
+        callOpts,
       );
     } else {
       await createBackupPolicy(
@@ -380,9 +570,10 @@ async function submitPolicy(): Promise<void> {
           ...basePayload,
           ...(bwParsed !== undefined ? { bwlimit_kbps: bwParsed } : {}),
         },
-        saveController.signal,
+        callOpts,
       );
     }
+    etcdApprovalId.value = '';
     emit('saved');
     emit('close');
   } catch (err) {
@@ -396,6 +587,12 @@ async function submitPolicy(): Promise<void> {
 onUnmounted(() => {
   saveController?.abort();
   saveController = null;
+  volController?.abort();
+  volController = null;
+  if (awaitingStepUp) {
+    awaitingStepUp = false;
+    appStore.cancelStepUp();
+  }
 });
 </script>
 
@@ -463,6 +660,40 @@ onUnmounted(() => {
               aria-label="Driver"
             />
           </div>
+        </div>
+
+        <div v-if="isEtcdDriver" class="etcd-notice" role="status" data-testid="policy-etcd-operator-hint">
+          <BaseIcon name="shield" :size="15" />
+          <span>
+            Fail-closed agent gate: target control-plane agent must set <code>AGENT_ALLOW_ETCD_SNAPSHOT=true</code>.
+            Requires unrestricted Workspace Admin + Step-Up + 4-Eyes approval.
+          </span>
+        </div>
+
+        <div v-if="driver === BACKUP_DRIVER.VOLUME_DIR" class="field-group">
+          <label :for="dockerVolId" class="field-label">Named Docker Volume (Optional)</label>
+          <select
+            v-if="nodeVolumes.length > 0"
+            :id="dockerVolId"
+            v-model="dockerVolumeName"
+            class="select font-mono"
+            data-testid="policy-docker-volume-select"
+          >
+            <option value="">Manual host path (no named volume)</option>
+            <option v-for="v in nodeVolumes" :key="v.name" :value="v.name">
+              {{ v.name }} ({{ v.driver }})
+            </option>
+          </select>
+          <input
+            v-else
+            :id="dockerVolId"
+            v-model="dockerVolumeName"
+            type="text"
+            class="input font-mono"
+            :placeholder="loadingVolumes ? 'Loading Docker volumes...' : 'Optional named Docker volume (e.g. app_uploads)'"
+            data-testid="policy-docker-volume-input"
+          />
+          <span v-if="dockerVolError" class="field-err">{{ dockerVolError }}</span>
         </div>
 
         <div class="field-group">
@@ -580,14 +811,19 @@ onUnmounted(() => {
             <USelect
               :id="destKindId"
               v-model="destKind"
-              :items="DEST_KIND_ITEMS"
+              :items="destKindItems"
               value-key="value"
               label-key="label"
+              data-testid="policy-dest-kind-select"
               size="sm"
               class="w-full"
               :ui="{ ...FORM_SELECT_UI }"
               aria-label="Destination Kind"
+              :title="isWormLocked ? 'S3 WORM immutability cannot be downgraded' : undefined"
             />
+            <span v-if="isWormLocked" class="range-tag">
+              S3 WORM is immutable once configured; downgrade to S3 Standard or NFS is blocked.
+            </span>
           </div>
           <div class="field-group">
             <label :for="destUriId" class="field-label">Destination URI / Path</label>
@@ -700,6 +936,18 @@ onUnmounted(() => {
         </div>
       </fieldset>
 
+      <FourEyesApprovalBar
+        v-if="isEtcdTransition && isUnrestrictedAdmin"
+        v-model="etcdApprovalId"
+        :action-kind="ACTION_BACKUP_ETCD_POLICY_MUTATE"
+        :target-id="etcdApprovalTargetId"
+        :target-label="name.trim() || etcdApprovalTargetId"
+        :payload="etcdApprovalPayload"
+        input-test-id="etcd-four-eyes-approval-input"
+        mandatory
+        :disabled="submitting"
+      />
+
       <p v-if="visibleValidationError" :id="validationErrId" class="field-err" role="alert">{{ visibleValidationError }}</p>
     </form>
 
@@ -786,6 +1034,7 @@ onUnmounted(() => {
 .num-compact { width: 128px; }
 .num-wide { width: 172px; }
 .field-err { font-size: var(--text-caption); color: var(--color-status-offline); }
+.etcd-notice { display: flex; align-items: flex-start; gap: 8px; padding: 10px 12px; border-radius: var(--rounded-md); background-color: var(--color-status-warning-bg); border: 1px solid var(--color-status-warning-border); color: var(--color-status-warning); font-size: var(--text-caption); }
 @media (max-width: 767.98px) {
   .form-grid-2,
   .form-grid-3,

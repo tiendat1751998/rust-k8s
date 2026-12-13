@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, ref, useId, watch } from 'vue';
+import { computed, onUnmounted, ref, useId, watch } from 'vue';
+import { validatePagerDutyRoutingKey } from '@/api/alerts';
 import {
   CHANNEL_KIND,
   SMTP_TLS_MODE,
@@ -32,6 +33,7 @@ const emit = defineEmits<{
 const uid = useId();
 const slackUrlId = `ext-slack-${uid}`;
 const discordUrlId = `ext-discord-${uid}`;
+const pagerdutyKeyId = `ext-pagerduty-${uid}`;
 const smtpHostId = `ext-smtp-host-${uid}`;
 const smtpPortId = `ext-smtp-port-${uid}`;
 const smtpTlsId = `ext-smtp-tls-${uid}`;
@@ -45,6 +47,8 @@ const slackUrlDraft = ref('');
 const clearSlack = ref(false);
 const discordUrlDraft = ref('');
 const clearDiscord = ref(false);
+const pagerdutyKeyDraft = ref('');
+const clearPagerDuty = ref(false);
 
 const smtpHost = ref('');
 const smtpPortRaw = ref(String(DEFAULT_STARTTLS_PORT));
@@ -62,6 +66,7 @@ const noticeMessage = ref<string | null>(null);
 
 const slackConfigured = computed(() => Boolean(props.settings.slack_webhook_url_masked));
 const discordConfigured = computed(() => Boolean(props.settings.discord_webhook_url_masked));
+const pagerdutyConfigured = computed(() => Boolean(props.settings.pagerduty_routing_key_masked));
 const smtpConfigured = computed(() => Boolean(props.settings.smtp_host && props.settings.smtp_from_email));
 const smtpPasswordConfigured = computed(() => Boolean(props.settings.smtp_password_masked));
 
@@ -72,6 +77,10 @@ const validationError = computed(() => {
   }
   if (!clearDiscord.value && discordUrlDraft.value.trim()) {
     const err = validateDiscordWebhookUrl(discordUrlDraft.value);
+    if (err) return err;
+  }
+  if (!clearPagerDuty.value && pagerdutyKeyDraft.value.trim()) {
+    const err = validatePagerDutyRoutingKey(pagerdutyKeyDraft.value);
     if (err) return err;
   }
   const hasAnySmtp =
@@ -106,12 +115,21 @@ watch(
     smtpToRaw.value = Array.isArray(s.smtp_to_emails) ? s.smtp_to_emails.join(', ') : '';
     slackUrlDraft.value = '';
     discordUrlDraft.value = '';
+    pagerdutyKeyDraft.value = '';
     smtpPasswordDraft.value = '';
     clearSlack.value = false;
     clearDiscord.value = false;
+    clearPagerDuty.value = false;
   },
   { immediate: true },
 );
+
+onUnmounted(() => {
+  slackUrlDraft.value = '';
+  discordUrlDraft.value = '';
+  pagerdutyKeyDraft.value = '';
+  smtpPasswordDraft.value = '';
+});
 
 function handleTlsModeChange(): void {
   const curPort = Number(String(smtpPortRaw.value ?? '').trim());
@@ -141,6 +159,12 @@ async function handleSaveExtended(): Promise<void> {
     payload.discord_webhook_url = discordUrlDraft.value.trim();
   }
 
+  if (clearPagerDuty.value) {
+    payload.pagerduty_routing_key = null;
+  } else if (pagerdutyKeyDraft.value.trim()) {
+    payload.pagerduty_routing_key = pagerdutyKeyDraft.value.trim();
+  }
+
   const cleanHost = smtpHost.value.trim();
   if (cleanHost) {
     payload.smtp_host = cleanHost;
@@ -167,11 +191,13 @@ async function handleSaveExtended(): Promise<void> {
     // Wipe raw secret inputs immediately after save so secrets are never echoed in DOM
     slackUrlDraft.value = '';
     discordUrlDraft.value = '';
+    pagerdutyKeyDraft.value = '';
     smtpPasswordDraft.value = '';
     clearSlack.value = false;
     clearDiscord.value = false;
+    clearPagerDuty.value = false;
     emit('updated', res.data);
-    noticeMessage.value = 'Slack, Discord & SMTP channel settings saved (credentials encrypted at rest).';
+    noticeMessage.value = 'Slack, Discord, PagerDuty & SMTP channel settings saved (credentials encrypted at rest).';
   } catch (err) {
     errorMessage.value = err instanceof Error ? err.message : 'Failed to save extended notification channels.';
   } finally {
@@ -196,7 +222,14 @@ async function runExtendedTest(channel: ChannelKind): Promise<void> {
               channel: CHANNEL_KIND.DISCORD,
               ...(discordUrlDraft.value.trim() ? { discord_webhook_url: discordUrlDraft.value.trim() } : {}),
             }
-          : {
+          : channel === CHANNEL_KIND.PAGERDUTY
+            ? {
+                channel: CHANNEL_KIND.PAGERDUTY,
+                ...(pagerdutyKeyDraft.value.trim()
+                  ? { pagerduty_routing_key: pagerdutyKeyDraft.value.trim() }
+                  : {}),
+              }
+            : {
               channel: CHANNEL_KIND.EMAIL,
               ...(smtpHost.value.trim()
                 ? {
@@ -320,6 +353,50 @@ async function runExtendedTest(channel: ChannelKind): Promise<void> {
         </label>
       </section>
     </div>
+
+    <!-- PagerDuty Events API v2 -->
+    <section class="card ext-ch-card" data-testid="ext-pagerduty-card">
+      <header class="ext-ch-head">
+        <div class="ext-head-left">
+          <span class="ext-ch-icon" aria-hidden="true"><BaseIcon name="bell" :size="15" /></span>
+          <div class="ext-title-row">
+            <h3 class="ext-title">PagerDuty Events API v2</h3>
+            <span class="badge font-mono" :class="pagerdutyConfigured ? 'badge-emerald' : 'badge-neutral'">
+              {{ pagerdutyConfigured ? 'Configured' : 'Not Set' }}
+            </span>
+          </div>
+        </div>
+        <button
+          type="button"
+          class="btn btn-secondary btn-sm"
+          data-testid="ext-test-pagerduty-btn"
+          :disabled="testing !== null || (!pagerdutyConfigured && !pagerdutyKeyDraft.trim())"
+          @click="runExtendedTest(CHANNEL_KIND.PAGERDUTY)"
+        >
+          {{ testing === CHANNEL_KIND.PAGERDUTY ? 'Testing...' : 'Test Delivery' }}
+        </button>
+      </header>
+
+      <div class="field-group">
+        <label :for="pagerdutyKeyId" class="field-label">
+          PagerDuty Integration / Routing Key (Write-Only)
+        </label>
+        <input
+          :id="pagerdutyKeyId"
+          v-model="pagerdutyKeyDraft"
+          type="password"
+          class="input font-mono"
+          autocomplete="off"
+          :placeholder="pagerdutyConfigured ? `${settings.pagerduty_routing_key_masked} (enter new key to rotate)` : '32-char PagerDuty Events v2 routing key'"
+          data-testid="ext-pagerduty-key-input"
+          :disabled="clearPagerDuty"
+        />
+      </div>
+      <label v-if="pagerdutyConfigured" class="clear-check">
+        <input v-model="clearPagerDuty" type="checkbox" class="ui-switch" data-testid="ext-pagerduty-clear-checkbox" />
+        <span>Remove saved PagerDuty routing key on save</span>
+      </label>
+    </section>
 
     <!-- Email / SMTP (STARTTLS / SMTPS) -->
     <section class="card ext-ch-card">
@@ -449,7 +526,7 @@ async function runExtendedTest(channel: ChannelKind): Promise<void> {
         @click="handleSaveExtended"
       >
         <span v-if="saving" class="spinner" aria-hidden="true" />
-        <span>Save Slack, Discord &amp; Email Channels</span>
+        <span>Save Slack, Discord, PagerDuty &amp; Email Channels</span>
       </button>
     </div>
   </div>

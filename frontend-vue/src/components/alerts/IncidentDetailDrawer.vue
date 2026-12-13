@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { IncidentDto } from '@/api/alerts';
+import { formatIncidentDuration, type IncidentDto } from '@/api/alerts';
 import { useAuthStore } from '@/stores/authStore';
 import CopyButton from '@/components/common/CopyButton.vue';
 import SlideOverDrawer from '@/components/common/SlideOverDrawer.vue';
@@ -44,6 +44,10 @@ function ackActor(actorId: string | null) {
         >
           {{ capitalizeLabel(incident.severity) }}
         </span>
+        <span v-if="incident.auto_resolved" class="badge badge-emerald font-mono">Auto-Resolved</span>
+        <span v-if="incident.duration_secs !== null && incident.duration_secs !== undefined" class="badge badge-neutral font-mono">
+          {{ formatIncidentDuration(incident.duration_secs) }}
+        </span>
       </div>
 
       <div class="card summary-box">
@@ -87,6 +91,14 @@ function ackActor(actorId: string | null) {
         <div class="kv-row">
           <dt>Resolved At</dt>
           <dd class="font-mono">{{ formatUtcTimestamp(incident.resolved_at) }}</dd>
+        </div>
+        <div v-if="incident.duration_secs !== null && incident.duration_secs !== undefined" class="kv-row">
+          <dt>Duration</dt>
+          <dd class="font-mono">{{ formatIncidentDuration(incident.duration_secs) }}</dd>
+        </div>
+        <div v-if="incident.resolved_value !== null && incident.resolved_value !== undefined" class="kv-row">
+          <dt>Resolved Value</dt>
+          <dd class="font-mono">{{ incident.resolved_value }}</dd>
         </div>
       </dl>
 

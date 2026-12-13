@@ -1,15 +1,14 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onUnmounted, ref, useId, watch } from 'vue';
+import { computed, onBeforeUnmount, onUnmounted, ref, watch } from 'vue';
 import { APPROVAL_UUID_REGEX } from '@/api/approvals';
 import {
-  ACTION_DEPLOY_APP_MUTATE, ACTION_DEPLOY_APP_ROLLBACK, ACTION_DEPLOY_APP_TRIGGER,
+  ACTION_DEPLOY_APP_ROLLBACK, ACTION_DEPLOY_APP_TRIGGER,
   DEPLOY_POLL_INTERVAL_MS, DEPLOY_SLOT, DEPLOY_STREAM_PHASE,
-  buildDeployAppRotateWebhookApprovalPayload, buildDeployEnvMutateApprovalPayload,
   buildDeployReleaseStreamUrl, buildDeployRollbackApprovalPayload, buildDeployTriggerApprovalPayload,
-  buildDeployWebhookUrl, cancelDeployRelease, canRollbackDeployRelease, deleteDeployEnvVar,
+  cancelDeployRelease, canRollbackDeployRelease,
   deployBuildKindLabel, deployStatusBadgeClass, getDeployApp, getDeployReleaseLog,
   isActiveDeployReleaseStatus, isPrivilegedDeployConfig, listDeployEnvVars, listDeployReleases,
-  rollbackDeployRelease, rotateDeployWebhookSecret, triggerDeployApp, upsertDeployEnvVars,
+  rollbackDeployRelease, triggerDeployApp,
   type DeployAppDto, type DeployEnvVarDto, type DeployReleaseDto, type DeployReleaseLogDto,
   type DeploySlot,
 } from '@/api/deployApps';
@@ -22,8 +21,11 @@ import CopyButton from '@/components/common/CopyButton.vue';
 import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
 import LiveStreamTerminal from '@/components/common/LiveStreamTerminal.vue';
 import SlideOverDrawer from '@/components/common/SlideOverDrawer.vue';
+import DeployAppEnvVaultTab from '@/components/automation/DeployAppEnvVaultTab.vue';
+import DeployAppWebhookSettingsTab from '@/components/automation/DeployAppWebhookSettingsTab.vue';
+import DeployReleaseDiffModal from '@/components/automation/DeployReleaseDiffModal.vue';
 import DeployRuntimePanel from '@/components/automation/DeployRuntimePanel.vue';
-import { capitalizeLabel, formatRelativeTime, isAbortError } from '@/utils/format';
+import { capitalizeLabel, isAbortError } from '@/utils/format';
 
 const SUBTAB = {
   RELEASES: 'releases',
@@ -64,24 +66,19 @@ const emit = defineEmits<{
 
 const auth = useAuthStore();
 const appStore = useAppStore();
-const uid = useId();
-const envKeyId = `dep-env-key-${uid}`;
-const envValId = `dep-env-val-${uid}`;
 
 const activeSubTab = ref<SubTab>(SUBTAB.RELEASES);
 const releases = ref<DeployReleaseDto[]>([]);
 const envVars = ref<DeployEnvVarDto[]>([]);
 const activeLog = ref<DeployReleaseLogDto | null>(null);
 const selectedReleaseId = ref<string | null>(null);
+const diffTargetRelease = ref<DeployReleaseDto | null>(null);
 const loadingReleases = ref(false);
 const loadingLog = ref(false);
 const loadingEnv = ref(false);
 const deploying = ref(false);
 const cancellingRelease = ref(false);
 const rollingBackId = ref<string | null>(null);
-const savingEnv = ref(false);
-const deletingEnvKey = ref<string | null>(null);
-const rotatingSecret = ref(false);
 const streamingReleaseId = ref<string | null>(null);
 const liveSlotOverride = ref<{ slot: DeploySlot; port: number | null } | null>(null);
 const buildStream = useSseStream();
@@ -93,16 +90,6 @@ const actionNotice = ref<string | null>(null);
 const triggerApprovalId = ref('');
 const rollbackTarget = ref<DeployReleaseDto | null>(null);
 const rollbackApprovalId = ref('');
-const envKeyDraft = ref('');
-const envValueDraft = ref('');
-const envRevealValue = ref(false);
-const envIsSecret = ref(true);
-const envIsBuildArg = ref(false);
-const envApprovalId = ref('');
-const deleteEnvTarget = ref<string | null>(null);
-const deleteEnvApprovalId = ref('');
-const rotateApprovalId = ref('');
-const rotatedSecretOnce = ref<string | null>(null);
 
 let drawerEpoch = 0;
 let pollTimer: ReturnType<typeof setInterval> | null = null;
@@ -158,13 +145,6 @@ const canManageRuntimeContainers = computed(() =>
           : undefined,
       ),
   ),
-);
-
-const originUrl = computed(() =>
-  typeof window !== 'undefined' && window.location?.origin ? window.location.origin : '',
-);
-const webhookFullUrl = computed(() =>
-  props.app ? buildDeployWebhookUrl(originUrl.value, props.app.workspace_id || props.workspaceId, props.app.id) : '',
 );
 
 const hasActiveRelease = computed(() =>
@@ -235,19 +215,6 @@ const triggerApprovalPayload = computed<Record<string, unknown> | null>(() =>
 const rollbackApprovalPayload = computed<Record<string, unknown> | null>(() =>
   props.app && rollbackTarget.value ? buildDeployRollbackApprovalPayload(props.app, rollbackTarget.value) : null,
 );
-const envUpsertApprovalPayload = computed<Record<string, unknown> | null>(() =>
-  props.app && needsEnvGov.value && envKeyDraft.value.trim()
-    ? buildDeployEnvMutateApprovalPayload(props.app.id, [envKeyDraft.value.trim()], 'upsert')
-    : null,
-);
-const deleteEnvApprovalPayload = computed<Record<string, unknown> | null>(() =>
-  props.app && needsEnvGov.value && deleteEnvTarget.value
-    ? buildDeployEnvMutateApprovalPayload(props.app.id, [deleteEnvTarget.value], 'delete')
-    : null,
-);
-const rotateApprovalPayload = computed<Record<string, unknown> | null>(() =>
-  props.app ? buildDeployAppRotateWebhookApprovalPayload(props.app.id) : null,
-);
 
 function isCurrent(epoch: number, appId: string | undefined, reqWs?: string): boolean {
   return epoch === drawerEpoch && props.open && props.app?.id === appId && (!reqWs || props.workspaceId === reqWs);
@@ -288,19 +255,10 @@ function stopPolling(): void {
 }
 
 function wipeSecretsAndDrafts(): void {
-  envKeyDraft.value = '';
-  envValueDraft.value = '';
-  envRevealValue.value = false;
-  envIsSecret.value = true;
-  envIsBuildArg.value = false;
   triggerApprovalId.value = '';
   rollbackTarget.value = null;
   rollbackApprovalId.value = '';
-  envApprovalId.value = '';
-  deleteEnvTarget.value = null;
-  deleteEnvApprovalId.value = '';
-  rotateApprovalId.value = '';
-  rotatedSecretOnce.value = null;
+  diffTargetRelease.value = null;
 }
 
 function abortAllAsync(): void {
@@ -314,7 +272,6 @@ function abortAllAsync(): void {
   mutateController?.abort(); mutateController = null;
   loadingReleases.value = false; loadingLog.value = false; loadingEnv.value = false;
   deploying.value = false; cancellingRelease.value = false; rollingBackId.value = null;
-  savingEnv.value = false; deletingEnvKey.value = null; rotatingSecret.value = false;
   if (awaitingStepUp) {
     awaitingStepUp = false;
     appStore.cancelStepUp();
@@ -501,10 +458,6 @@ async function pollReleases(): Promise<void> {
   }
 }
 
-watch(envIsSecret, (sec) => {
-  if (sec) envIsBuildArg.value = false;
-});
-
 watch(
   [() => props.open, () => props.app?.id, () => props.workspaceId],
   ([isOpen]) => {
@@ -640,137 +593,6 @@ async function executeRollback(release: DeployReleaseDto): Promise<void> {
   }
 }
 
-async function handleSaveEnvVar(): Promise<void> {
-  if (!props.app || savingEnv.value || !canMutateEnv.value) return;
-  const key = envKeyDraft.value.trim();
-  const val = envValueDraft.value;
-  if (!key) { errorMessage.value = 'Environment variable key is required.'; return; }
-  if (envIsSecret.value && envIsBuildArg.value) { errorMessage.value = 'Secret environment variables cannot also be marked as build args.'; return; }
-  if (needsEnvGov.value && !props.isAdmin) { errorMessage.value = 'Workspace Admin role is required to mutate env vars on this app.'; return; }
-  if (needsEnvGov.value && !auth.canBypassFourEyes && !APPROVAL_UUID_REGEX.test(envApprovalId.value.trim())) {
-    errorMessage.value = 'Approved 4-Eyes ticket UUID is required to modify env vars.';
-    return;
-  }
-  const appId = props.app.id;
-  const myEpoch = drawerEpoch;
-  savingEnv.value = true;
-  errorMessage.value = null;
-  loadController?.abort();
-  mutateController?.abort();
-  const ctrl = new AbortController();
-  mutateController = ctrl;
-  try {
-    let stepUpToken: string | undefined;
-    if (needsEnvGov.value) {
-      const tok = await acquireStepUp(`Update Env Var ${key}`, ACTION_DEPLOY_APP_MUTATE, appId);
-      if (!tok || !isCurrent(myEpoch, appId)) return;
-      stepUpToken = tok;
-    }
-    const res = await upsertDeployEnvVars(
-      appId,
-      [{ key, ...(val.length > 0 ? { value: val } : {}), is_secret: envIsSecret.value, is_build_arg: envIsSecret.value ? false : envIsBuildArg.value }],
-      stepUpToken,
-      { approvalRequestId: envApprovalId.value.trim() || undefined, signal: ctrl.signal },
-    );
-    if (!isCurrent(myEpoch, appId)) return;
-    envVars.value = Array.isArray(res.data) ? res.data : envVars.value;
-    envKeyDraft.value = '';
-    envValueDraft.value = '';
-    envRevealValue.value = false;
-    envApprovalId.value = '';
-    actionNotice.value = `Saved environment variable ${key}.`;
-  } catch (err) {
-    if (isAbortError(err) || !isCurrent(myEpoch, appId)) return;
-    errorMessage.value = err instanceof Error ? err.message : 'Failed to save environment variable.';
-  } finally {
-    if (myEpoch === drawerEpoch) savingEnv.value = false;
-  }
-}
-
-async function handleDeleteEnvVar(envKey: string): Promise<void> {
-  if (!props.app || deletingEnvKey.value || !canMutateEnv.value) return;
-  if (needsEnvGov.value && !props.isAdmin) return;
-  if (needsEnvGov.value && !auth.canBypassFourEyes) {
-    if (deleteEnvTarget.value !== envKey) {
-      deleteEnvTarget.value = envKey;
-      deleteEnvApprovalId.value = '';
-      errorMessage.value = null;
-      return;
-    }
-    if (!APPROVAL_UUID_REGEX.test(deleteEnvApprovalId.value.trim())) {
-      errorMessage.value = 'Approved 4-Eyes ticket UUID is required to delete this env var.';
-      return;
-    }
-  }
-  const appId = props.app.id;
-  const myEpoch = drawerEpoch;
-  deletingEnvKey.value = envKey;
-  errorMessage.value = null;
-  loadController?.abort();
-  mutateController?.abort();
-  const ctrl = new AbortController();
-  mutateController = ctrl;
-  try {
-    let stepUpToken: string | undefined;
-    if (needsEnvGov.value) {
-      const tok = await acquireStepUp(`Delete Env Var ${envKey}`, ACTION_DEPLOY_APP_MUTATE, appId);
-      if (!tok || !isCurrent(myEpoch, appId)) return;
-      stepUpToken = tok;
-    }
-    await deleteDeployEnvVar(appId, envKey, stepUpToken, {
-      approvalRequestId: needsEnvGov.value ? deleteEnvApprovalId.value.trim() || undefined : undefined,
-      signal: ctrl.signal,
-    });
-    if (!isCurrent(myEpoch, appId)) return;
-    envVars.value = envVars.value.filter((v) => v.env_key !== envKey);
-    if (deleteEnvTarget.value === envKey) {
-      deleteEnvTarget.value = null;
-      deleteEnvApprovalId.value = '';
-    }
-    actionNotice.value = `Deleted environment variable ${envKey}.`;
-  } catch (err) {
-    if (isAbortError(err) || !isCurrent(myEpoch, appId)) return;
-    errorMessage.value = err instanceof Error ? err.message : 'Failed to delete environment variable.';
-  } finally {
-    if (myEpoch === drawerEpoch) deletingEnvKey.value = null;
-  }
-}
-
-async function handleRotateWebhookSecret(): Promise<void> {
-  if (!props.app || rotatingSecret.value || !canRotateWebhook.value) return;
-  if (!auth.canBypassFourEyes && !APPROVAL_UUID_REGEX.test(rotateApprovalId.value.trim())) {
-    errorMessage.value = 'Approved 4-Eyes ticket UUID is required to rotate webhook secret.';
-    return;
-  }
-  const { id: appId, slug: appSlug } = props.app;
-  const myEpoch = drawerEpoch;
-  rotatingSecret.value = true;
-  errorMessage.value = null;
-  loadController?.abort();
-  mutateController?.abort();
-  const ctrl = new AbortController();
-  mutateController = ctrl;
-  try {
-    const tok = await acquireStepUp(`Rotate Webhook Secret (${appSlug})`, ACTION_DEPLOY_APP_MUTATE, appId);
-    if (!tok || !isCurrent(myEpoch, appId)) return;
-    const res = await rotateDeployWebhookSecret(appId, tok, {
-      approvalRequestId: rotateApprovalId.value.trim() || undefined,
-      signal: ctrl.signal,
-    });
-    if (!isCurrent(myEpoch, appId)) return;
-    const oneTimeSecret = res.data.webhook_secret ?? null;
-    const { webhook_secret: _drop, ...sanitized } = res.data;
-    rotatedSecretOnce.value = oneTimeSecret;
-    rotateApprovalId.value = '';
-    actionNotice.value = 'Webhook secret rotated. Copy it now — it will not be shown again.';
-    emit('updated', sanitized);
-  } catch (err) {
-    if (isAbortError(err) || !isCurrent(myEpoch, appId)) return;
-    errorMessage.value = err instanceof Error ? err.message : 'Failed to rotate webhook secret.';
-  } finally {
-    if (myEpoch === drawerEpoch) rotatingSecret.value = false;
-  }
-}
 </script>
 
 <template>
@@ -910,6 +732,14 @@ async function handleRotateWebhookSecret(): Promise<void> {
                     <button
                       type="button"
                       class="btn btn-secondary btn-xs"
+                      :data-testid="`diff-release-${rel.id}`"
+                      @click="diffTargetRelease = rel"
+                    >
+                      Diff
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-secondary btn-xs"
                       :data-testid="`rollback-release-${rel.id}`"
                       :disabled="!canRollbackDeployRelease(app, rel) || !canTriggerDeploy || rollingBackId === rel.id"
                       @click="executeRollback(rel)"
@@ -976,155 +806,40 @@ async function handleRotateWebhookSecret(): Promise<void> {
         :is-operator-or-higher="canManageRuntimeContainers"
       />
 
-      <!-- SUBTAB 2: ENV VAULT -->
-      <section v-else-if="activeSubTab === SUBTAB.ENV" class="section-stack">
-        <div v-if="canMutateEnv" class="card pad-card">
-          <div class="form-grid-2">
-            <div class="field-group">
-              <label :for="envKeyId" class="field-label">Variable Key</label>
-              <input :id="envKeyId" v-model="envKeyDraft" type="text" class="input font-mono" autocomplete="off" placeholder="DATABASE_URL" data-testid="env-key-input" :disabled="savingEnv" />
-            </div>
-            <div class="field-group">
-              <label :for="envValId" class="field-label">Value (Encrypted at Rest)</label>
-              <div class="input-secret-group">
-                <input :id="envValId" v-model="envValueDraft" :type="envRevealValue ? 'text' : 'password'" class="input font-mono" autocomplete="off" placeholder="Enter value" data-testid="env-value-input" :disabled="savingEnv" />
-                <button type="button" class="input-secret-btn" :aria-label="envRevealValue ? 'Hide value' : 'Show value'" @click="envRevealValue = !envRevealValue">
-                  <BaseIcon :name="envRevealValue ? 'eye-off' : 'eye'" :size="14" />
-                </button>
-              </div>
-            </div>
-          </div>
-          <div class="env-flags-row">
-            <label class="flag-check">
-              <input v-model="envIsSecret" type="checkbox" data-testid="env-is-secret-checkbox" :disabled="savingEnv" />
-              <span>Secret (Write-Only, Never Returned)</span>
-            </label>
-            <label class="flag-check">
-              <input v-model="envIsBuildArg" type="checkbox" data-testid="env-is-build-arg-checkbox" :disabled="savingEnv || envIsSecret" />
-              <span>Docker Build Arg {{ envIsSecret ? '(Disabled for Secrets)' : '' }}</span>
-            </label>
-            <button type="button" class="btn btn-primary btn-xs" data-testid="env-save-btn" :disabled="savingEnv || !envKeyDraft.trim()" @click="handleSaveEnvVar">
-              <span v-if="savingEnv" class="spinner" aria-hidden="true" />
-              <span>Save Env Var</span>
-            </button>
-          </div>
-          <FourEyesApprovalBar
-            v-if="needsEnvGov && isAdmin"
-            v-model="envApprovalId"
-            :action-kind="ACTION_DEPLOY_APP_MUTATE"
-            :target-id="app.id"
-            :payload="envUpsertApprovalPayload"
-            mandatory
-            :disabled="savingEnv"
-          />
-        </div>
+      <!-- SUBTAB 3: ENV VAULT & BULK STUDIO -->
+      <DeployAppEnvVaultTab
+        v-else-if="activeSubTab === SUBTAB.ENV"
+        :app="app"
+        :env-vars="envVars"
+        :loading="loadingEnv"
+        :can-mutate-env="canMutateEnv"
+        :needs-env-gov="needsEnvGov"
+        :is-admin="isAdmin"
+        @update:env-vars="envVars = $event"
+        @notice="actionNotice = $event; errorMessage = null"
+        @error="errorMessage = $event"
+      />
 
-        <div v-if="deleteEnvTarget && needsEnvGov && isAdmin" class="card pad-card" data-testid="env-delete-confirm-card">
-          <div class="toolbar-row">
-            <strong>Confirm 4-Eyes Delete Env Var <code class="font-mono">{{ deleteEnvTarget }}</code></strong>
-            <button type="button" class="btn btn-ghost btn-xs" @click="deleteEnvTarget = null; deleteEnvApprovalId = ''">Cancel</button>
-          </div>
-          <FourEyesApprovalBar
-            v-model="deleteEnvApprovalId"
-            :action-kind="ACTION_DEPLOY_APP_MUTATE"
-            :target-id="app.id"
-            :payload="deleteEnvApprovalPayload"
-            input-test-id="env-delete-approval-input"
-            mandatory
-            :disabled="Boolean(deletingEnvKey)"
-          />
-          <div class="btn-row-end">
-            <button type="button" class="btn btn-danger btn-xs" data-testid="confirm-delete-env-btn" :disabled="Boolean(deletingEnvKey)" @click="handleDeleteEnvVar(deleteEnvTarget)">Confirm Delete</button>
-          </div>
-        </div>
-
-        <div class="table-scroll-wrapper">
-          <table class="operational-table">
-            <thead>
-              <tr>
-                <th scope="col">Key</th>
-                <th scope="col">Value</th>
-                <th scope="col">Flags</th>
-                <th scope="col" class="text-right">Updated</th>
-                <th scope="col" class="text-right">Actions</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-if="!loadingEnv && envVars.length === 0">
-                <td colspan="5" class="empty-cell">No environment variables configured.</td>
-              </tr>
-              <tr v-for="v in envVars" :key="v.id">
-                <td class="font-mono font-semibold">{{ v.env_key }}</td>
-                <td class="font-mono">{{ v.is_secret ? '•••••••• (encrypted)' : (v.value ?? '--') }}</td>
-                <td>
-                  <div class="meta-pills">
-                    <span v-if="v.is_secret" class="badge badge-amber">Secret</span>
-                    <span v-if="v.is_build_arg" class="badge badge-sky">Build Arg</span>
-                    <span v-if="!v.is_secret && !v.is_build_arg" class="badge badge-neutral">Runtime</span>
-                  </div>
-                </td>
-                <td class="text-right font-mono">{{ formatRelativeTime(v.updated_at) }}</td>
-                <td class="text-right">
-                  <div class="row-actions">
-                    <button v-if="canMutateEnv" type="button" class="btn btn-danger btn-xs" :data-testid="`delete-env-${v.env_key}`" :disabled="deletingEnvKey === v.env_key" @click="handleDeleteEnvVar(v.env_key)">
-                      Delete
-                    </button>
-                  </div>
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </section>
-
-      <!-- SUBTAB 3: WEBHOOK & SETTINGS -->
-      <section v-else class="section-stack">
-        <div class="card pad-card">
-          <span class="field-label">Auto-Deploy Webhook Endpoint (GitHub HMAC-SHA256 / GitLab Token)</span>
-          <div class="webhook-url-row">
-            <code class="font-mono url-code">{{ webhookFullUrl }}</code>
-            <CopyButton :value="webhookFullUrl" label="Copy URL" size="xs" />
-          </div>
-          <p class="sub-copy">
-            Send <code>X-Hub-Signature-256: sha256=&lt;hmac&gt;</code> (GitHub) or <code>X-Gitlab-Token: &lt;secret&gt;</code> (GitLab).
-            Auto-deploy is currently <strong>{{ app.auto_deploy ? 'Enabled' : 'Disabled' }}</strong>.
-          </p>
-        </div>
-
-        <div v-if="rotatedSecretOnce" class="secret-reveal-banner" role="status" data-testid="drawer-rotated-secret-banner">
-          <div class="toolbar-row">
-            <strong>New One-Time Webhook Secret</strong>
-            <div class="btn-row">
-              <CopyButton :value="rotatedSecretOnce" label="Copy Secret" size="xs" />
-              <button type="button" class="btn btn-ghost btn-xs" @click="rotatedSecretOnce = null">Dismiss</button>
-            </div>
-          </div>
-          <code class="font-mono secret-code">{{ rotatedSecretOnce }}</code>
-        </div>
-
-        <div v-if="canRotateWebhook" class="card pad-card">
-          <div class="toolbar-row">
-            <div>
-              <strong>Rotate Webhook Secret</strong>
-              <p class="sub-copy">Immediately invalidates the prior HMAC secret and returns a new one-time secret.</p>
-            </div>
-            <button type="button" class="btn btn-secondary btn-xs" data-testid="rotate-webhook-secret-btn" :disabled="rotatingSecret" @click="handleRotateWebhookSecret">
-              <span v-if="rotatingSecret" class="spinner" aria-hidden="true" />
-              <BaseIcon v-else name="key-round" :size="13" />
-              <span>Rotate Webhook Secret</span>
-            </button>
-          </div>
-          <FourEyesApprovalBar
-            v-model="rotateApprovalId"
-            :action-kind="ACTION_DEPLOY_APP_MUTATE"
-            :target-id="app.id"
-            :payload="rotateApprovalPayload"
-            mandatory
-            :disabled="rotatingSecret"
-          />
-        </div>
-      </section>
+      <!-- SUBTAB 4: WEBHOOK & SETTINGS -->
+      <DeployAppWebhookSettingsTab
+        v-else
+        :app="app"
+        :workspace-id="workspaceId"
+        :can-rotate-webhook="canRotateWebhook"
+        @updated="emit('updated', $event)"
+        @notice="actionNotice = $event; errorMessage = null"
+        @error="errorMessage = $event"
+      />
     </div>
+
+    <DeployReleaseDiffModal
+      v-if="app"
+      :open="Boolean(diffTargetRelease)"
+      :app-id="app.id"
+      :target-release="diffTargetRelease"
+      :releases="releases"
+      @close="diffTargetRelease = null"
+    />
   </SlideOverDrawer>
 </template>
 
@@ -1151,13 +866,9 @@ async function handleRotateWebhookSecret(): Promise<void> {
 .log-title { font-size: var(--text-caption); font-weight: 600; color: var(--text-primary); }
 .log-err { margin: 10px 14px 0; }
 .log-pre { margin: 0; padding: 12px 14px; background-color: var(--bg-terminal); color: var(--text-secondary); font-size: 12px; line-height: 1.5; max-height: 280px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
-.webhook-url-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; border-radius: var(--rounded-md); background-color: var(--bg-field); border: 1px solid var(--color-border-subtle); flex-wrap: wrap; }
-.url-code, .secret-code { font-size: 12px; word-break: break-all; color: var(--text-primary); }
-.secret-reveal-banner { padding: 12px 14px; border-radius: var(--rounded-md); background-color: var(--color-status-warning-bg); border: 1px solid var(--color-status-warning-border); display: flex; flex-direction: column; gap: 8px; }
 .notice-inline { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px; border-radius: var(--rounded-md); background-color: var(--color-status-online-bg); border: 1px solid var(--color-border-subtle); font-size: var(--text-caption); }
 .empty-cell { text-align: center; color: var(--text-muted); padding: 20px 12px; }
 @media (max-width: 767.98px) {
-  .form-grid-2 { grid-template-columns: 1fr; }
   .subtab-btn { min-height: 44px; }
 }
 </style>

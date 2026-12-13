@@ -18,7 +18,18 @@ import {
   type MuteDurationOption,
   type SloSummaryDto,
 } from '@/api/alerts';
-import { listHosts, type HostSummaryDto } from '@/api/hosts';
+import {
+  listMaintenanceWindows,
+  type MaintenanceWindowDto,
+} from '@/api/alertMaintenance';
+import { listDeployApps, type DeployAppDto } from '@/api/deployApps';
+import { CAPABILITY } from '@/api/iam';
+import {
+  listClusters,
+  listHosts,
+  type ClusterSummaryDto,
+  type HostSummaryDto,
+} from '@/api/hosts';
 import { getWorkspaceSettings, type WorkspaceSettingsDto } from '@/api/settings';
 import { useSwrQuery } from '@/composables/useSwrQuery';
 import { useAuthStore } from '@/stores/authStore';
@@ -34,6 +45,10 @@ import HttpUptimeProbesPanel from '@/components/alerts/HttpUptimeProbesPanel.vue
 import IncidentDetailDrawer from '@/components/alerts/IncidentDetailDrawer.vue';
 import AlertRuleModal from '@/components/alerts/AlertRuleModal.vue';
 import CertExpiryRadarTab from '@/components/alerts/CertExpiryRadarTab.vue';
+import MaintenanceWindowsPanel from '@/components/alerts/MaintenanceWindowsPanel.vue';
+import MaintenanceWindowModal, {
+  type MaintenanceTargetOption,
+} from '@/components/alerts/MaintenanceWindowModal.vue';
 import { computeRatioPct } from '@/utils/format';
 
 const INCIDENT_STATE = {
@@ -62,6 +77,7 @@ const ALERT_TAB_MAP: Record<string, AlertsTab> = {
   incidents: ALERT_TAB.INCIDENTS,
   triage: ALERT_TAB.INCIDENTS,
   rules: ALERT_TAB.RULES,
+  maintenance: ALERT_TAB.RULES,
   slo: ALERT_TAB.SLO,
   certs: ALERT_TAB.CERTS,
 };
@@ -82,7 +98,10 @@ interface AlertsBundle {
   rulesCursor: string | null;
   rulesHasMore: boolean;
   slos: SloSummaryDto[];
+  maintenanceWindows: MaintenanceWindowDto[];
   hosts: HostSummaryDto[];
+  clusters: ClusterSummaryDto[];
+  deployApps: DeployAppDto[];
   workspaceSettings: WorkspaceSettingsDto | null;
 }
 
@@ -90,6 +109,13 @@ const route = useRoute();
 const router = useRouter();
 const auth = useAuthStore();
 const app = useAppStore();
+
+const canReadAlerts = computed(() => auth.can(CAPABILITY.ALERTS_READ));
+const canWriteAlerts = computed(() => auth.can(CAPABILITY.ALERTS_WRITE));
+const canReadHosts = computed(() => auth.can(CAPABILITY.HOSTS_READ));
+const canReadK8s = computed(() => auth.can(CAPABILITY.K8S_READ));
+const canReadDeploy = computed(() => auth.can(CAPABILITY.DEPLOY_READ));
+const canManageSettings = computed(() => auth.can(CAPABILITY.SETTINGS_MANAGE));
 
 const activeTab = ref<AlertsTab>(normalizeAlertsTab(route.query.tab));
 const certRadarRef = ref<InstanceType<typeof CertExpiryRadarTab> | null>(null);
@@ -99,6 +125,9 @@ const actionNotice = ref<string | null>(null);
 const search = ref('');
 const statusFilter = ref<'all' | IncidentStatus>('all');
 const severityFilter = ref<'all' | AlertSeverity>('all');
+const mwActiveOnly = ref(false);
+const mwModalOpen = ref(false);
+const editingWindow = ref<MaintenanceWindowDto | null>(null);
 const selectedIncidentId = ref<string | null>(
   typeof route.query.incident === 'string' && route.query.incident.trim() ? route.query.incident : null,
 );
@@ -108,14 +137,17 @@ const ruleModalOpen = ref(false);
 const editingRule = ref<AlertRuleDto | null>(null);
 
 const alertsQuery = useSwrQuery<AlertsBundle>(
-  'alerts:overview',
+  () => (canReadAlerts.value ? `alerts:overview:${mwActiveOnly.value ? 'active' : 'all'}` : null),
   async (signal) => {
-    const [incRes, ruleRes, sloRes, hostRes, settingsRes] = await Promise.all([
+    const [incRes, ruleRes, sloRes, mwRes, hostRes, clusterRes, deployRes, settingsRes] = await Promise.all([
       listIncidents({ limit: 100 }, signal),
       listAlertRules({ limit: 100 }, signal),
       listSlos(signal),
-      listHosts({ limit: 100 }, signal).catch(() => null),
-      auth.isAdmin ? getWorkspaceSettings(signal).catch(() => null) : Promise.resolve(null),
+      listMaintenanceWindows({ active_only: mwActiveOnly.value }, signal).catch(() => null),
+      canReadHosts.value ? listHosts({ limit: 100 }, signal).catch(() => null) : Promise.resolve(null),
+      canReadK8s.value ? listClusters(100, signal).catch(() => null) : Promise.resolve(null),
+      canReadDeploy.value ? listDeployApps({ limit: 100 }, signal).catch(() => null) : Promise.resolve(null),
+      canManageSettings.value ? getWorkspaceSettings(signal).catch(() => null) : Promise.resolve(null),
     ]);
     return {
       incidents: Array.isArray(incRes.data) ? incRes.data : [],
@@ -125,7 +157,10 @@ const alertsQuery = useSwrQuery<AlertsBundle>(
       rulesCursor: ruleRes.meta.next_cursor ?? null,
       rulesHasMore: Boolean(ruleRes.meta.has_more),
       slos: Array.isArray(sloRes.data) ? sloRes.data : [],
+      maintenanceWindows: Array.isArray(mwRes?.data) ? mwRes.data : [],
       hosts: Array.isArray(hostRes?.data) ? hostRes.data : [],
+      clusters: Array.isArray(clusterRes?.data) ? clusterRes.data : [],
+      deployApps: Array.isArray(deployRes?.data) ? deployRes.data : [],
       workspaceSettings: settingsRes?.data ?? null,
     };
   },
@@ -142,7 +177,12 @@ const rules = computed<AlertRuleDto[]>(() => alertsQuery.data.value?.rules ?? []
 const rulesCursor = computed<string | null>(() => alertsQuery.data.value?.rulesCursor ?? null);
 const rulesHasMore = computed<boolean>(() => alertsQuery.data.value?.rulesHasMore ?? false);
 const slos = computed<SloSummaryDto[]>(() => alertsQuery.data.value?.slos ?? []);
+const maintenanceWindows = computed<MaintenanceWindowDto[]>(
+  () => alertsQuery.data.value?.maintenanceWindows ?? [],
+);
 const hosts = computed<HostSummaryDto[]>(() => alertsQuery.data.value?.hosts ?? []);
+const clusters = computed<ClusterSummaryDto[]>(() => alertsQuery.data.value?.clusters ?? []);
+const deployApps = computed<DeployAppDto[]>(() => alertsQuery.data.value?.deployApps ?? []);
 const workspaceSettings = computed<WorkspaceSettingsDto | null>(
   () => alertsQuery.data.value?.workspaceSettings ?? null,
 );
@@ -175,6 +215,8 @@ watch(
     inspectIncident.value = null;
     ruleModalOpen.value = false;
     editingRule.value = null;
+    mwModalOpen.value = false;
+    editingWindow.value = null;
   },
 );
 
@@ -218,6 +260,24 @@ const hostNames = computed(() => {
   return m;
 });
 
+const maintenanceTargetLabels = computed(() => {
+  const m = new Map<string, string>();
+  for (const h of hosts.value) m.set(h.id, h.hostname);
+  for (const c of clusters.value) m.set(c.id, c.name);
+  for (const d of deployApps.value) m.set(d.id, d.slug);
+  return m;
+});
+
+const nodeTargetOptions = computed<MaintenanceTargetOption[]>(() =>
+  hosts.value.map((h) => ({ id: h.id, label: h.hostname })),
+);
+const clusterTargetOptions = computed<MaintenanceTargetOption[]>(() =>
+  clusters.value.map((c) => ({ id: c.id, label: c.name })),
+);
+const deployAppTargetOptions = computed<MaintenanceTargetOption[]>(() =>
+  deployApps.value.map((d) => ({ id: d.id, label: d.slug })),
+);
+
 const openCount = computed(() => incidents.value.filter((i) => i.status === INCIDENT_STATE.OPEN).length);
 const acknowledgedCount = computed(
   () => incidents.value.filter((i) => i.status === INCIDENT_STATE.ACKNOWLEDGED).length,
@@ -238,6 +298,9 @@ const configuredChannelsCount = computed(() => {
   }
   if (workspaceSettings.value?.discord_webhook_url_masked) {
     kinds.add('discord');
+  }
+  if (workspaceSettings.value?.pagerduty_routing_key_masked) {
+    kinds.add('pagerduty');
   }
   if (workspaceSettings.value?.smtp_host && workspaceSettings.value?.smtp_from_email) {
     kinds.add('email');
@@ -292,7 +355,7 @@ const summaryItems = computed<SummaryStripItem[]>(() => {
       value: `${chCount} Configured`,
       tone: chCount > 0 ? 'success' : 'warning',
       icon: 'activity',
-      to: auth.isAdmin ? '/settings?tab=channels' : undefined,
+      to: canManageSettings.value ? '/settings?tab=channels' : undefined,
     },
   ];
 });
@@ -322,7 +385,10 @@ function emptyAlertsBundle(): AlertsBundle {
     rulesCursor: null,
     rulesHasMore: false,
     slos: [],
+    maintenanceWindows: [],
     hosts: [],
+    clusters: [],
+    deployApps: [],
     workspaceSettings: null,
   };
 }
@@ -535,6 +601,28 @@ function openEditRule(rule: AlertRuleDto): void {
   ruleModalOpen.value = true;
 }
 
+function openCreateWindow(): void {
+  if (!canWriteAlerts.value) return;
+  editingWindow.value = null;
+  mwModalOpen.value = true;
+}
+
+function openEditWindow(win: MaintenanceWindowDto): void {
+  if (!canWriteAlerts.value) return;
+  editingWindow.value = win;
+  mwModalOpen.value = true;
+}
+
+function handleWindowSaved(win: MaintenanceWindowDto): void {
+  actionNotice.value = `Saved maintenance window "${win.name}".`;
+  void loadAll();
+}
+
+function handleWindowCancelled(): void {
+  actionNotice.value = 'Maintenance window cancelled.';
+  void loadAll();
+}
+
 onMounted(() => {
   handleResize();
   if (typeof window !== 'undefined') {
@@ -554,7 +642,7 @@ onUnmounted(() => {
     <PageHeader title="Alerts & SLOs">
       <template #actions>
         <button
-          v-if="auth.isOperatorOrHigher && activeTab === ALERT_TAB.RULES"
+          v-if="canWriteAlerts && activeTab === ALERT_TAB.RULES"
           type="button"
           class="btn btn-primary btn-sm"
           @click="openCreateRule"
@@ -607,7 +695,7 @@ onUnmounted(() => {
       :error="errorMessage"
       :has-more="incidentsHasMore"
       :busy-id="busyId"
-      :is-operator-or-higher="auth.isOperatorOrHigher"
+      :is-operator-or-higher="canWriteAlerts"
       :search="search"
       :status-filter="statusFilter"
       :severity-filter="severityFilter"
@@ -625,27 +713,41 @@ onUnmounted(() => {
       @load-more="loadMoreIncidents"
     />
 
-    <AlertRulesTab
-      v-else-if="activeTab === ALERT_TAB.RULES"
-      :rules="rules"
-      :loading="initialLoading"
-      :error="errorMessage"
-      :has-more="rulesHasMore"
-      :busy-id="busyId"
-      :is-operator-or-higher="auth.isOperatorOrHigher"
-      :search="search"
-      :severity-filter="severityFilter"
-      @update:search="search = $event"
-      @update:severity-filter="severityFilter = $event"
-      @toggle-enabled="handleToggleRuleEnabled"
-      @toggle-silence="handleToggleSilence"
-      @mute="handleMuteRule"
-      @edit="openEditRule"
-      @delete="handleDeleteRule"
-      @create="openCreateRule"
-      @retry="loadAll"
-      @load-more="loadMoreRules"
-    />
+    <div v-else-if="activeTab === ALERT_TAB.RULES" class="slo-uptime-stack">
+      <AlertRulesTab
+        :rules="rules"
+        :loading="initialLoading"
+        :error="errorMessage"
+        :has-more="rulesHasMore"
+        :busy-id="busyId"
+        :is-operator-or-higher="canWriteAlerts"
+        :search="search"
+        :severity-filter="severityFilter"
+        @update:search="search = $event"
+        @update:severity-filter="severityFilter = $event"
+        @toggle-enabled="handleToggleRuleEnabled"
+        @toggle-silence="handleToggleSilence"
+        @mute="handleMuteRule"
+        @edit="openEditRule"
+        @delete="handleDeleteRule"
+        @create="openCreateRule"
+        @retry="loadAll"
+        @load-more="loadMoreRules"
+      />
+      <MaintenanceWindowsPanel
+        :windows="maintenanceWindows"
+        :loading="initialLoading"
+        :error="errorMessage"
+        :can-write="canWriteAlerts"
+        :active-only="mwActiveOnly"
+        :target-labels="maintenanceTargetLabels"
+        @update:active-only="mwActiveOnly = $event"
+        @create="openCreateWindow"
+        @edit="openEditWindow"
+        @cancelled="handleWindowCancelled"
+        @retry="loadAll"
+      />
+    </div>
 
     <div v-else-if="activeTab === ALERT_TAB.SLO" class="slo-uptime-stack">
       <SloTab
@@ -655,13 +757,13 @@ onUnmounted(() => {
         :error="errorMessage"
         @retry="loadAll"
       />
-      <HttpUptimeProbesPanel :is-operator-or-higher="auth.isOperatorOrHigher" />
+      <HttpUptimeProbesPanel :is-operator-or-higher="canWriteAlerts" />
     </div>
 
     <CertExpiryRadarTab
       v-else
       ref="certRadarRef"
-      :is-operator-or-higher="auth.isOperatorOrHigher"
+      :is-operator-or-higher="canWriteAlerts"
       :workspace-id="auth.workspaceId"
     />
 
@@ -669,7 +771,7 @@ onUnmounted(() => {
       :open="isCompactViewport && Boolean(inspectIncident)"
       :incident="inspectIncident"
       :node-name="inspectIncident?.node_id ? hostNames.get(inspectIncident.node_id) : undefined"
-      :is-operator-or-higher="auth.isOperatorOrHigher"
+      :is-operator-or-higher="canWriteAlerts"
       :busy="Boolean(inspectIncident && busyId === inspectIncident.id)"
       @close="inspectIncident = null"
       @ack="handleAck"
@@ -682,6 +784,16 @@ onUnmounted(() => {
       :hosts="hosts"
       @close="ruleModalOpen = false"
       @saved="loadAll"
+    />
+
+    <MaintenanceWindowModal
+      :open="mwModalOpen"
+      :window-item="editingWindow"
+      :nodes="nodeTargetOptions"
+      :clusters="clusterTargetOptions"
+      :deploy-apps="deployAppTargetOptions"
+      @close="mwModalOpen = false"
+      @saved="handleWindowSaved"
     />
   </div>
 </template>

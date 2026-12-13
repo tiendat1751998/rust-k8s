@@ -16,6 +16,7 @@ export const CHANNEL_KIND = {
   SLACK: 'slack',
   DISCORD: 'discord',
   EMAIL: 'email',
+  PAGERDUTY: 'pagerduty',
 } as const;
 export type ChannelKind = (typeof CHANNEL_KIND)[keyof typeof CHANNEL_KIND];
 
@@ -226,6 +227,7 @@ export interface WorkspaceSettingsDto {
   telegram_chat_id: string | null;
   slack_webhook_url_masked?: string | null;
   discord_webhook_url_masked?: string | null;
+  pagerduty_routing_key_masked?: string | null;
   smtp_host?: string | null;
   smtp_port?: number | null;
   smtp_tls_mode?: SmtpTlsMode | null;
@@ -263,6 +265,7 @@ export interface UpdateWorkspaceSettingsRequest {
   telegram_chat_id?: string | null;
   slack_webhook_url?: string | null;
   discord_webhook_url?: string | null;
+  pagerduty_routing_key?: string | null;
   smtp_host?: string | null;
   smtp_port?: number | null;
   smtp_tls_mode?: SmtpTlsMode | null;
@@ -297,6 +300,7 @@ export interface TestChannelRequest {
   telegram_chat_id?: string;
   slack_webhook_url?: string;
   discord_webhook_url?: string;
+  pagerduty_routing_key?: string;
   smtp_host?: string;
   smtp_port?: number;
   smtp_tls_mode?: SmtpTlsMode;

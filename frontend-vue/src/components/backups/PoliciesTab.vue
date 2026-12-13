@@ -1,10 +1,13 @@
 <script setup lang="ts">
 import { computed } from 'vue';
-import type { BackupPolicyDto } from '@/api/backups';
+import {
+  formatBackupDestLabel,
+  formatBackupDriverLabel,
+  type BackupPolicyDto,
+} from '@/api/backups';
 import EmptyState from '@/components/common/EmptyState.vue';
 import FilterToolbar from '@/components/common/FilterToolbar.vue';
 import OperationalTable, { type TableColumn } from '@/components/common/OperationalTable.vue';
-import { backupDestLabel, backupDriverLabel } from '@/utils/format';
 
 const props = defineProps<{
   policies: BackupPolicyDto[];
@@ -49,7 +52,7 @@ const filteredPolicies = computed(() => {
       p.name.toLowerCase().includes(q) ||
       p.target_path_or_db.toLowerCase().includes(q) ||
       p.secret_ref.toLowerCase().includes(q) ||
-      backupDriverLabel(p.driver).toLowerCase().includes(q) ||
+      formatBackupDriverLabel(p.driver).toLowerCase().includes(q) ||
       host.toLowerCase().includes(q)
     );
   });
@@ -69,6 +72,9 @@ function driverMetaTags(pol: BackupPolicyDto): string {
   if (pol.driver_options?.prefer_replica) parts.push('Replica');
   if (pol.driver_options?.mongo_oplog) parts.push('Oplog');
   if (pol.driver_options?.mysql_gtid_purged_off) parts.push('GTID Off');
+  if (pol.docker_volume_name || pol.driver_options?.docker_volume_name) {
+    parts.push(`Vol: ${pol.docker_volume_name ?? pol.driver_options?.docker_volume_name}`);
+  }
   if (pol.auto_verify ?? true) parts.push('Auto-Verify');
   if (pol.bwlimit_kbps) parts.push(`${pol.bwlimit_kbps} kbps`);
   return parts.join(' · ');
@@ -113,7 +119,7 @@ function driverMetaTags(pol: BackupPolicyDto): string {
       <template #cell-node="{ row }">{{ hostNames.get(asPolicy(row).node_id) ?? asPolicy(row).node_id.slice(0, 8) }}</template>
       <template #cell-driver="{ row }">
         <div class="cell-col">
-          <span>{{ backupDriverLabel(asPolicy(row).driver) }}</span>
+          <span>{{ formatBackupDriverLabel(asPolicy(row).driver) }}</span>
           <span v-if="driverMetaTags(asPolicy(row))" class="sub-copy">{{ driverMetaTags(asPolicy(row)) }}</span>
         </div>
       </template>
@@ -128,7 +134,7 @@ function driverMetaTags(pol: BackupPolicyDto): string {
       </template>
       <template #cell-dest="{ row }">
         <div class="cell-col">
-          <span>{{ backupDestLabel(asPolicy(row).dest_kind) }}</span>
+          <span>{{ formatBackupDestLabel(asPolicy(row).dest_kind) }}</span>
           <span class="sub-copy">{{ asPolicy(row).dest_uri }}</span>
         </div>
       </template>
@@ -182,7 +188,7 @@ function driverMetaTags(pol: BackupPolicyDto): string {
           <span class="badge badge-neutral font-mono">{{ asPolicy(row).secret_ref }}</span>
         </div>
         <div class="sub-copy font-mono">
-          {{ backupDriverLabel(asPolicy(row).driver) }} · {{ backupDestLabel(asPolicy(row).dest_kind) }} · {{ asPolicy(row).cron_expr }}
+          {{ formatBackupDriverLabel(asPolicy(row).driver) }} · {{ formatBackupDestLabel(asPolicy(row).dest_kind) }} · {{ asPolicy(row).cron_expr }}
         </div>
         <div class="sub-copy font-mono">{{ asPolicy(row).target_path_or_db }} · {{ formatGfsSummary(asPolicy(row)) }}</div>
         <div class="row-actions mobile-actions">

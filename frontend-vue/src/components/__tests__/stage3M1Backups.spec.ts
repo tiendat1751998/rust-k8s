@@ -242,7 +242,14 @@ describe('Stage 3 M1 Enterprise Backups Console (T021)', () => {
     await nextTick();
     expect(
       Array.from(document.body.querySelectorAll<HTMLElement>('[role="option"]')).map((o) => o.textContent?.trim()),
-    ).toEqual(['PostgreSQL', 'MySQL / MariaDB', 'MongoDB', 'Valkey / Redis', 'Volume Directory']);
+    ).toEqual([
+      'PostgreSQL',
+      'MySQL / MariaDB',
+      'MongoDB',
+      'Valkey / Redis',
+      'Volume Directory',
+      'etcd (Kubernetes Control Plane)',
+    ]);
     driverTrigger?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     await nextTick();
     expect(document.body.textContent).not.toContain('pg_dump');

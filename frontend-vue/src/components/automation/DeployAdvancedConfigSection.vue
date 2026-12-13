@@ -6,30 +6,49 @@ import {
   MAX_DEPLOY_CPU_MILLICORES,
   MAX_DEPLOY_HEALTHCHECK_TIMEOUT_SECS,
   MAX_DEPLOY_MEMORY_MB,
+  MAX_DEPLOY_TAG_PATTERN_LEN,
   MAX_DEPLOY_VOLUME_BINDINGS,
+  MAX_DEPLOY_WATCH_PATHS,
   MIN_DEPLOY_CPU_MILLICORES,
   MIN_DEPLOY_HEALTHCHECK_TIMEOUT_SECS,
   MIN_DEPLOY_MEMORY_MB,
   isDeployVolumeBindMount,
+  normalizeWatchPathClient,
   type DeployVolumeBinding,
   type HealthcheckKind,
 } from '@/api/deployApps';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 
-const props = defineProps<{
-  isDockerfile: boolean;
-  allowBindMounts: boolean;
-  disabled: boolean;
-  healthcheckKind: HealthcheckKind;
-  healthcheckPath: string;
-  healthcheckTimeoutSecs: string | number;
-  nginxAutoProxy: boolean;
-  memoryMb: string | number;
-  cpuMillicores: string | number;
-  dockerNetwork: string;
-  volumeBindings: DeployVolumeBinding[];
-  allowExistingVolumes: boolean;
-}>();
+const props = withDefaults(
+  defineProps<{
+    isK8s?: boolean;
+    isEditMode?: boolean;
+    hasSavedTagPattern?: boolean;
+    isDockerfile: boolean;
+    allowBindMounts: boolean;
+    disabled: boolean;
+    healthcheckKind: HealthcheckKind;
+    healthcheckPath: string;
+    healthcheckTimeoutSecs: string | number;
+    nginxAutoProxy: boolean;
+    memoryMb: string | number;
+    cpuMillicores: string | number;
+    dockerNetwork: string;
+    volumeBindings: DeployVolumeBinding[];
+    allowExistingVolumes: boolean;
+    watchPaths?: string[];
+    tagPattern?: string;
+    clearTagPattern?: boolean;
+  }>(),
+  {
+    isK8s: false,
+    isEditMode: false,
+    hasSavedTagPattern: false,
+    watchPaths: () => [],
+    tagPattern: '',
+    clearTagPattern: false,
+  },
+);
 
 const emit = defineEmits<{
   'update:healthcheckKind': [val: HealthcheckKind];
@@ -41,6 +60,9 @@ const emit = defineEmits<{
   'update:dockerNetwork': [val: string];
   'update:volumeBindings': [val: DeployVolumeBinding[]];
   'update:allowExistingVolumes': [val: boolean];
+  'update:watchPaths': [val: string[]];
+  'update:tagPattern': [val: string];
+  'update:clearTagPattern': [val: boolean];
 }>();
 
 const uid = useId();
@@ -50,7 +72,10 @@ const hcTimeId = `dep-hct-${uid}`;
 const memId = `dep-mem-${uid}`;
 const cpuId = `dep-cpu-${uid}`;
 const netId = `dep-net-${uid}`;
+const watchPathInputId = `dep-wp-${uid}`;
+const tagPatternId = `dep-tag-${uid}`;
 
+const watchPathDraft = ref('');
 const localVolumes = ref<DeployVolumeBinding[]>(props.volumeBindings.map((v) => ({ ...v })));
 
 watch(
@@ -101,10 +126,114 @@ function updateVolumeField(
   localVolumes.value = next;
   emit('update:volumeBindings', next);
 }
+function addWatchPath(): void {
+  if (props.disabled) return;
+  const clean = normalizeWatchPathClient(watchPathDraft.value);
+  if (!clean) return;
+  if (props.watchPaths.length >= MAX_DEPLOY_WATCH_PATHS) return;
+  if (props.watchPaths.includes(clean)) {
+    watchPathDraft.value = '';
+    return;
+  }
+  emit('update:watchPaths', [...props.watchPaths, clean]);
+  watchPathDraft.value = '';
+}
+
+function removeWatchPath(idx: number): void {
+  if (props.disabled) return;
+  emit(
+    'update:watchPaths',
+    props.watchPaths.filter((_, i) => i !== idx),
+  );
+}
 </script>
 
 <template>
   <div class="adv-stack">
+    <details
+      class="disclosure-card"
+      :open="watchPaths.length > 0 || Boolean(tagPattern.trim())"
+      data-testid="deploy-monorepo-section"
+    >
+      <summary class="disclosure-summary">
+        <span class="summary-title">Monorepo Watch Paths &amp; Tag Releases</span>
+        <span class="summary-pills font-mono">
+          <span v-if="watchPaths.length > 0" class="badge badge-sky">{{ watchPaths.length }} paths</span>
+          <span v-if="tagPattern.trim() && !clearTagPattern" class="badge badge-neutral">tag:{{ tagPattern.trim() }}</span>
+          <span v-if="watchPaths.length === 0 && !tagPattern.trim()" class="sub-copy">All commits on branch</span>
+        </span>
+      </summary>
+
+      <div class="disclosure-body">
+        <div class="field-group">
+          <label :for="watchPathInputId" class="field-label">
+            Monorepo Watch Paths ({{ watchPaths.length }}/{{ MAX_DEPLOY_WATCH_PATHS }})
+          </label>
+          <div class="wp-input-row">
+            <input
+              :id="watchPathInputId"
+              v-model="watchPathDraft"
+              type="text"
+              class="input input-sm font-mono"
+              placeholder="services/api/** or packages/shared/"
+              data-testid="deploy-watch-path-input"
+              :disabled="disabled || watchPaths.length >= MAX_DEPLOY_WATCH_PATHS"
+              @keydown.enter.prevent="addWatchPath"
+            />
+            <button
+              type="button"
+              class="btn btn-secondary btn-xs"
+              data-testid="deploy-watch-path-add-btn"
+              :disabled="disabled || !watchPathDraft.trim() || watchPaths.length >= MAX_DEPLOY_WATCH_PATHS"
+              @click="addWatchPath"
+            >
+              <BaseIcon name="plus" :size="12" /><span>Add Path</span>
+            </button>
+          </div>
+          <div v-if="watchPaths.length > 0" class="wp-chips" data-testid="deploy-watch-paths-chips">
+            <span v-for="(wp, idx) in watchPaths" :key="wp" class="badge badge-sky font-mono wp-chip">
+              <span>{{ wp }}</span>
+              <button
+                type="button"
+                class="wp-chip-rm"
+                :aria-label="`Remove watch path ${wp}`"
+                :disabled="disabled"
+                @click="removeWatchPath(idx)"
+              >
+                ×
+              </button>
+            </span>
+          </div>
+        </div>
+
+        <div class="field-group">
+          <label :for="tagPatternId" class="field-label">Tag Release Glob Pattern (Optional)</label>
+          <input
+            :id="tagPatternId"
+            :value="tagPattern"
+            type="text"
+            class="input input-sm font-mono"
+            :maxlength="MAX_DEPLOY_TAG_PATTERN_LEN"
+            placeholder="v* or release-*"
+            data-testid="deploy-tag-pattern-input"
+            :disabled="disabled || clearTagPattern"
+            @input="emit('update:tagPattern', ($event.target as HTMLInputElement).value)"
+          />
+          <label v-if="isEditMode && hasSavedTagPattern" class="ro-check">
+            <input
+              :checked="clearTagPattern"
+              type="checkbox"
+              data-testid="deploy-clear-tag-pattern-checkbox"
+              :disabled="disabled"
+              @change="emit('update:clearTagPattern', ($event.target as HTMLInputElement).checked)"
+            />
+            <span>Clear saved tag pattern</span>
+          </label>
+        </div>
+      </div>
+    </details>
+
+    <template v-if="!isK8s">
     <label class="switch-card">
       <div class="toggle-copy">
         <span class="toggle-title">
@@ -327,11 +456,16 @@ function updateVolumeField(
         </label>
       </div>
     </details>
+    </template>
   </div>
 </template>
 
 <style scoped>
 .adv-stack { display: flex; flex-direction: column; gap: 10px; }
+.wp-input-row { display: flex; align-items: center; gap: 8px; }
+.wp-chips { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 4px; }
+.wp-chip { display: inline-flex; align-items: center; gap: 4px; }
+.wp-chip-rm { border: 0; background: transparent; color: inherit; cursor: pointer; padding: 0 2px; font-size: 13px; line-height: 1; }
 .toggle-copy { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .toggle-title { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: var(--text-body-sm); font-weight: 500; color: var(--text-primary); }
 .toggle-sub, .sub-copy { font-size: 11px; color: var(--text-muted); }
@@ -349,5 +483,6 @@ function updateVolumeField(
 @media (max-width: 767.98px) {
   .form-grid-3 { grid-template-columns: 1fr; }
   .vol-row { grid-template-columns: 1fr; }
+  .wp-chip-rm { min-width: 44px; min-height: 44px; display: inline-flex; align-items: center; justify-content: center; }
 }
 </style>

@@ -1,13 +1,17 @@
 <script setup lang="ts">
 import { computed } from 'vue';
-import type { BackupPolicyDto, BackupStorageSummaryDto } from '@/api/backups';
+import {
+  formatBackupDestLabel,
+  type BackupPolicyDto,
+  type BackupStorageSummaryDto,
+} from '@/api/backups';
 import type { WorkspaceSettingsDto } from '@/api/settings';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import CopyButton from '@/components/common/CopyButton.vue';
 import CompactSummaryStrip, { type SummaryStripItem } from '@/components/common/CompactSummaryStrip.vue';
 import EmptyState from '@/components/common/EmptyState.vue';
 import OperationalTable, { type TableColumn } from '@/components/common/OperationalTable.vue';
-import { backupDestLabel, computeRatioPct, formatBytes, formatRelativeTime, formatUtcTimestamp } from '@/utils/format';
+import { computeRatioPct, formatBytes, formatRelativeTime, formatUtcTimestamp } from '@/utils/format';
 
 const props = withDefaults(
   defineProps<{
@@ -108,7 +112,7 @@ const keyFingerprints = computed(() => {
     list.push({
       label: `Policy: ${p.name}`,
       key: p.x25519_public_key,
-      dest: `${backupDestLabel(p.dest_kind)} (${p.dest_uri})`,
+      dest: `${formatBackupDestLabel(p.dest_kind)} (${p.dest_uri})`,
     });
   }
   return list;
@@ -138,7 +142,7 @@ function formatFingerprint(pubKey: string): string {
         />
       </template>
       <template #cell-dest_kind="{ row }">
-        <span class="font-semibold">{{ backupDestLabel(String(row.dest_kind)) }}</span>
+        <span class="font-semibold">{{ formatBackupDestLabel(String(row.dest_kind)) }}</span>
       </template>
       <template #cell-bytes_compressed="{ row }">
         {{ formatBytes(Number(row.bytes_compressed)) }}

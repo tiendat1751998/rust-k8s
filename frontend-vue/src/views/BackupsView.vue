@@ -2,6 +2,8 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import {
+  BACKUP_DEST_KIND,
+  BACKUP_DRIVER,
   deleteBackupPolicy,
   getBackupStorageSummary,
   listBackupPolicies,
@@ -38,11 +40,6 @@ const BACKUP_STATUS = {
   FAILED: 'failed',
   QUEUED: 'queued',
   RUNNING: 'running',
-} as const;
-
-const DEST_KIND = {
-  S3_WORM: 's3_worm',
-  LOCAL_NFS: 'local_nfs',
 } as const;
 
 const BACKUPS_TAB = {
@@ -207,8 +204,10 @@ const summaryItems = computed<SummaryStripItem[]>(() => {
   const verified = runs.value.filter((r) => Boolean(r.verified_at)).length;
   const enabledPols = policies.value.filter((p) => p.enabled).length;
   const autoVerifyPols = policies.value.filter((p) => p.auto_verify ?? true).length;
-  const s3Count = policies.value.filter((p) => p.dest_kind === DEST_KIND.S3_WORM).length;
-  const nfsCount = policies.value.filter((p) => p.dest_kind === DEST_KIND.LOCAL_NFS).length;
+  const s3Count = policies.value.filter(
+    (p) => p.dest_kind === BACKUP_DEST_KIND.S3_WORM || p.dest_kind === BACKUP_DEST_KIND.S3_STANDARD,
+  ).length;
+  const nfsCount = policies.value.filter((p) => p.dest_kind === BACKUP_DEST_KIND.LOCAL_NFS).length;
   const totalBytes = storageSummary.value
     ? storageSummary.value.total_bytes_compressed
     : runs.value.reduce((acc, r) => acc + (r.bytes_compressed ?? 0), 0);
@@ -460,6 +459,10 @@ async function handleTriggerPolicy(pol: BackupPolicyDto): Promise<void> {
 }
 
 async function handleTogglePolicy(pol: BackupPolicyDto): Promise<void> {
+  if (pol.driver === BACKUP_DRIVER.ETCD) {
+    openEditPolicy(pol);
+    return;
+  }
   busyId.value = pol.id;
   errorMessage.value = null;
   try {

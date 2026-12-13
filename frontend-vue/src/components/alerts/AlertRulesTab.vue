@@ -119,7 +119,11 @@ const filteredRules = computed(() => {
 
 function channelLabels(channels: NotifyChannelConfig[]): string[] {
   if (!Array.isArray(channels) || channels.length === 0) return ['None'];
-  return channels.map((entry) => capitalizeLabel(typeof entry === 'string' ? entry : entry.kind));
+  return channels.map((entry) => {
+    const raw = typeof entry === 'string' ? entry : entry.kind;
+    if (raw === 'pagerduty') return 'PagerDuty';
+    return capitalizeLabel(raw);
+  });
 }
 
 function isSilencedNow(silencedUntil: string | null): boolean {
@@ -184,7 +188,14 @@ function severityBadgeClass(sev: AlertSeverity): string {
       </template>
 
       <template #cell-condition="{ row }">
-        {{ alertMetricDisplayLabel(asRule(row).metric_name) }} {{ alertOperatorSymbol(asRule(row).operator) }} {{ asRule(row).threshold }} / {{ asRule(row).window_secs }}s
+        <div class="cond-col">
+          <span>
+            {{ alertMetricDisplayLabel(asRule(row).metric_name) }} {{ alertOperatorSymbol(asRule(row).operator) }} {{ asRule(row).threshold }} / {{ asRule(row).window_secs }}s
+          </span>
+          <span v-if="asRule(row).resolve_consecutive_cycles" class="sub-copy">
+            Resolve: {{ asRule(row).resolve_consecutive_cycles }}x{{ asRule(row).notify_on_resolve === false ? ' (silent)' : '' }}
+          </span>
+        </div>
       </template>
 
       <template #cell-severity="{ row }">
@@ -333,6 +344,7 @@ function severityBadgeClass(sev: AlertSeverity): string {
 .tab-stack { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
 .sev-sel { width: auto; min-width: 130px; max-width: 100%; }
 .channel-list { display: inline-flex; gap: 4px; flex-wrap: wrap; }
+.cond-col { display: flex; flex-direction: column; gap: 2px; }
 .sub-copy { font-size: var(--text-caption); color: var(--text-muted); overflow-wrap: anywhere; }
 .row-actions { display: inline-flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
 .mobile-actions { justify-content: flex-start; }

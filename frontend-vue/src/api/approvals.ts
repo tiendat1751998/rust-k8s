@@ -250,6 +250,7 @@ export async function rejectApproval(
 
 export const ACTION_HOST_SYSCTL_WRITE = 'host.sysctl_mutate';
 export const ACTION_SWARM_NODE_AVAILABILITY = 'swarm.node.availability';
+export const ACTION_PLAYBOOK_TRIGGER = 'automation.playbook.trigger';
 export const ACTION_SCRIPT_SCHEDULE_MUTATE = 'automation.script_schedule.mutate';
 export const ACTION_BACKUP_ETCD_POLICY_MUTATE = 'backup_policy.etcd_mutate';
 

@@ -1,5 +1,8 @@
+import { ACTION_SCRIPT_SCHEDULE_MUTATE } from '@/api/approvals';
 import { apiClient, requireWorkspaceId, type ApiEnvelope } from '@/api/client';
 import { validateHostFilePathClient } from '@/api/hostFiles';
+
+export const NIL_SCRIPT_TEMPLATE_ID = ['00000000', '0000', '0000', '0000', '000000000000'].join('-');
 
 export const MAX_SCRIPT_BODY_BYTES = 64 * 1024;
 export const MIN_SCRIPT_TIMEOUT_SECS = 1;
@@ -49,6 +52,12 @@ export interface ScriptTemplateDto {
   script_body: string;
   timeout_secs: number;
   working_dir?: string | null;
+  cron_expr?: string | null;
+  cron_enabled?: boolean;
+  cron_target_node_ids?: string[];
+  schedule_actor_id?: string | null;
+  last_scheduled_run_at?: string | null;
+  next_run_at?: string | null;
   created_by?: string | null;
   created_at: string;
   updated_at: string;
@@ -102,6 +111,9 @@ export interface CreateScriptTemplateRequest {
   script_body: string;
   timeout_secs: number;
   working_dir?: string | null;
+  cron_expr?: string | null;
+  cron_enabled?: boolean;
+  cron_target_node_ids?: string[];
 }
 
 export interface UpdateScriptTemplateRequest {
@@ -113,6 +125,16 @@ export interface UpdateScriptTemplateRequest {
   timeout_secs?: number;
   working_dir?: string | null;
   clear_working_dir?: boolean;
+  cron_expr?: string | null;
+  clear_cron_expr?: boolean;
+  cron_enabled?: boolean;
+  cron_target_node_ids?: string[];
+}
+
+export interface ScriptTemplateMutateOptions {
+  stepUpToken?: string;
+  approvalRequestId?: string;
+  signal?: AbortSignal;
 }
 
 export interface RunScriptRequest {
@@ -264,9 +286,11 @@ export async function listScriptTemplates(
 
 export async function createScriptTemplate(
   req: CreateScriptTemplateRequest,
+  opts?: ScriptTemplateMutateOptions,
 ): Promise<ApiEnvelope<ScriptTemplateDto>> {
   const cleanDir = req.working_dir?.trim() || undefined;
   const cleanDesc = req.description?.trim() || undefined;
+  const cleanCron = req.cron_expr?.trim() || undefined;
   return apiClient.request<ScriptTemplateDto>('/api/v1/automation/scripts/templates', {
     method: 'POST',
     body: JSON.stringify({
@@ -276,17 +300,46 @@ export async function createScriptTemplate(
       script_body: req.script_body,
       timeout_secs: Math.trunc(req.timeout_secs),
       ...(cleanDir ? { working_dir: cleanDir } : {}),
+      ...(cleanCron ? { cron_expr: cleanCron } : {}),
+      ...(req.cron_enabled !== undefined ? { cron_enabled: req.cron_enabled } : {}),
+      ...(req.cron_target_node_ids && req.cron_target_node_ids.length > 0
+        ? { cron_target_node_ids: req.cron_target_node_ids }
+        : {}),
     }),
+    signal: opts?.signal,
+    ...(opts?.stepUpToken ? { stepUpToken: opts.stepUpToken } : {}),
+    ...(opts?.approvalRequestId?.trim() ? { approvalRequestId: opts.approvalRequestId.trim() } : {}),
+    ...(req.cron_enabled
+      ? {
+          stepUpAction: ACTION_SCRIPT_SCHEDULE_MUTATE,
+          stepUpTargetId: NIL_SCRIPT_TEMPLATE_ID,
+          stepUpSummary: `Schedule Script Template (${req.name.trim()})`,
+        }
+      : {}),
   });
 }
 
 export async function updateScriptTemplate(
   id: string,
   req: UpdateScriptTemplateRequest,
+  opts?: ScriptTemplateMutateOptions,
 ): Promise<ApiEnvelope<ScriptTemplateDto>> {
   return apiClient.request<ScriptTemplateDto>(
     `/api/v1/automation/scripts/templates/${encodeURIComponent(id)}`,
-    { method: 'PUT', body: JSON.stringify(req) },
+    {
+      method: 'PUT',
+      body: JSON.stringify(req),
+      signal: opts?.signal,
+      ...(opts?.stepUpToken ? { stepUpToken: opts.stepUpToken } : {}),
+      ...(opts?.approvalRequestId?.trim() ? { approvalRequestId: opts.approvalRequestId.trim() } : {}),
+      ...(opts?.stepUpToken || req.cron_enabled
+        ? {
+            stepUpAction: ACTION_SCRIPT_SCHEDULE_MUTATE,
+            stepUpTargetId: id,
+            stepUpSummary: `Update Scheduled Script (${id.slice(0, 8)})`,
+          }
+        : {}),
+    },
   );
 }
 

@@ -67,6 +67,25 @@ export const MAX_DEPLOY_VOLUME_BINDINGS = 32;
 export const KUBE_SYSTEM_NS = 'kube-system';
 export const MAX_DEPLOY_SLUG_LEN = 48;
 export const MAX_DEPLOY_ENV_VARS = 128;
+export const MAX_DEPLOY_WATCH_PATHS = 16;
+export const MAX_DEPLOY_WATCH_PATH_LEN = 128;
+export const MAX_DEPLOY_TAG_PATTERN_LEN = 128;
+
+export const ENV_DIFF_STATUS = {
+  ADDED: 'added',
+  UPDATED: 'updated',
+  UNCHANGED: 'unchanged',
+} as const;
+export type EnvDiffStatus = (typeof ENV_DIFF_STATUS)[keyof typeof ENV_DIFF_STATUS];
+
+export const FORBIDDEN_DEPLOY_PROXY_ENV_KEYS: ReadonlySet<string> = new Set([
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'ALL_PROXY',
+  'NO_PROXY',
+  'FTP_PROXY',
+]);
+const DEPLOY_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 
 export interface DeployVolumeBinding {
   source: string;
@@ -141,6 +160,8 @@ export interface DeployAppDto {
   allow_existing_volumes?: boolean;
   git_provider_id?: string | null;
   repo_full_name?: string | null;
+  watch_paths?: string[];
+  tag_pattern?: string | null;
 }
 
 export interface CreateDeployAppRequest {
@@ -164,6 +185,8 @@ export interface CreateDeployAppRequest {
   allow_existing_volumes?: boolean;
   git_provider_id?: string | null;
   repo_full_name?: string | null;
+  watch_paths?: string[];
+  tag_pattern?: string | null;
 }
 
 export interface UpdateDeployAppRequest {
@@ -188,6 +211,9 @@ export interface UpdateDeployAppRequest {
   git_provider_id?: string | null;
   repo_full_name?: string | null;
   clear_git_provider?: boolean;
+  watch_paths?: string[];
+  tag_pattern?: string;
+  clear_tag_pattern?: boolean;
 }
 
 export interface DeployEnvVarDto {
@@ -212,6 +238,27 @@ export interface DeployReleaseLogDto {
   build_log: string; log_truncated: boolean; error_message: string | null; duration_ms: number | null;
 }
 
+export interface OptionalFieldDiffDto {
+  from: string | null;
+  to: string | null;
+  changed: boolean;
+}
+
+export interface DeployReleaseDiffDto {
+  app_id: string;
+  base_release: DeployReleaseDto | null;
+  target_release: DeployReleaseDto;
+  commit_changed: boolean;
+  git_ref_changed: boolean;
+  image_tag_diff: OptionalFieldDiffDto;
+  active_slot_diff: OptionalFieldDiffDto;
+  build_log_line_delta: number;
+  current_env_key_count: number;
+  env_keys_added: string[];
+  env_keys_removed: string[];
+  env_keys_value_changed: string[];
+}
+
 export interface TriggerDeployRequest { branch?: string; commit_sha?: string; registry_ids?: string[] }
 
 export interface DeployAppSpecInput {
@@ -231,6 +278,8 @@ export interface DeployAppSpecInput {
   target_port?: number | null; host_port?: number | null;
   git_provider_id?: string | null;
   repo_full_name?: string | null;
+  watch_paths?: string[];
+  tag_pattern?: string | null;
 }
 
 export interface DeployAppUpdateClearFlags {
@@ -238,6 +287,52 @@ export interface DeployAppUpdateClearFlags {
   clear_cpu_millicores?: boolean;
   clear_docker_network?: boolean;
   clear_git_provider?: boolean;
+  clear_tag_pattern?: boolean;
+}
+
+export function normalizeWatchPathClient(raw: string): string {
+  let s = raw.trim();
+  while (s.startsWith('./')) {
+    s = s.slice(2);
+  }
+  return s;
+}
+
+export function validateWatchPathsClient(paths: readonly string[]): string | null {
+  if (paths.length > MAX_DEPLOY_WATCH_PATHS) {
+    return `At most ${MAX_DEPLOY_WATCH_PATHS} watch path patterns are allowed.`;
+  }
+  for (const raw of paths) {
+    const clean = normalizeWatchPathClient(raw);
+    if (!clean || clean.length > MAX_DEPLOY_WATCH_PATH_LEN) {
+      return `Watch path "${raw}" must be 1–${MAX_DEPLOY_WATCH_PATH_LEN} characters.`;
+    }
+    if (
+      clean.startsWith('/') ||
+      clean.startsWith('~') ||
+      clean.includes('..') ||
+      clean.includes('\\') ||
+      /[\x00-\x1f\x7f]/.test(clean)
+    ) {
+      return `Watch path "${raw}" must be a relative repository path without leading "/", "~", "\\", or "..".`;
+    }
+  }
+  return null;
+}
+
+export function validateTagPatternClient(raw: string | null | undefined): string | null {
+  const clean = (raw ?? '').trim();
+  if (!clean) return null;
+  if (
+    clean.length > MAX_DEPLOY_TAG_PATTERN_LEN ||
+    /\s/.test(clean) ||
+    clean.includes('..') ||
+    clean.includes('\\') ||
+    /[\x00-\x1f\x7f]/.test(clean)
+  ) {
+    return `Tag pattern must be 1–${MAX_DEPLOY_TAG_PATTERN_LEN} non-whitespace characters without ".." or "\\".`;
+  }
+  return null;
 }
 
 export const deriveDeploySlug = (name: string): string =>
@@ -398,6 +493,24 @@ function normalizeSpecFields(input: DeployAppSpecInput): Record<string, unknown>
   if (normalizedRepoFullName) {
     obj.repo_full_name = normalizedRepoFullName;
   }
+  if (Array.isArray(input.watch_paths) && input.watch_paths.length > 0) {
+    const seenPaths = new Set<string>();
+    const normalizedPaths: string[] = [];
+    for (const rawPath of input.watch_paths) {
+      const cleanPath = normalizeWatchPathClient(rawPath);
+      if (cleanPath && !seenPaths.has(cleanPath)) {
+        seenPaths.add(cleanPath);
+        normalizedPaths.push(cleanPath);
+      }
+    }
+    if (normalizedPaths.length > 0) {
+      obj.watch_paths = normalizedPaths;
+    }
+  }
+  const normalizedTagPattern = input.tag_pattern?.trim() || null;
+  if (normalizedTagPattern) {
+    obj.tag_pattern = normalizedTagPattern;
+  }
   return obj;
 }
 
@@ -425,6 +538,12 @@ export function buildDeployAppUpdateApprovalPayload(
   }
   if (clear?.clear_git_provider) {
     payload.clear_git_provider = true;
+    delete payload.git_provider_id;
+    delete payload.repo_full_name;
+  }
+  if (clear?.clear_tag_pattern) {
+    payload.clear_tag_pattern = true;
+    delete payload.tag_pattern;
   }
   return payload;
 }
@@ -732,3 +851,156 @@ export const getDeployAppRuntime = (
     `/api/v1/deploy/apps/${enc(appId.trim())}/runtime`,
     { method: 'GET', signal },
   );
+
+export function getDeployReleaseDiff(
+  appId: string,
+  releaseId: string,
+  compareToId?: string,
+  signal?: AbortSignal,
+): Promise<ApiEnvelope<DeployReleaseDiffDto>> {
+  const qs = compareToId?.trim() ? `?compare_to=${enc(compareToId.trim())}` : '';
+  return apiClient.request<DeployReleaseDiffDto>(
+    `/api/v1/deploy/apps/${enc(appId.trim())}/releases/${enc(releaseId.trim())}/diff${qs}`,
+    { method: 'GET', signal },
+  );
+}
+
+export interface ParsedDotEnvEntry {
+  key: string;
+  value: string;
+  line: number;
+  is_secret: boolean;
+  is_build_arg: boolean;
+}
+
+export interface DotEnvParseResult {
+  entries: ParsedDotEnvEntry[];
+  errors: string[];
+  warnings: string[];
+}
+
+export interface DotEnvDiffRow {
+  key: string;
+  status: EnvDiffStatus;
+  is_secret: boolean;
+  is_build_arg: boolean;
+  existing_is_secret: boolean | null;
+}
+
+function unquoteDotEnvValue(rawVal: string): string {
+  const trimmed = rawVal.trim();
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    return trimmed
+      .slice(1, -1)
+      .replace(/\\n/g, '\n')
+      .replace(/\\r/g, '\r')
+      .replace(/\\t/g, '\t')
+      .replace(/\\"/g, '"')
+      .replace(/\\\\/g, '\\');
+  }
+  if (trimmed.length >= 2 && trimmed.startsWith("'") && trimmed.endsWith("'")) {
+    return trimmed.slice(1, -1);
+  }
+  return trimmed;
+}
+
+export function parseDotEnvText(
+  raw: string,
+  opts: { defaultSecret?: boolean } = {},
+): DotEnvParseResult {
+  const defaultSecret = opts.defaultSecret ?? true;
+  const lines = raw.split(/\r?\n/);
+  const errors: string[] = [];
+  const warnings: string[] = [];
+  const byKey = new Map<string, ParsedDotEnvEntry>();
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const lineNum = i + 1;
+    let line = lines[i].trim();
+    if (!line || line.startsWith('#')) continue;
+    if (line.startsWith('export ') || line.startsWith('export\t')) {
+      line = line.slice(6).trim();
+    }
+    const eqIdx = line.indexOf('=');
+    if (eqIdx <= 0) {
+      errors.push(`Line ${lineNum}: expected KEY=VALUE format.`);
+      continue;
+    }
+    const key = line.slice(0, eqIdx).trim();
+    const rawVal = line.slice(eqIdx + 1);
+    if (!DEPLOY_ENV_KEY_RE.test(key)) {
+      errors.push(`Line ${lineNum}: invalid environment variable key "${key}".`);
+      continue;
+    }
+    if (FORBIDDEN_DEPLOY_PROXY_ENV_KEYS.has(key.toUpperCase())) {
+      errors.push(`Line ${lineNum}: proxy override key "${key}" is forbidden.`);
+      continue;
+    }
+    if (byKey.has(key)) {
+      warnings.push(`Line ${lineNum}: duplicate key "${key}" overwrote earlier value.`);
+    }
+    byKey.set(key, {
+      key,
+      value: unquoteDotEnvValue(rawVal),
+      line: lineNum,
+      is_secret: defaultSecret,
+      is_build_arg: false,
+    });
+  }
+
+  const entries = Array.from(byKey.values());
+  if (entries.length > MAX_DEPLOY_ENV_VARS) {
+    errors.push(`Batch exceeds maximum of ${MAX_DEPLOY_ENV_VARS} environment variables.`);
+  }
+  return { entries, errors, warnings };
+}
+
+export function computeDotEnvDiff(
+  parsed: readonly ParsedDotEnvEntry[],
+  existing: readonly DeployEnvVarDto[],
+): DotEnvDiffRow[] {
+  const existingMap = new Map(existing.map((v) => [v.env_key, v]));
+  return parsed.map((entry) => {
+    const prev = existingMap.get(entry.key);
+    if (!prev) {
+      return {
+        key: entry.key,
+        status: ENV_DIFF_STATUS.ADDED,
+        is_secret: entry.is_secret,
+        is_build_arg: entry.is_build_arg,
+        existing_is_secret: null,
+      };
+    }
+    const unchanged =
+      !prev.is_secret &&
+      !entry.is_secret &&
+      prev.value === entry.value &&
+      prev.is_build_arg === entry.is_build_arg;
+    return {
+      key: entry.key,
+      status: unchanged ? ENV_DIFF_STATUS.UNCHANGED : ENV_DIFF_STATUS.UPDATED,
+      is_secret: entry.is_secret,
+      is_build_arg: entry.is_build_arg,
+      existing_is_secret: prev.is_secret,
+    };
+  });
+}
+
+export function exportMaskSafeEnvTemplate(existing: readonly DeployEnvVarDto[]): string {
+  const lines = [
+    '# Mask-safe .env key template (secret values are intentionally omitted)',
+  ];
+  const sorted = [...existing].sort((a, b) => a.env_key.localeCompare(b.env_key));
+  for (const item of sorted) {
+    if (item.is_secret) {
+      lines.push(`# secret (write-only)`);
+      lines.push(`${item.env_key}=`);
+    } else {
+      const val = item.value ?? '';
+      const needsQuotes = /[\s#"'\\]/.test(val);
+      const formatted = needsQuotes ? `"${val.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"` : val;
+      lines.push(`${item.env_key}=${formatted}`);
+    }
+  }
+  return `${lines.join('\n')}\n`;
+}

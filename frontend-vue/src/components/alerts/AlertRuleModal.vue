@@ -4,15 +4,19 @@ import {
   ALERT_METRICS,
   ALERT_OPERATORS,
   ALERT_SEVERITIES,
+  DEFAULT_RESOLVE_CONSECUTIVE_CYCLES,
   MAX_ESCALATION_MINS,
+  MAX_RESOLVE_CONSECUTIVE_CYCLES,
   MAX_WINDOW_SECS,
   MIN_ESCALATION_MINS,
+  MIN_RESOLVE_CONSECUTIVE_CYCLES,
   MIN_WINDOW_SECS,
   alertMetricDisplayLabel,
   createAlertRule,
   dryRunAlertRule,
   listAlertPresets,
   updateAlertRule,
+  validatePagerDutyRoutingKey,
   type AlertOperator,
   type AlertRuleDryRunResultDto,
   type AlertRuleDto,
@@ -51,6 +55,8 @@ const webhookUrlId = `rule-wh-url-${useId()}`;
 const webhookSecId = `rule-wh-sec-${useId()}`;
 const tgChatId = `rule-tg-chat-${useId()}`;
 const tgTokId = `rule-tg-tok-${useId()}`;
+const pdKeyId = `rule-pd-key-${useId()}`;
+const resolveCyclesId = `rule-resolve-cycles-${useId()}`;
 const escMinsId = `rule-esc-mins-${useId()}`;
 
 const ESCALATION_CHANNEL_OPTIONS: ReadonlyArray<{ kind: ChannelKind; label: string }> = [
@@ -59,6 +65,7 @@ const ESCALATION_CHANNEL_OPTIONS: ReadonlyArray<{ kind: ChannelKind; label: stri
   { kind: CHANNEL_KIND.SLACK, label: 'Slack' },
   { kind: CHANNEL_KIND.DISCORD, label: 'Discord' },
   { kind: CHANNEL_KIND.EMAIL, label: 'Email (SMTP)' },
+  { kind: CHANNEL_KIND.PAGERDUTY, label: 'PagerDuty' },
 ];
 
 const name = ref('');
@@ -79,12 +86,18 @@ const telegramToken = ref('');
 const slackEnabled = ref(false);
 const discordEnabled = ref(false);
 const emailEnabled = ref(false);
+const pagerdutyEnabled = ref(false);
+const pagerdutyRoutingKey = ref('');
+const revealPagerDutyKey = ref(false);
+const resolveCyclesRaw = ref(String(DEFAULT_RESOLVE_CONSECUTIVE_CYCLES));
+const notifyOnResolve = ref(true);
 const escalationAfterMinsRaw = ref('');
 const escalationWebhook = ref(false);
 const escalationTelegram = ref(false);
 const escalationSlack = ref(false);
 const escalationDiscord = ref(false);
 const escalationEmail = ref(false);
+const escalationPagerDuty = ref(false);
 const revealWebhookSecret = ref(false);
 const revealBotToken = ref(false);
 const submitting = ref(false);
@@ -150,6 +163,7 @@ function getEscalationToggle(channelKind: ChannelKind): boolean {
   if (channelKind === CHANNEL_KIND.TELEGRAM) return escalationTelegram.value;
   if (channelKind === CHANNEL_KIND.SLACK) return escalationSlack.value;
   if (channelKind === CHANNEL_KIND.DISCORD) return escalationDiscord.value;
+  if (channelKind === CHANNEL_KIND.PAGERDUTY) return escalationPagerDuty.value;
   return escalationEmail.value;
 }
 
@@ -158,6 +172,7 @@ function setEscalationToggle(channelKind: ChannelKind, checked: boolean): void {
   else if (channelKind === CHANNEL_KIND.TELEGRAM) escalationTelegram.value = checked;
   else if (channelKind === CHANNEL_KIND.SLACK) escalationSlack.value = checked;
   else if (channelKind === CHANNEL_KIND.DISCORD) escalationDiscord.value = checked;
+  else if (channelKind === CHANNEL_KIND.PAGERDUTY) escalationPagerDuty.value = checked;
   else escalationEmail.value = checked;
 }
 
@@ -168,6 +183,7 @@ function clearEscalation(): void {
   escalationSlack.value = false;
   escalationDiscord.value = false;
   escalationEmail.value = false;
+  escalationPagerDuty.value = false;
 }
 
 function populateFromRule(rule: AlertRuleDto | null): void {
@@ -176,6 +192,7 @@ function populateFromRule(rule: AlertRuleDto | null): void {
   dryRunError.value = null;
   revealWebhookSecret.value = false;
   revealBotToken.value = false;
+  revealPagerDutyKey.value = false;
   if (!rule) {
     name.value = '';
     metricName.value = 'cpu_pct';
@@ -186,6 +203,8 @@ function populateFromRule(rule: AlertRuleDto | null): void {
     targetNodeId.value = '';
     silencedUntilLocal.value = '';
     enabled.value = true;
+    resolveCyclesRaw.value = String(DEFAULT_RESOLVE_CONSECUTIVE_CYCLES);
+    notifyOnResolve.value = true;
     webhookEnabled.value = true;
     webhookUrl.value = '';
     webhookSecret.value = '';
@@ -195,6 +214,8 @@ function populateFromRule(rule: AlertRuleDto | null): void {
     slackEnabled.value = false;
     discordEnabled.value = false;
     emailEnabled.value = false;
+    pagerdutyEnabled.value = false;
+    pagerdutyRoutingKey.value = '';
     clearEscalation();
     return;
   }
@@ -207,6 +228,8 @@ function populateFromRule(rule: AlertRuleDto | null): void {
   targetNodeId.value = rule.target_scope?.node_id ?? '';
   silencedUntilLocal.value = toLocalDatetimeInput(rule.silenced_until);
   enabled.value = rule.enabled;
+  resolveCyclesRaw.value = String(rule.resolve_consecutive_cycles ?? DEFAULT_RESOLVE_CONSECUTIVE_CYCLES);
+  notifyOnResolve.value = rule.notify_on_resolve ?? true;
 
   const wh = rule.notify_channels.find((c) => entryMatchesChannelKind(c, CHANNEL_KIND.WEBHOOK));
   webhookEnabled.value = Boolean(wh);
@@ -217,6 +240,11 @@ function populateFromRule(rule: AlertRuleDto | null): void {
   telegramEnabled.value = Boolean(tg);
   telegramChat.value = typeof tg === 'object' && 'chat_id' in tg ? (tg.chat_id ?? '') : '';
   telegramToken.value = typeof tg === 'object' && 'bot_token' in tg ? (tg.bot_token ?? '') : '';
+
+  const pd = rule.notify_channels.find((c) => entryMatchesChannelKind(c, CHANNEL_KIND.PAGERDUTY));
+  pagerdutyEnabled.value = Boolean(pd);
+  pagerdutyRoutingKey.value =
+    typeof pd === 'object' && 'routing_key' in pd ? (pd.routing_key ?? '') : '';
 
   slackEnabled.value = rule.notify_channels.some((c) => entryMatchesChannelKind(c, CHANNEL_KIND.SLACK));
   discordEnabled.value = rule.notify_channels.some((c) => entryMatchesChannelKind(c, CHANNEL_KIND.DISCORD));
@@ -232,6 +260,7 @@ function populateFromRule(rule: AlertRuleDto | null): void {
   escalationSlack.value = escList.some((c) => entryMatchesChannelKind(c, CHANNEL_KIND.SLACK));
   escalationDiscord.value = escList.some((c) => entryMatchesChannelKind(c, CHANNEL_KIND.DISCORD));
   escalationEmail.value = escList.some((c) => entryMatchesChannelKind(c, CHANNEL_KIND.EMAIL));
+  escalationPagerDuty.value = escList.some((c) => entryMatchesChannelKind(c, CHANNEL_KIND.PAGERDUTY));
 }
 
 function applyPreset(preset: AlertRulePresetDto): void {
@@ -294,6 +323,18 @@ const validationError = computed(() => {
   if (!Number.isInteger(w) || w < MIN_WINDOW_SECS || w > MAX_WINDOW_SECS) {
     return `Window seconds must be an integer between ${MIN_WINDOW_SECS} and ${MAX_WINDOW_SECS}.`;
   }
+  const rc = Number(resolveCyclesRaw.value);
+  if (
+    !Number.isInteger(rc) ||
+    rc < MIN_RESOLVE_CONSECUTIVE_CYCLES ||
+    rc > MAX_RESOLVE_CONSECUTIVE_CYCLES
+  ) {
+    return `Auto-resolve consecutive cycles must be an integer between ${MIN_RESOLVE_CONSECUTIVE_CYCLES} and ${MAX_RESOLVE_CONSECUTIVE_CYCLES}.`;
+  }
+  if (pagerdutyEnabled.value && pagerdutyRoutingKey.value.trim()) {
+    const pdErr = validatePagerDutyRoutingKey(pagerdutyRoutingKey.value);
+    if (pdErr) return pdErr;
+  }
   const minsTrimmed = String(escalationAfterMinsRaw.value ?? '').trim();
   const escChannels = buildEscalationChannels();
   if (minsTrimmed !== '') {
@@ -342,6 +383,14 @@ function buildChannels(): NotifyChannelConfig[] {
   if (slackEnabled.value) out.push(findExistingObjectChannel(CHANNEL_KIND.SLACK) ?? CHANNEL_KIND.SLACK);
   if (discordEnabled.value) out.push(findExistingObjectChannel(CHANNEL_KIND.DISCORD) ?? CHANNEL_KIND.DISCORD);
   if (emailEnabled.value) out.push(findExistingObjectChannel(CHANNEL_KIND.EMAIL) ?? CHANNEL_KIND.EMAIL);
+  if (pagerdutyEnabled.value) {
+    const cleanKey = pagerdutyRoutingKey.value.trim();
+    out.push(
+      cleanKey
+        ? { kind: CHANNEL_KIND.PAGERDUTY, routing_key: cleanKey }
+        : CHANNEL_KIND.PAGERDUTY,
+    );
+  }
   return out;
 }
 
@@ -363,15 +412,26 @@ watch(
       window.removeEventListener('keydown', onKeydown);
       presetCtrl?.abort();
       dryRunCtrl?.abort();
+      clearChannelSecrets();
     }
   },
   { immediate: true },
 );
 
+function clearChannelSecrets(): void {
+  webhookSecret.value = '';
+  telegramToken.value = '';
+  pagerdutyRoutingKey.value = '';
+  revealWebhookSecret.value = false;
+  revealBotToken.value = false;
+  revealPagerDutyKey.value = false;
+}
+
 onUnmounted(() => {
   window.removeEventListener('keydown', onKeydown);
   presetCtrl?.abort();
   dryRunCtrl?.abort();
+  clearChannelSecrets();
 });
 
 function buildRulePayload() {
@@ -399,6 +459,8 @@ function buildRulePayload() {
     notify_channels: buildChannels(),
     escalation_after_mins: escalationAfterMins,
     escalation_channels: escalationAfterMins !== null ? escChannels : [],
+    resolve_consecutive_cycles: Number(resolveCyclesRaw.value),
+    notify_on_resolve: notifyOnResolve.value,
     silenced_until: silencedIso,
     enabled: enabled.value,
   };
@@ -435,6 +497,7 @@ async function submitRule(): Promise<void> {
     } else {
       await createAlertRule(payload);
     }
+    clearChannelSecrets();
     emit('saved');
     emit('close');
   } catch (err) {
@@ -668,6 +731,34 @@ async function submitRule(): Promise<void> {
                 <span>Email (SMTP)</span>
                 <input v-model="emailEnabled" type="checkbox" class="ui-switch" data-testid="rule-channel-email" />
               </label>
+              <label class="switch-card">
+                <span>PagerDuty</span>
+                <input v-model="pagerdutyEnabled" type="checkbox" class="ui-switch" data-testid="rule-channel-pagerduty" />
+              </label>
+            </div>
+            <div v-if="pagerdutyEnabled" class="sub-fields" data-testid="rule-pagerduty-override-fields">
+              <label :for="pdKeyId" class="field-label">PagerDuty Routing Key Override (Optional)</label>
+              <div class="input-secret-group">
+                <input
+                  :id="pdKeyId"
+                  v-model="pagerdutyRoutingKey"
+                  :type="revealPagerDutyKey ? 'text' : 'password'"
+                  class="input font-mono"
+                  autocomplete="off"
+                  data-testid="rule-pagerduty-key-input"
+                  :placeholder="rule ? 'Keep [CONFIGURED] unchanged or enter new key' : 'Leave blank to use workspace PagerDuty key'"
+                />
+                <button
+                  type="button"
+                  class="input-secret-btn"
+                  data-testid="toggle-rule-pagerduty-key"
+                  :aria-pressed="revealPagerDutyKey"
+                  :aria-label="revealPagerDutyKey ? 'Hide routing key' : 'Show routing key'"
+                  @click="revealPagerDutyKey = !revealPagerDutyKey"
+                >
+                  <BaseIcon :name="revealPagerDutyKey ? 'eye-off' : 'eye'" :size="14" />
+                </button>
+              </div>
             </div>
           </div>
 
@@ -710,6 +801,36 @@ async function submitRule(): Promise<void> {
                   :checked="getEscalationToggle(opt.kind)"
                   :data-testid="`rule-escalation-channel-${opt.kind}`"
                   @change="setEscalationToggle(opt.kind, ($event.target as HTMLInputElement).checked)"
+                />
+              </label>
+            </div>
+          </div>
+
+          <div class="channels-box" data-testid="rule-auto-resolve-section">
+            <span class="field-label">Closed-Loop Auto-Resolve</span>
+            <div class="form-grid-2">
+              <div class="field-group">
+                <label :for="resolveCyclesId" class="field-label">
+                  Healthy Cycles Before Auto-Resolve ({{ MIN_RESOLVE_CONSECUTIVE_CYCLES }}–{{ MAX_RESOLVE_CONSECUTIVE_CYCLES }})
+                </label>
+                <input
+                  :id="resolveCyclesId"
+                  v-model="resolveCyclesRaw"
+                  data-testid="rule-resolve-cycles-input"
+                  type="number"
+                  :min="MIN_RESOLVE_CONSECUTIVE_CYCLES"
+                  :max="MAX_RESOLVE_CONSECUTIVE_CYCLES"
+                  step="1"
+                  class="input font-mono"
+                />
+              </div>
+              <label class="switch-card resolve-toggle">
+                <span>Notify Channels on Auto-Resolve</span>
+                <input
+                  v-model="notifyOnResolve"
+                  type="checkbox"
+                  class="ui-switch"
+                  data-testid="rule-notify-on-resolve-checkbox"
                 />
               </label>
             </div>
@@ -800,7 +921,8 @@ async function submitRule(): Promise<void> {
 .preset-card-btn:focus-visible { outline: var(--focus-ring-width) solid var(--focus-ring); outline-offset: 1px; }
 .preset-name { font-size: var(--text-caption); font-weight: 600; }
 .preset-meta { font-size: 11px; color: var(--text-muted); }
-.extra-channels-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.extra-channels-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.resolve-toggle { align-self: end; }
 .esc-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .esc-channels-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; }
 .dry-run-card { padding: 12px; display: flex; flex-direction: column; gap: 8px; }

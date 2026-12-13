@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue';
-import type { AlertSeverity, IncidentDto, IncidentStatus } from '@/api/alerts';
+import { formatIncidentDuration, type AlertSeverity, type IncidentDto, type IncidentStatus } from '@/api/alerts';
 import { useAuthStore } from '@/stores/authStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import CopyButton from '@/components/common/CopyButton.vue';
@@ -238,6 +238,20 @@ function ackActor(actorId: string | null) {
                     >
                       Escalated
                     </span>
+                    <span
+                      v-if="inc.auto_resolved"
+                      class="badge badge-emerald font-mono"
+                      data-testid="incident-auto-resolved-badge"
+                    >
+                      Auto-Resolved
+                    </span>
+                    <span
+                      v-if="inc.duration_secs !== null && inc.duration_secs !== undefined"
+                      class="badge badge-neutral font-mono"
+                      data-testid="incident-duration-pill"
+                    >
+                      {{ formatIncidentDuration(inc.duration_secs) }}
+                    </span>
                   </div>
                   <StatusDot :status="inc.status" />
                 </div>
@@ -284,6 +298,20 @@ function ackActor(actorId: string | null) {
               :title="`Escalated at ${formatUtcTimestamp(selectedIncident.escalated_at)}`"
             >
               Escalated
+            </span>
+            <span
+              v-if="selectedIncident.auto_resolved"
+              class="badge badge-emerald font-mono"
+              data-testid="incident-detail-auto-resolved-badge"
+            >
+              Auto-Resolved
+            </span>
+            <span
+              v-if="selectedIncident.duration_secs !== null && selectedIncident.duration_secs !== undefined"
+              class="badge badge-neutral font-mono"
+              data-testid="incident-detail-duration-pill"
+            >
+              Duration: {{ formatIncidentDuration(selectedIncident.duration_secs) }}
             </span>
             <StatusDot :status="selectedIncident.status" />
           </div>
@@ -368,6 +396,18 @@ function ackActor(actorId: string | null) {
           <div class="kv-row">
             <dt>Resolved At</dt>
             <dd class="font-mono">{{ formatUtcTimestamp(selectedIncident.resolved_at) }}</dd>
+          </div>
+          <div v-if="selectedIncident.duration_secs !== null && selectedIncident.duration_secs !== undefined" class="kv-row">
+            <dt>Duration</dt>
+            <dd class="font-mono">{{ formatIncidentDuration(selectedIncident.duration_secs) }}</dd>
+          </div>
+          <div v-if="selectedIncident.resolved_value !== null && selectedIncident.resolved_value !== undefined" class="kv-row">
+            <dt>Resolved Value</dt>
+            <dd class="font-mono">{{ selectedIncident.resolved_value }}</dd>
+          </div>
+          <div v-if="selectedIncident.recovery_streak" class="kv-row">
+            <dt>Recovery Streak</dt>
+            <dd class="font-mono">{{ selectedIncident.recovery_streak }} cycles</dd>
           </div>
         </dl>
 

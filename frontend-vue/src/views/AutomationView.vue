@@ -72,6 +72,7 @@ const canViewSchedules = computed<boolean>(() =>
     CAPABILITY.BACKUPS_READ,
     CAPABILITY.ALERTS_READ,
     CAPABILITY.SYSOPS_READ,
+    CAPABILITY.SCRIPTS_RUN,
   ]),
 );
 const canReadHosts = computed<boolean>(() => auth.can(CAPABILITY.HOSTS_READ));
@@ -562,6 +563,7 @@ onUnmounted(() => controller?.abort());
       v-else-if="activeTab === AUTOMATION_TAB.SCHEDULES && canViewSchedules"
       ref="schedulesRef"
       :workspace-id="auth.workspaceId"
+      :hosts="hosts"
     />
 
     <template v-else-if="activeTab === AUTOMATION_TAB.HISTORY && canReadAutomation">

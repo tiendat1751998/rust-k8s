@@ -10,6 +10,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::AppState;
+use crate::alerts::maintenance_windows::{
+    MaintenanceScopeKind, MaintenanceSourceKind, cancel_active_auto_windows_for_target,
+};
 use crate::approvals::{
     ACTION_HOST_DRAIN, ACTION_K8S_KUBE_SYSTEM_MUTATE, ACTION_K8S_SECRET_MUTATE,
     canonical_payload_sha256,
@@ -1116,6 +1119,33 @@ async fn set_k8s_node_unschedulable(
         return Err(map_k8s_http_status(st, &val, op_name));
     }
 
+    let cancelled_auto_windows = if !unschedulable {
+        if let Some(node_row_id) = crate::workloads::k8s_drain::lookup_k8s_node_row_id(
+            &state.pool,
+            ctx.ws.workspace_id,
+            Some(cluster_id),
+            &node_name,
+            &ctx.policy,
+            Capability::K8sWrite,
+            WorkspaceRole::Admin,
+        )
+        .await?
+        {
+            cancel_active_auto_windows_for_target(
+                &state.pool,
+                ctx.ws.workspace_id,
+                MaintenanceScopeKind::Node,
+                Some(node_row_id.as_uuid()),
+                MaintenanceSourceKind::AutoDrain,
+            )
+            .await?
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+
     let audit_action = if unschedulable {
         "k8s.node.cordoned"
     } else {
@@ -1131,6 +1161,7 @@ async fn set_k8s_node_unschedulable(
             "cluster_id": cluster_id,
             "node": node_name,
             "unschedulable": unschedulable,
+            "cancelled_auto_windows": cancelled_auto_windows,
         }),
     )
     .await?;
@@ -1141,6 +1172,7 @@ async fn set_k8s_node_unschedulable(
             "cluster_id": cluster_id,
             "node": node_name,
             "unschedulable": unschedulable,
+            "cancelled_auto_windows": cancelled_auto_windows,
         }),
     ))
 }

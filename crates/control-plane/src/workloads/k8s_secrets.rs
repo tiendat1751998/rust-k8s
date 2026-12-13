@@ -10,7 +10,7 @@ use axum::Json;
 use axum::body::Bytes;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderValue, header};
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -23,18 +23,25 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::AppState;
-use crate::alerts::rules::map_json_rejection;
 use crate::approvals::{
-    ACTION_K8S_KUBE_SYSTEM_MUTATE, ACTION_K8S_SECRET_MUTATE, canonical_payload_sha256,
+    ACTION_K8S_KUBE_SYSTEM_MUTATE, ACTION_K8S_SECRET_MUTATE,
+    build_k8s_secret_create_approval_payload, canonical_payload_sha256,
+    compute_k8s_secret_create_entries_sha256,
 };
 use crate::auth::policy::PolicyResource;
 use crate::auth::{StepUpVerified, WorkspaceRole};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
 use crate::http::ok_json;
-use crate::workloads::k8s::{resolve_workspace_k8s_client_pg, validate_k8s_ident};
+use crate::workloads::k8s::{
+    resolve_workspace_k8s_client_pg, validate_k8s_dns_label, validate_k8s_ident,
+};
 use crate::workloads::k8s_explorer::K8sClusterScopeQuery;
 use crate::workloads::k8s_ops::map_k8s_http_status;
+pub use crate::workloads::k8s_secret_validation::CreateK8sSecretType;
+use crate::workloads::k8s_secret_validation::{
+    validate_k8s_rfc1123_subdomain, validate_secret_entries_for_type, validate_secret_labels,
+};
 use crate::workloads::rbac_scope::{
     RequestAuditCtx, consume_governance_gates_in_tx, consume_governance_gates_on_tx,
     record_workload_audit, resolve_effective_k8s_cluster_id,
@@ -47,6 +54,49 @@ const DEFAULT_SECRETS_LIMIT: u16 = 100;
 const MAX_SECRETS_LIMIT: u16 = 200;
 pub(crate) const HELM_RELEASE_SECRET_TYPE: &str = "helm.sh/release.v1";
 pub(crate) const SA_TOKEN_SECRET_TYPE: &str = "kubernetes.io/service-account-token";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateK8sSecretRequest {
+    #[serde(default)]
+    pub cluster_id: Option<ClusterId>,
+    pub namespace: String,
+    pub name: String,
+    #[serde(default)]
+    pub secret_type: CreateK8sSecretType,
+    pub entries: Vec<SecretEntryInput>,
+    #[serde(default)]
+    pub immutable: bool,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+}
+
+impl fmt::Debug for CreateK8sSecretRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreateK8sSecretRequest")
+            .field("cluster_id", &self.cluster_id)
+            .field("namespace", &self.namespace)
+            .field("name", &self.name)
+            .field("secret_type", &self.secret_type)
+            .field("entries_len", &self.entries.len())
+            .field("immutable", &self.immutable)
+            .field("labels_len", &self.labels.len())
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct K8sSecretCreateResponse {
+    pub created: bool,
+    pub cluster_id: ClusterId,
+    pub name: String,
+    pub namespace: String,
+    pub secret_type: String,
+    pub keys: Vec<String>,
+    pub keys_count: usize,
+    pub resource_version: Option<String>,
+    pub immutable: bool,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -659,7 +709,13 @@ pub async fn update_k8s_secret(
     ctx.policy
         .require_any_scope(Capability::K8sSecretsManage, init_min_role)?;
 
-    let req = map_json_rejection(payload)?;
+    // Never echo raw JsonRejection text because malformed Secret payloads may contain plaintext values.
+    let req = payload.map(|Json(v)| v).map_err(|_| {
+        AppError::new(
+            ErrorCode::InvalidInput,
+            "invalid Kubernetes Secret JSON payload",
+        )
+    })?;
     let expected_rv = validate_expected_rv(&req.expected_resource_version)?;
     let decoded_inputs = decode_input_entries(&req.entries)?;
     let mut remove_set = BTreeSet::new();
@@ -888,6 +944,184 @@ pub async fn update_k8s_secret(
         },
     )
     .into_response();
+    Ok(with_no_store_headers(resp))
+}
+
+/// `POST /api/v1/workloads/k8s/secrets` (`admin` + `K8sSecretsManage` + `StepUpVerified` + `v16` 4-Eyes, `1.5 MiB` body cap).
+#[tracing::instrument(skip(state, ctx, payload), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id))]
+pub async fn create_k8s_secret(
+    State(state): State<AppState>,
+    ctx: RequestAuditCtx,
+    payload: Result<Json<CreateK8sSecretRequest>, JsonRejection>,
+) -> Result<Response, AppError> {
+    ctx.policy
+        .require_any_scope(Capability::K8sSecretsManage, WorkspaceRole::Admin)?;
+    // Never echo raw JsonRejection text because malformed Secret payloads may contain plaintext values.
+    let req = payload.map(|Json(v)| v).map_err(|_| {
+        AppError::new(
+            ErrorCode::InvalidInput,
+            "invalid Kubernetes Secret JSON payload",
+        )
+    })?;
+    let ns = validate_k8s_dns_label(&req.namespace, "namespace")?;
+    let name = validate_k8s_rfc1123_subdomain(&req.name, "secret name")?;
+    if name.starts_with("sh.helm.release.v1.") {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "sh.helm.release.v1.* Secrets are reserved for Helm and cannot be created here",
+        ));
+    }
+    validate_secret_labels(&req.labels)?;
+    let decoded_entries = decode_input_entries(&req.entries)?;
+    validate_secret_entries_for_type(req.secret_type, &decoded_entries)?;
+
+    let cluster_id = resolve_effective_k8s_cluster_id(&state, ctx.ws.workspace_id, req.cluster_id)
+        .await?
+        .ok_or_else(|| {
+            AppError::new(
+                ErrorCode::NotFound,
+                "no Kubernetes cluster configured in workspace",
+            )
+        })?;
+    ctx.policy.require_cluster(
+        Capability::K8sSecretsManage,
+        Some(cluster_id),
+        Some(&ns),
+        WorkspaceRole::Admin,
+    )?;
+    if ns.eq_ignore_ascii_case("kube-system") {
+        ctx.policy.require_workspace_admin()?;
+    }
+    let client = resolve_workspace_k8s_client_pg(&state, ctx.ws.workspace_id, Some(cluster_id))
+        .await?
+        .ok_or_else(|| {
+            AppError::new(
+                ErrorCode::NotFound,
+                "no Kubernetes cluster configured in workspace",
+            )
+        })?
+        .with_mutation_timeout();
+
+    let target_binding = format!("{cluster_id}:{ns}:{name}");
+    let peeked = StepUpVerified::peek_with_governance(
+        &state,
+        &ctx.headers,
+        &ctx.auth,
+        ctx.ws,
+        Some((STEP_UP_K8S_SECRET_MUTATE, &target_binding)),
+    )
+    .await?;
+
+    let approval_payload = build_k8s_secret_create_approval_payload(
+        cluster_id,
+        &ns,
+        &name,
+        req.secret_type.as_str(),
+        &decoded_entries,
+    );
+    let approval_sha = canonical_payload_sha256(&approval_payload);
+    let entries_sha256 = compute_k8s_secret_create_entries_sha256(&decoded_entries);
+
+    let used_totp = consume_governance_gates_in_tx(
+        &state,
+        &ctx,
+        STEP_UP_K8S_SECRET_MUTATE,
+        &target_binding,
+        Some((ACTION_K8S_SECRET_MUTATE, &approval_sha)),
+        peeked.used_totp,
+    )
+    .await?;
+
+    let encoded_data: Map<String, Value> = decoded_entries
+        .iter()
+        .map(|(k, v)| (k.clone(), Value::String(B64.encode(v.as_slice()))))
+        .collect();
+    let mut secret_manifest = json!({
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": { "name": name, "namespace": ns },
+        "type": req.secret_type.as_str(),
+        "data": encoded_data,
+    });
+    if !req.labels.is_empty()
+        && let Some(meta) = secret_manifest
+            .get_mut("metadata")
+            .and_then(Value::as_object_mut)
+    {
+        meta.insert("labels".to_owned(), json!(req.labels));
+    }
+    if req.immutable
+        && let Some(root) = secret_manifest.as_object_mut()
+    {
+        root.insert("immutable".to_owned(), Value::Bool(true));
+    }
+
+    let post_bytes = Zeroizing::new(serde_json::to_vec(&secret_manifest).map_err(|_| {
+        AppError::new(
+            ErrorCode::InternalError,
+            "failed to serialize Kubernetes Secret manifest",
+        )
+    })?);
+    let create_path = format!("/api/v1/namespaces/{ns}/secrets");
+    let (post_st, post_val) = client
+        .request_json(
+            Method::POST,
+            &create_path,
+            Some("application/json"),
+            Some(post_bytes.to_vec()),
+        )
+        .await?;
+    if !post_st.is_success() {
+        return Err(map_k8s_http_status(post_st, &post_val, "create secret"));
+    }
+
+    let created_meta = extract_secret_metadata(&post_val);
+    let keys: Vec<String> = if created_meta.key_names.is_empty() {
+        decoded_entries.keys().cloned().collect()
+    } else {
+        created_meta.key_names
+    };
+    let keys_count = keys.len();
+
+    record_workload_audit(
+        &state,
+        &ctx,
+        used_totp,
+        "k8s.secret.created",
+        "k8s_secret",
+        &target_binding,
+        json!({
+            "cluster_id": cluster_id,
+            "namespace": ns,
+            "name": name,
+            "secret_type": req.secret_type.as_str(),
+            "keys": keys,
+            "keys_count": keys_count,
+            "immutable": created_meta.immutable || req.immutable,
+            "resource_version": created_meta.resource_version,
+            "entries_sha256": entries_sha256,
+        }),
+    )
+    .await?;
+
+    let resp = (
+        StatusCode::CREATED,
+        ok_json(
+            &ctx.req_id,
+            K8sSecretCreateResponse {
+                created: true,
+                cluster_id,
+                name,
+                namespace: ns,
+                secret_type: req.secret_type.as_str().to_owned(),
+                keys,
+                keys_count,
+                resource_version: created_meta.resource_version,
+                immutable: created_meta.immutable || req.immutable,
+            },
+        ),
+    )
+        .into_response();
     Ok(with_no_store_headers(resp))
 }
 

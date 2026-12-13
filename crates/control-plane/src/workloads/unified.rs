@@ -1249,6 +1249,7 @@ pub async fn drain_host(
                         .k8s_node_drain_default_timeout
                         .as_secs(),
                 },
+                Some((node_id, Some(ctx.auth.user_id))),
             )
             .await?;
             DrainOutcomeDto {
@@ -1261,9 +1262,14 @@ pub async fn drain_host(
             }
         }
         RuntimeKind::DockerSwarm => {
-            DockerWorkloadsAdapter::new(state.clone())
-                .drain_swarm_node(ctx.ws.workspace_id, node_id)
-                .await?;
+            crate::workloads::swarm_ops::drain_swarm_node_with_auto_maintenance(
+                &state,
+                ctx.ws.workspace_id,
+                node_id,
+                &hostname,
+                ctx.auth.user_id,
+            )
+            .await?;
             DrainOutcomeDto {
                 node_id,
                 hostname: hostname.clone(),

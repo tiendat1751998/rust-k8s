@@ -6,16 +6,21 @@ use std::time::{Duration, Instant};
 use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::response::IntoResponse;
-use common::{Capability, ClusterId, ErrorCode, InStreamRedactor, UserId, WorkspaceId};
+use common::{Capability, ClusterId, ErrorCode, InStreamRedactor, NodeId, UserId, WorkspaceId};
 use http::{Method, StatusCode};
 use rand::Rng as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::PgPool;
+use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::AppState;
+use crate::alerts::maintenance_windows::{
+    MaintenanceScopeKind, MaintenanceSourceKind, begin_auto_maintenance_window,
+    end_auto_maintenance_window,
+};
 use crate::approvals::{ACTION_HOST_DRAIN, canonical_payload_sha256};
+use crate::auth::policy::{PolicyEngine, PolicyResource};
 use crate::auth::{StepUpVerified, WorkspaceRole};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::ephemeral::{release_lease_async, try_acquire_lease_async};
@@ -544,7 +549,110 @@ async fn execute_drain_loop(
     })
 }
 
+/// Looks up the registered workspace Kubernetes `nodes.id` matching `k8s_node_name`
+/// (`runtime_kind = 'kubernetes'`, exact `cluster_id` prioritized via `DESC NULLS LAST`)
+/// and verifies caller authorization on `PolicyResource::Node` before returning `Some`.
+pub(crate) async fn lookup_k8s_node_row_id(
+    pool: &PgPool,
+    workspace_id: WorkspaceId,
+    cluster_id: Option<ClusterId>,
+    k8s_node_name: &str,
+    policy: &PolicyEngine,
+    cap: Capability,
+    min_role: WorkspaceRole,
+) -> Result<Option<NodeId>, AppError> {
+    let trimmed = k8s_node_name.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let mut tx = begin_workspace_tx(pool, workspace_id).await?;
+    let matched = if let Some(cid) = cluster_id {
+        sqlx::query(
+            "SELECT id, cluster_id FROM nodes \
+             WHERE workspace_id = $1 \
+               AND runtime_kind = 'kubernetes' \
+               AND lower(hostname) = lower($2) \
+               AND (cluster_id = $3 OR cluster_id IS NULL) \
+             ORDER BY (cluster_id = $3) DESC NULLS LAST, created_at ASC \
+             LIMIT 1",
+        )
+        .bind(workspace_id.as_uuid())
+        .bind(trimmed)
+        .bind(cid.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await?
+    } else {
+        sqlx::query(
+            "SELECT id, cluster_id FROM nodes \
+             WHERE workspace_id = $1 \
+               AND runtime_kind = 'kubernetes' \
+               AND lower(hostname) = lower($2) \
+             ORDER BY created_at ASC LIMIT 1",
+        )
+        .bind(workspace_id.as_uuid())
+        .bind(trimmed)
+        .fetch_optional(&mut *tx)
+        .await?
+    };
+    tx.commit().await?;
+    let Some(row) = matched else {
+        return Ok(None);
+    };
+    let node_id = NodeId::from_uuid(row.try_get::<Uuid, _>("id")?);
+    let matched_cid = row
+        .try_get::<Option<Uuid>, _>("cluster_id")?
+        .map(ClusterId::from_uuid);
+    if !policy.allows(
+        cap,
+        PolicyResource::Node {
+            node_id,
+            cluster_id: matched_cid,
+        },
+        min_role,
+    ) {
+        return Ok(None);
+    }
+    Ok(Some(node_id))
+}
+
+async fn open_k8s_auto_drain_window(
+    state: &AppState,
+    workspace_id: WorkspaceId,
+    node_row_id: NodeId,
+    k8s_node_name: &str,
+    actor_id: Option<UserId>,
+) -> Result<Uuid, AppError> {
+    let duration_secs =
+        i32::try_from(state.config.auto_maintenance_drain_duration.as_secs()).unwrap_or(i32::MAX);
+    begin_auto_maintenance_window(
+        &state.pool,
+        workspace_id,
+        MaintenanceScopeKind::Node,
+        Some(node_row_id.as_uuid()),
+        MaintenanceSourceKind::AutoDrain,
+        &format!("Auto-drain K8s node {k8s_node_name}"),
+        &format!(
+            "Automatic maintenance window during Kubernetes node drain (node={k8s_node_name})"
+        ),
+        duration_secs,
+        actor_id,
+    )
+    .await
+}
+
+async fn cancel_k8s_auto_drain_window_in_pool(pool: &PgPool, workspace_id: WorkspaceId, wid: Uuid) {
+    if let Err(err) = end_auto_maintenance_window(pool, workspace_id, wid).await {
+        tracing::warn!(
+            workspace_id = %workspace_id,
+            window_id = %wid,
+            error = ?err,
+            "failed cancelling auto_drain maintenance window after K8s drain failure"
+        );
+    }
+}
+
 /// Shared leased drain executor used by both `POST /api/v1/workloads/k8s/nodes/{name}/drain` and legacy `POST /api/v1/hosts/{id}/drain`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_k8s_node_drain_leased(
     state: &AppState,
     workspace_id: WorkspaceId,
@@ -552,6 +660,7 @@ pub(crate) async fn execute_k8s_node_drain_leased(
     client: K8sClient,
     node_name: String,
     opts: DrainExecutionOpts,
+    auto_drain_node: Option<(NodeId, Option<UserId>)>,
 ) -> Result<K8sNodeDrainResponse, AppError> {
     let node_name = validate_k8s_ident(&node_name, "node name")?;
     let lease_key = k8s_drain_lease_key(workspace_id, cluster_id, &node_name);
@@ -570,7 +679,19 @@ pub(crate) async fn execute_k8s_node_drain_leased(
         ));
     }
     let guard = K8sDrainLeaseGuard::new(state.pool.clone(), lease_key, lease_owner);
-    spawn_guarded_drain(client, node_name, opts, guard, None).await
+    let auto_window = match auto_drain_node {
+        Some((nid, actor_id)) => {
+            match open_k8s_auto_drain_window(state, workspace_id, nid, &node_name, actor_id).await {
+                Ok(wid) => Some((state.pool.clone(), workspace_id, wid)),
+                Err(err) => {
+                    guard.release_now().await;
+                    return Err(err);
+                }
+            }
+        }
+        None => None,
+    };
+    spawn_guarded_drain(client, node_name, opts, guard, None, auto_window).await
 }
 
 async fn spawn_guarded_drain(
@@ -579,10 +700,17 @@ async fn spawn_guarded_drain(
     opts: DrainExecutionOpts,
     guard: K8sDrainLeaseGuard,
     audit: Option<(AppState, ClusterId, OwnedDrainAuditCtx)>,
+    auto_window: Option<(PgPool, WorkspaceId, Uuid)>,
 ) -> Result<K8sNodeDrainResponse, AppError> {
+    let panic_cleanup_window = auto_window.clone();
     let handle = tokio::spawn(async move {
         let lease_guard = guard;
         let result = execute_drain_loop(&client, &node_name, opts).await;
+        if result.is_err()
+            && let Some((pool, ws_id, wid)) = auto_window
+        {
+            cancel_k8s_auto_drain_window_in_pool(&pool, ws_id, wid).await;
+        }
         if let (Ok(resp), Some((st, cid, actx))) = (&result, audit) {
             let target_id = format!("{cid}:node:{node_name}");
             if let Ok(mut tx) = begin_workspace_tx(&st.pool, actx.workspace_id).await {
@@ -622,13 +750,19 @@ async fn spawn_guarded_drain(
         result
     });
 
-    handle.await.map_err(|err| {
-        tracing::error!(error = ?err, "k8s node drain task aborted unexpectedly");
-        AppError::new(
-            ErrorCode::InternalError,
-            "Kubernetes node drain task terminated unexpectedly",
-        )
-    })?
+    match handle.await {
+        Ok(res) => res,
+        Err(err) => {
+            if let Some((pool, ws_id, wid)) = panic_cleanup_window {
+                cancel_k8s_auto_drain_window_in_pool(&pool, ws_id, wid).await;
+            }
+            tracing::error!(error = ?err, "k8s node drain task aborted unexpectedly");
+            Err(AppError::new(
+                ErrorCode::InternalError,
+                "Kubernetes node drain task terminated unexpectedly",
+            ))
+        }
+    }
 }
 
 /// `POST /api/v1/workloads/k8s/nodes/{name}/drain` (`long_ops_router` `300s`, `admin` + cluster-wide scope + PG lease).
@@ -795,6 +929,42 @@ pub async fn drain_k8s_node_handler(
         }
     };
 
+    let matched_node_row_id = match lookup_k8s_node_row_id(
+        &state.pool,
+        ctx.ws.workspace_id,
+        Some(cluster_id),
+        &node_name,
+        &ctx.policy,
+        Capability::K8sWrite,
+        WorkspaceRole::Admin,
+    )
+    .await
+    {
+        Ok(opt) => opt,
+        Err(err) => {
+            guard.release_now().await;
+            return Err(err);
+        }
+    };
+    let auto_window = match matched_node_row_id {
+        Some(nid) => match open_k8s_auto_drain_window(
+            &state,
+            ctx.ws.workspace_id,
+            nid,
+            &node_name,
+            Some(ctx.auth.user_id),
+        )
+        .await
+        {
+            Ok(wid) => Some((state.pool.clone(), ctx.ws.workspace_id, wid)),
+            Err(err) => {
+                guard.release_now().await;
+                return Err(err);
+            }
+        },
+        None => None,
+    };
+
     let opts = DrainExecutionOpts {
         ignore_empty_dir: req.ignore_empty_dir,
         force_delete_standalone: req.force_delete_standalone,
@@ -814,6 +984,7 @@ pub async fn drain_k8s_node_handler(
         opts,
         guard,
         Some((state.clone(), cluster_id, audit_ctx)),
+        auto_window,
     )
     .await?;
 

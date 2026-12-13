@@ -16,6 +16,7 @@ pub mod k8s_configmaps;
 pub mod k8s_drain;
 mod k8s_exec_relay;
 pub mod k8s_explorer;
+pub mod k8s_explorer_details;
 pub mod k8s_helm;
 pub mod k8s_helm_archive;
 pub mod k8s_helm_install;
@@ -26,13 +27,16 @@ pub mod k8s_pod_logs;
 pub mod k8s_pool;
 pub(crate) mod k8s_pss;
 pub mod k8s_rbac;
+pub(crate) mod k8s_secret_validation;
 pub mod k8s_secrets;
 pub mod k8s_streams;
 pub mod k8s_topology;
+pub mod k8s_workload_logs;
 pub mod k8s_yaml_editor;
 pub mod rbac_scope;
 pub mod registries;
 pub mod stacks;
+pub mod swarm_ops;
 pub mod unified;
 pub mod yaml_subset;
 
@@ -316,7 +320,12 @@ pub fn rest_router() -> Router<AppState> {
         )
         .route(
             "/api/v1/workloads/k8s/resources/{kind}/{namespace}/{name}",
-            axum::routing::delete(k8s_explorer::delete_k8s_explorer_resource),
+            get(k8s_explorer_details::get_k8s_explorer_detail)
+                .delete(k8s_explorer::delete_k8s_explorer_resource),
+        )
+        .route(
+            "/api/v1/workloads/k8s/explorer/{kind}/{namespace}/{name}",
+            get(k8s_explorer_details::get_k8s_explorer_detail),
         )
         .route(
             "/api/v1/workloads/k8s/resources/{kind}/{namespace}/{name}/yaml",
@@ -329,7 +338,9 @@ pub fn rest_router() -> Router<AppState> {
         )
         .route(
             "/api/v1/workloads/k8s/secrets",
-            get(k8s_secrets::list_k8s_secrets),
+            get(k8s_secrets::list_k8s_secrets)
+                .post(k8s_secrets::create_k8s_secret)
+                .layer(DefaultBodyLimit::max(1536 * 1024)),
         )
         .route(
             "/api/v1/workloads/k8s/secrets/{namespace}/{name}/reveal",
@@ -457,10 +468,22 @@ pub fn rest_router() -> Router<AppState> {
             get(inspect_swarm_service),
         )
         .route(
+            "/api/v1/workloads/swarm/services/{id}/tasks",
+            get(swarm_ops::list_swarm_service_tasks),
+        )
+        .route(
+            "/api/v1/workloads/swarm/services/{id}/update",
+            post(swarm_ops::update_swarm_service).layer(DefaultBodyLimit::max(128 * 1024)),
+        )
+        .route(
             "/api/v1/workloads/swarm/services/{id}/scale",
             post(scale_swarm_service),
         )
         .route("/api/v1/workloads/swarm/nodes", get(list_swarm_nodes))
+        .route(
+            "/api/v1/workloads/swarm/nodes/{swarm_node_id}/availability",
+            post(swarm_ops::set_swarm_node_availability),
+        )
         .route(
             "/api/v1/workloads/registries",
             get(registries::list_registries).post(registries::create_registry),
@@ -612,6 +635,10 @@ pub fn stream_router() -> Router<AppState> {
             get(pod_logs_sse),
         )
         .route(
+            "/api/v1/workloads/k8s/workloads/{kind}/{ns}/{name}/logs",
+            get(k8s_workload_logs::stream_k8s_workload_logs),
+        )
+        .route(
             "/api/v1/workloads/{runtime}/{id}/exec",
             get(exec_unified_ws),
         )
@@ -622,6 +649,10 @@ pub fn stream_router() -> Router<AppState> {
         .route(
             "/api/v1/workloads/docker/containers/{container_id}/logs/stream",
             get(docker_containers::stream_docker_container_logs),
+        )
+        .route(
+            "/api/v1/workloads/swarm/services/{id}/logs/stream",
+            get(swarm_ops::stream_swarm_service_logs),
         )
         .route(
             "/api/v1/workloads/docker/images/pull/stream",

@@ -215,9 +215,14 @@ fn is_denied_journal_identifier(raw: &str) -> bool {
     {
         return true;
     }
-    // Normalize syslog identifiers such as `/usr/sbin/sshd`, `sshd[1234]`, or `sshd: user`.
-    let base = trimmed.rsplit('/').next().unwrap_or(trimmed);
-    let stem = base.split(['[', ':', ' ']).next().unwrap_or(base).trim();
+    // Normalize syslog identifiers such as `/usr/sbin/sshd`, `sshd[1234]`, `sshd: root@pts/0`,
+    // `/usr/sbin/sshd: deploy@pts/1`, or `ssh@1-10.0.0.1:22-10.0.0.2:54321.service`.
+    let head = trimmed
+        .split(['[', ':', ' '])
+        .next()
+        .unwrap_or(trimmed)
+        .trim();
+    let stem = head.rsplit('/').next().unwrap_or(head).trim();
     if !stem.is_empty()
         && let Ok(unit) = ValidatedUnitName::parse(stem)
         && is_permanently_denied_systemd_unit(&unit)
@@ -267,5 +272,27 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert!(!lines[0].contains(&synthetic_tok));
         assert!(lines[0].contains("OOM killer"));
+    }
+
+    #[test]
+    fn denies_sshd_tty_path_and_socket_activated_unit_identifiers() {
+        for denied in [
+            "sshd: root@pts/0",
+            "/usr/sbin/sshd: deploy@pts/1",
+            "ssh@1-10.0.0.1:22-10.0.0.2:54321.service",
+            "sshd[1234]",
+            "/usr/sbin/sshd",
+        ] {
+            assert!(
+                is_denied_journal_identifier(denied),
+                "expected `{denied}` to be denied"
+            );
+        }
+        for allowed in ["nginx.service", "kernel", "/usr/sbin/nginx"] {
+            assert!(
+                !is_denied_journal_identifier(allowed),
+                "expected `{allowed}` to be allowed"
+            );
+        }
     }
 }

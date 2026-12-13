@@ -4,6 +4,7 @@ pub mod cluster_discovery;
 pub mod cluster_doctor;
 pub mod cluster_eks;
 pub mod clusters;
+pub mod diagnostics;
 pub mod drift;
 pub mod host_files;
 pub mod host_files_ext;
@@ -192,6 +193,30 @@ pub fn rest_router() -> Router<AppState> {
         .route(
             "/api/v1/hosts/{id}/files/search",
             post(host_files_ext::search_host_files),
+        )
+        .route(
+            "/api/v1/hosts/{id}/files/disk-usage",
+            get(diagnostics::analyze_host_disk_usage),
+        )
+        .route(
+            "/api/v1/hosts/{id}/diagnostics/net-probe",
+            post(diagnostics::run_host_net_probe),
+        )
+        .route(
+            "/api/v1/hosts/{id}/diagnostics/sockets",
+            get(diagnostics::inspect_host_sockets),
+        )
+        .route(
+            "/api/v1/hosts/{id}/diagnostics/kernel-journal",
+            get(diagnostics::read_host_kernel_journal),
+        )
+        .route(
+            "/api/v1/hosts/{id}/diagnostics/sysctl",
+            get(diagnostics::inspect_host_sysctl).put(diagnostics::apply_host_sysctl),
+        )
+        .route(
+            "/api/v1/hosts/{id}/diagnostics/ssh-posture",
+            get(diagnostics::audit_host_ssh_posture),
         )
         .route(
             "/api/v1/hosts/{id}/processes/{pid}/signal",

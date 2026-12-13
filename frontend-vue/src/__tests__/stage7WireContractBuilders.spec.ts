@@ -1,5 +1,27 @@
 import { describe, expect, it } from 'vitest';
-import { canonicalJsonStringify, computeCanonicalSha256Hex } from '@/api/approvals';
+import {
+  ACTION_BACKUP_ETCD_POLICY_MUTATE,
+  ACTION_HOST_SYSCTL_WRITE,
+  ACTION_SCRIPT_SCHEDULE_MUTATE,
+  ACTION_SWARM_NODE_AVAILABILITY,
+  buildBackupPolicyEtcdUpsertApprovalPayload,
+  buildHostSysctlApplyApprovalPayload,
+  buildK8sSecretCreateApprovalPayload,
+  buildScriptScheduleMutateApprovalPayload,
+  buildSwarmNodeAvailabilityApprovalPayload,
+  canonicalJsonStringify,
+  computeCanonicalSha256Hex,
+  computeK8sSecretCreateEntriesSha256,
+  formatApprovalActionLabel,
+  K8S_SECRET_CREATE_ENCODING,
+  K8S_SECRET_CREATE_MODE,
+  MAX_K8S_SECRET_CREATE_DATA_BYTES,
+  MAX_SCRIPT_SCHEDULE_TARGET_NODES,
+  MAX_SYSCTL_MUTATION_ENTRIES,
+  STAGE9_BACKUP_DEST_KIND,
+  STAGE9_BACKUP_DRIVER,
+  SWARM_NODE_AVAILABILITY,
+} from '@/api/approvals';
 import {
   computeDbTargetSha256,
   DB_ACCESS_MODE,
@@ -35,6 +57,15 @@ const NODE_ID = '11111111-1111-4111-8111-111111111101';
 const STANDBY_ID = '11111111-1111-4111-8111-111111111102';
 const CLUSTER_ID = '22222222-2222-4222-8222-222222222201';
 const PG_HA_ID = '33333333-3333-4333-8333-333333333301';
+const TEMPLATE_ID = '55555555-5555-4555-8555-555555555501';
+const POLICY_ID = '66666666-6666-4666-8666-666666666601';
+
+const SYNTHETIC_X25519_PUB_HEX = [
+  'a1b2c3d4e5f60718',
+  '293a4b5c6d7e8f90',
+  'a1b2c3d4e5f60718',
+  '293a4b5c6d7e8f90',
+].join('');
 
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 
@@ -102,6 +133,23 @@ async function buildSelfContainedGoldenVectors(): Promise<GoldenVectorsFile> {
   const xaddValueSha = await sha256HexUtf8(
     JSON.stringify(xaddStreamFields.map((pair) => [pair.field, pair.value])),
   );
+
+  const stage9ScriptBody = '#!/bin/sh\nset -e\ndf -h /var/lib/docker\n';
+  const stage9ScriptSha = await sha256HexUtf8(stage9ScriptBody);
+
+  const stage9TlsEntries = [
+    {
+      key: 'tls.crt',
+      encoding: K8S_SECRET_CREATE_ENCODING.UTF8,
+      value: ['synthetic-tls-', 'cert-placeholder-v1'].join(''),
+    },
+    {
+      key: 'tls.key',
+      encoding: K8S_SECRET_CREATE_ENCODING.UTF8,
+      value: ['synthetic-tls-', 'key-placeholder-v1'].join(''),
+    },
+  ];
+  const stage9TlsEntriesSha = await computeK8sSecretCreateEntriesSha256(stage9TlsEntries);
 
   const makeVector = async (
     spec: Omit<GoldenVector, 'expected_canonical_json' | 'expected_sha256_hex'>,
@@ -475,6 +523,132 @@ async function buildSelfContainedGoldenVectors(): Promise<GoldenVectorsFile> {
         value_sha256: xaddValueSha,
       },
     }),
+    await makeVector({
+      id: 'v13_host_sysctl_apply',
+      stage: 'stage9',
+      action_kind: ACTION_HOST_SYSCTL_WRITE,
+      target_id: NODE_ID,
+      rust_handler_ref:
+        'crates/control-plane/src/approvals/stage9_payloads.rs::build_host_sysctl_apply_approval_payload',
+      ts_builder_fn: 'api/approvals.ts#buildHostSysctlApplyApprovalPayload',
+      builder_inputs: {
+        node_id: NODE_ID,
+        entries: [
+          { key: 'vm.swappiness', value: '10' },
+          { key: 'net.core.somaxconn', value: '4096' },
+        ],
+        persist: true,
+      },
+      expected_payload: {
+        entries: [
+          { key: 'net.core.somaxconn', value: '4096' },
+          { key: 'vm.swappiness', value: '10' },
+        ],
+        node_id: NODE_ID,
+        persist: true,
+      },
+    }),
+    await makeVector({
+      id: 'v14_swarm_node_availability_drain',
+      stage: 'stage9',
+      action_kind: ACTION_SWARM_NODE_AVAILABILITY,
+      target_id: `${NODE_ID}:swarm-worker-02`,
+      rust_handler_ref:
+        'crates/control-plane/src/approvals/stage9_payloads.rs::build_swarm_node_availability_approval_payload',
+      ts_builder_fn: 'api/approvals.ts#buildSwarmNodeAvailabilityApprovalPayload',
+      builder_inputs: {
+        node_id: NODE_ID,
+        target_node: 'swarm-worker-02',
+        availability: SWARM_NODE_AVAILABILITY.DRAIN,
+      },
+      expected_payload: {
+        availability: SWARM_NODE_AVAILABILITY.DRAIN,
+        node_id: NODE_ID,
+        target_node: 'swarm-worker-02',
+      },
+    }),
+    await makeVector({
+      id: 'v15_script_schedule_enable',
+      stage: 'stage9',
+      action_kind: ACTION_SCRIPT_SCHEDULE_MUTATE,
+      target_id: TEMPLATE_ID,
+      rust_handler_ref:
+        'crates/control-plane/src/approvals/stage9_payloads.rs::build_script_schedule_mutate_approval_payload',
+      ts_builder_fn: 'api/approvals.ts#buildScriptScheduleMutateApprovalPayload',
+      builder_inputs: {
+        template_id: TEMPLATE_ID,
+        cron_enabled: true,
+        cron_expr: '15 3 * * *',
+        target_node_ids: [STANDBY_ID, NODE_ID],
+        script_sha256: stage9ScriptSha,
+      },
+      expected_payload: {
+        cron_enabled: true,
+        cron_expr: '15 3 * * *',
+        script_sha256: stage9ScriptSha,
+        target_node_ids: [NODE_ID, STANDBY_ID],
+        template_id: TEMPLATE_ID,
+      },
+    }),
+    await makeVector({
+      id: 'v16_k8s_secret_create_tls',
+      stage: 'stage9',
+      action_kind: 'k8s.secret.mutate',
+      target_id: `${CLUSTER_ID}:app-prod:edge-tls`,
+      rust_handler_ref:
+        'crates/control-plane/src/approvals/stage9_payloads.rs::build_k8s_secret_create_approval_payload',
+      ts_builder_fn: 'api/approvals.ts#buildK8sSecretCreateApprovalPayload',
+      builder_inputs: {
+        clusterId: CLUSTER_ID,
+        namespace: 'app-prod',
+        name: 'edge-tls',
+        secretType: 'kubernetes.io/tls',
+        mode: K8S_SECRET_CREATE_MODE,
+        entries: stage9TlsEntries,
+      },
+      expected_payload: {
+        cluster_id: CLUSTER_ID,
+        entries_sha256: stage9TlsEntriesSha,
+        key_names: ['tls.crt', 'tls.key'],
+        mode: K8S_SECRET_CREATE_MODE,
+        name: 'edge-tls',
+        namespace: 'app-prod',
+        secret_type: 'kubernetes.io/tls',
+      },
+    }),
+    await makeVector({
+      id: 'v17_backup_policy_etcd_upsert',
+      stage: 'stage9',
+      action_kind: ACTION_BACKUP_ETCD_POLICY_MUTATE,
+      target_id: NODE_ID,
+      rust_handler_ref:
+        'crates/control-plane/src/approvals/stage9_payloads.rs::build_backup_policy_etcd_upsert_approval_payload',
+      ts_builder_fn: 'api/approvals.ts#buildBackupPolicyEtcdUpsertApprovalPayload',
+      builder_inputs: {
+        node_id: NODE_ID,
+        policy_id: null,
+        name: 'etcd-daily',
+        driver: STAGE9_BACKUP_DRIVER.ETCD,
+        target_path_or_db: 'https://127.0.0.1:2379',
+        secret_ref: 'env:ETCD_SNAPSHOT_ENV',
+        x25519_public_key: SYNTHETIC_X25519_PUB_HEX,
+        dest_kind: STAGE9_BACKUP_DEST_KIND.S3_STANDARD,
+        dest_uri: 's3://ops-backups/etcd-prod',
+        cron_expr: '0 2 * * *',
+      },
+      expected_payload: {
+        cron_expr: '0 2 * * *',
+        dest_kind: STAGE9_BACKUP_DEST_KIND.S3_STANDARD,
+        dest_uri: 's3://ops-backups/etcd-prod',
+        driver: STAGE9_BACKUP_DRIVER.ETCD,
+        name: 'etcd-daily',
+        node_id: NODE_ID,
+        policy_id: null,
+        secret_ref: 'env:ETCD_SNAPSHOT_ENV',
+        target_path_or_db: 'https://127.0.0.1:2379',
+        x25519_public_key: SYNTHETIC_X25519_PUB_HEX,
+      },
+    }),
   ];
 
   return {
@@ -489,10 +663,11 @@ async function buildSelfContainedGoldenVectors(): Promise<GoldenVectorsFile> {
   };
 }
 
-describe('Stage 7/8 — Canonical 4-Eyes / Step-Up Wire Golden Vector Runner (v01..v12)', () => {
-  it('Class 1: Evaluates all 12 canonical builders (v01..v12) with exact payload, compact UTF-8 canonical JSON, and 64-hex SHA-256 parity', async () => {
+describe('Stage 7/8/9 — Canonical 4-Eyes / Step-Up Wire Golden Vector Runner (v01..v17)', () => {
+  it('Class 1: Evaluates all 17 canonical builders (v01..v17) with exact payload, compact UTF-8 canonical JSON, and 64-hex SHA-256 parity', async () => {
     const file = await buildSelfContainedGoldenVectors();
     expect(file.schema_version).toBe(1);
+    expect(file.vectors).toHaveLength(17);
     expect(file.vectors.map((v) => v.id)).toEqual([...STAGE7_GOLDEN_VECTOR_IDS]);
 
     for (const vector of file.vectors) {
@@ -513,13 +688,28 @@ describe('Stage 7/8 — Canonical 4-Eyes / Step-Up Wire Golden Vector Runner (v0
       expect(evaluated.canonical_json).not.toMatch(/":\s/);
     }
 
-    // Lock exact Wave 8.3A Rust-generated digests for v11_db_redis_mutate_hset & v12_db_redis_mutate_xadd
+    // Lock exact Wave 8.3A & Wave 9.0 Rust-generated digests for v11..v17
     const byId = new Map(file.vectors.map((v) => [v.id, v]));
     expect(byId.get('v11_db_redis_mutate_hset')?.expected_sha256_hex).toBe(
       '54a35c2e468b15e9c1d2a1dc27211b252b30daaf87ca027a27579b4db98a73bf',
     );
     expect(byId.get('v12_db_redis_mutate_xadd')?.expected_sha256_hex).toBe(
       '78a35ed60de70a37b1f4af646296cf9d8b551e25cfbc91120bb4a5a34f3155eb',
+    );
+    expect(byId.get('v13_host_sysctl_apply')?.expected_sha256_hex).toBe(
+      '1937803bd1a51d11a512a1b4614150714ed7c268634f927c33c6801f29494eb1',
+    );
+    expect(byId.get('v14_swarm_node_availability_drain')?.expected_sha256_hex).toBe(
+      '0339a8fba39967344af4f61464eb03ca465021c707f98a8aa855a552da313262',
+    );
+    expect(byId.get('v15_script_schedule_enable')?.expected_sha256_hex).toBe(
+      '352c7f9e3d1675148f2f48785d2d5e7c0fad72404268b6ddb856fc038f80490a',
+    );
+    expect(byId.get('v16_k8s_secret_create_tls')?.expected_sha256_hex).toBe(
+      '7457e00eaf3ae7f1ae0045ff5b9663d33cc685278ce2dabdc1d98de45a7d6d1d',
+    );
+    expect(byId.get('v17_backup_policy_etcd_upsert')?.expected_sha256_hex).toBe(
+      'f9e3bac59470497e67187fe08258185db4edc67500bcc3d65c82580f94c5ec64',
     );
   });
 
@@ -643,12 +833,345 @@ describe('Stage 7/8 — Canonical 4-Eyes / Step-Up Wire Golden Vector Runner (v0
       /Unsupported Stage 7 golden vector id/,
     );
   });
+
+  it('Class 2 & 3 (v13): buildHostSysctlApplyApprovalPayload sorts entries without mutating caller input, rejects invalid/duplicate/oversized inputs, and detects 1-byte value tamper', async () => {
+    const entriesA = [
+      { key: '  vm.swappiness ', value: ' 10 ' },
+      { key: 'net.core.somaxconn', value: '4096' },
+    ];
+    const snapshot = entriesA.map((e) => ({ ...e }));
+    const payloadA = buildHostSysctlApplyApprovalPayload({
+      node_id: NODE_ID.toUpperCase(),
+      entries: entriesA,
+      persist: true,
+    });
+    const payloadB = buildHostSysctlApplyApprovalPayload({
+      node_id: NODE_ID,
+      entries: [
+        { key: 'net.core.somaxconn', value: '4096' },
+        { key: 'vm.swappiness', value: '10' },
+      ],
+      persist: true,
+    });
+    const tampered = buildHostSysctlApplyApprovalPayload({
+      node_id: NODE_ID,
+      entries: [
+        { key: 'net.core.somaxconn', value: '4097' },
+        { key: 'vm.swappiness', value: '10' },
+      ],
+      persist: true,
+    });
+
+    expect(entriesA).toEqual(snapshot);
+    expect(await computeCanonicalSha256Hex(payloadA)).toBe(
+      '1937803bd1a51d11a512a1b4614150714ed7c268634f927c33c6801f29494eb1',
+    );
+    expect(await computeCanonicalSha256Hex(payloadA)).toBe(
+      await computeCanonicalSha256Hex(payloadB),
+    );
+    expect(await computeCanonicalSha256Hex(tampered)).not.toBe(
+      await computeCanonicalSha256Hex(payloadA),
+    );
+
+    expect(() =>
+      buildHostSysctlApplyApprovalPayload({ node_id: NODE_ID, entries: [], persist: true }),
+    ).toThrow(/1\.\.=32/);
+    expect(() =>
+      buildHostSysctlApplyApprovalPayload({
+        node_id: NODE_ID,
+        entries: [
+          { key: 'vm.swappiness', value: '10' },
+          { key: ' vm.swappiness ', value: '20' },
+        ],
+        persist: true,
+      }),
+    ).toThrow(/Duplicate sysctl key/);
+    expect(() =>
+      buildHostSysctlApplyApprovalPayload({
+        node_id: NODE_ID,
+        entries: Array.from({ length: MAX_SYSCTL_MUTATION_ENTRIES + 1 }, (_, idx) => ({
+          key: `vm.param_${idx}`,
+          value: '1',
+        })),
+        persist: true,
+      }),
+    ).toThrow(/1\.\.=32/);
+    expect(() =>
+      buildHostSysctlApplyApprovalPayload({
+        node_id: 'not-a-uuid',
+        entries: [{ key: 'vm.swappiness', value: '10' }],
+        persist: false,
+      }),
+    ).toThrow(/UUID/);
+  });
+
+  it('Class 2 (v14): buildSwarmNodeAvailabilityApprovalPayload binds availability state and fails closed on invalid target_node or availability', async () => {
+    const drain = buildSwarmNodeAvailabilityApprovalPayload({
+      node_id: ` ${NODE_ID.toUpperCase()} `,
+      target_node: '  swarm-worker-02  ',
+      availability: SWARM_NODE_AVAILABILITY.DRAIN,
+    });
+    const pause = buildSwarmNodeAvailabilityApprovalPayload({
+      node_id: NODE_ID,
+      target_node: 'swarm-worker-02',
+      availability: SWARM_NODE_AVAILABILITY.PAUSE,
+    });
+    expect(await computeCanonicalSha256Hex(drain)).toBe(
+      '0339a8fba39967344af4f61464eb03ca465021c707f98a8aa855a552da313262',
+    );
+    expect(await computeCanonicalSha256Hex(pause)).not.toBe(
+      await computeCanonicalSha256Hex(drain),
+    );
+
+    expect(() =>
+      buildSwarmNodeAvailabilityApprovalPayload({
+        node_id: NODE_ID,
+        target_node: '../escape',
+        availability: SWARM_NODE_AVAILABILITY.DRAIN,
+      }),
+    ).toThrow(/Invalid Swarm target_node/);
+    expect(() =>
+      buildSwarmNodeAvailabilityApprovalPayload({
+        node_id: NODE_ID,
+        target_node: '-leading-dash',
+        availability: SWARM_NODE_AVAILABILITY.DRAIN,
+      }),
+    ).toThrow(/Invalid Swarm target_node/);
+    expect(() =>
+      buildSwarmNodeAvailabilityApprovalPayload({
+        node_id: NODE_ID,
+        target_node: 'swarm-worker-02',
+        availability: 'evict' as unknown as (typeof SWARM_NODE_AVAILABILITY)['DRAIN'],
+      }),
+    ).toThrow(/Invalid Swarm node availability/);
+  });
+
+  it('Class 2 & 3 (v15): buildScriptScheduleMutateApprovalPayload sorts/dedups target_node_ids, normalizes script_sha256, preserves explicit null cron_expr, and rejects malformed digests', async () => {
+    const scriptSha = '577ffedeb970abf72895943a10b834dc06a8c20a19777f41d7ba19152984e6c4';
+    const rawTargets = [STANDBY_ID.toUpperCase(), NODE_ID, STANDBY_ID];
+    const p1 = buildScriptScheduleMutateApprovalPayload({
+      template_id: TEMPLATE_ID.toUpperCase(),
+      cron_enabled: true,
+      cron_expr: '  15 3 * * *  ',
+      target_node_ids: rawTargets,
+      script_sha256: ` ${scriptSha.toUpperCase()} `,
+    });
+    expect(rawTargets).toEqual([STANDBY_ID.toUpperCase(), NODE_ID, STANDBY_ID]);
+    expect(await computeCanonicalSha256Hex(p1)).toBe(
+      '352c7f9e3d1675148f2f48785d2d5e7c0fad72404268b6ddb856fc038f80490a',
+    );
+
+    const disabledNull = buildScriptScheduleMutateApprovalPayload({
+      template_id: TEMPLATE_ID,
+      cron_enabled: false,
+      cron_expr: null,
+      target_node_ids: [],
+      script_sha256: scriptSha,
+    });
+    expect(canonicalJsonStringify(disabledNull)).toContain('"cron_expr":null');
+    expect(disabledNull.target_node_ids).toEqual([]);
+
+    expect(() =>
+      buildScriptScheduleMutateApprovalPayload({
+        template_id: TEMPLATE_ID,
+        cron_enabled: true,
+        cron_expr: '0 * * * *',
+        target_node_ids: [NODE_ID],
+        script_sha256: 'deadbeef',
+      }),
+    ).toThrow(/64-character hexadecimal/);
+    expect(() =>
+      buildScriptScheduleMutateApprovalPayload({
+        template_id: TEMPLATE_ID,
+        cron_enabled: true,
+        cron_expr: '0 * * * *',
+        target_node_ids: Array.from(
+          { length: MAX_SCRIPT_SCHEDULE_TARGET_NODES + 1 },
+          () => NODE_ID,
+        ),
+        script_sha256: scriptSha,
+      }),
+    ).toThrow(/at most 200/);
+  });
+
+  it('Class 2 & 3 (v16): computeK8sSecretCreateEntriesSha256 & buildK8sSecretCreateApprovalPayload enforce u64-BE collision resistance, Base64/UTF-8 parity, order invariance, zero plaintext leak, and fail-closed checks', async () => {
+    const shaA = await computeK8sSecretCreateEntriesSha256([
+      { key: 'a', encoding: K8S_SECRET_CREATE_ENCODING.UTF8, value: 'bc' },
+    ]);
+    const shaB = await computeK8sSecretCreateEntriesSha256([
+      { key: 'ab', encoding: K8S_SECRET_CREATE_ENCODING.UTF8, value: 'c' },
+    ]);
+    expect(shaA).toMatch(SHA256_HEX_RE);
+    expect(shaB).toMatch(SHA256_HEX_RE);
+    expect(shaA).not.toBe(shaB);
+
+    const shaUtf8 = await computeK8sSecretCreateEntriesSha256([
+      { key: 'K', encoding: K8S_SECRET_CREATE_ENCODING.UTF8, value: 'hello' },
+    ]);
+    const shaBase64 = await computeK8sSecretCreateEntriesSha256([
+      { key: 'K', encoding: K8S_SECRET_CREATE_ENCODING.BASE64, value: 'aGVsbG8=' },
+    ]);
+    expect(shaUtf8).toBe(shaBase64);
+
+    const certVal = ['synthetic-tls-', 'cert-placeholder-v1'].join('');
+    const keyVal = ['synthetic-tls-', 'key-placeholder-v1'].join('');
+    const reversedPayload = await buildK8sSecretCreateApprovalPayload({
+      clusterId: CLUSTER_ID.toUpperCase(),
+      namespace: ' app-prod ',
+      name: ' edge-tls ',
+      secretType: ' kubernetes.io/tls ',
+      entries: [
+        { key: 'tls.key', encoding: K8S_SECRET_CREATE_ENCODING.UTF8, value: keyVal },
+        { key: 'tls.crt', encoding: K8S_SECRET_CREATE_ENCODING.UTF8, value: certVal },
+      ],
+    });
+    const canonical = canonicalJsonStringify(reversedPayload);
+    expect(canonical).not.toContain(certVal);
+    expect(canonical).not.toContain(keyVal);
+    expect(await computeCanonicalSha256Hex(reversedPayload)).toBe(
+      '7457e00eaf3ae7f1ae0045ff5b9663d33cc685278ce2dabdc1d98de45a7d6d1d',
+    );
+
+    await expect(
+      buildK8sSecretCreateApprovalPayload({
+        clusterId: CLUSTER_ID,
+        namespace: 'app-prod',
+        name: 'edge-tls',
+        secretType: 'kubernetes.io/tls',
+        entries: [
+          { key: 'tls.crt', encoding: K8S_SECRET_CREATE_ENCODING.UTF8, value: 'a' },
+          { key: 'tls.crt', encoding: K8S_SECRET_CREATE_ENCODING.UTF8, value: 'b' },
+        ],
+      }),
+    ).rejects.toThrow(/Duplicate Kubernetes Secret key/);
+
+    await expect(
+      computeK8sSecretCreateEntriesSha256([
+        { key: 'bad/key', encoding: K8S_SECRET_CREATE_ENCODING.UTF8, value: 'v' },
+      ]),
+    ).rejects.toThrow(/Invalid Kubernetes Secret key/);
+
+    await expect(
+      computeK8sSecretCreateEntriesSha256([
+        { key: 'tls.crt', encoding: K8S_SECRET_CREATE_ENCODING.BASE64, value: 'not valid base64!' },
+      ]),
+    ).rejects.toThrow(/Invalid base64 value/);
+
+    await expect(
+      computeK8sSecretCreateEntriesSha256([
+        {
+          key: 'huge.bin',
+          encoding: K8S_SECRET_CREATE_ENCODING.UTF8,
+          value: 'x'.repeat(MAX_K8S_SECRET_CREATE_DATA_BYTES + 1),
+        },
+      ]),
+    ).rejects.toThrow(/exceeds maximum/);
+  });
+
+  it('Class 2 & 3 (v17): buildBackupPolicyEtcdUpsertApprovalPayload normalizes x25519_public_key, prevents key substitution, handles policy_id null vs UUID, and fails closed on invalid fields', async () => {
+    const upperPadded = buildBackupPolicyEtcdUpsertApprovalPayload({
+      node_id: ` ${NODE_ID.toUpperCase()} `,
+      policy_id: null,
+      name: ' etcd-daily ',
+      driver: STAGE9_BACKUP_DRIVER.ETCD,
+      target_path_or_db: ' https://127.0.0.1:2379 ',
+      secret_ref: ' env:ETCD_SNAPSHOT_ENV ',
+      x25519_public_key: `  ${SYNTHETIC_X25519_PUB_HEX.toUpperCase()}  `,
+      dest_kind: STAGE9_BACKUP_DEST_KIND.S3_STANDARD,
+      dest_uri: ' s3://ops-backups/etcd-prod ',
+      cron_expr: ' 0 2 * * * ',
+    });
+    expect(await computeCanonicalSha256Hex(upperPadded)).toBe(
+      'f9e3bac59470497e67187fe08258185db4edc67500bcc3d65c82580f94c5ec64',
+    );
+    expect(canonicalJsonStringify(upperPadded)).toContain('"policy_id":null');
+
+    const substitutedKey = `${SYNTHETIC_X25519_PUB_HEX.slice(0, 63)}1`;
+    const tampered = buildBackupPolicyEtcdUpsertApprovalPayload({
+      node_id: NODE_ID,
+      policy_id: null,
+      name: 'etcd-daily',
+      target_path_or_db: 'https://127.0.0.1:2379',
+      secret_ref: 'env:ETCD_SNAPSHOT_ENV',
+      x25519_public_key: substitutedKey,
+      dest_kind: STAGE9_BACKUP_DEST_KIND.S3_STANDARD,
+      dest_uri: 's3://ops-backups/etcd-prod',
+      cron_expr: '0 2 * * *',
+    });
+    expect(await computeCanonicalSha256Hex(tampered)).not.toBe(
+      'f9e3bac59470497e67187fe08258185db4edc67500bcc3d65c82580f94c5ec64',
+    );
+
+    const updateWithPolicyId = buildBackupPolicyEtcdUpsertApprovalPayload({
+      node_id: NODE_ID,
+      policy_id: POLICY_ID.toUpperCase(),
+      name: 'etcd-daily',
+      target_path_or_db: 'https://127.0.0.1:2379',
+      secret_ref: 'env:ETCD_SNAPSHOT_ENV',
+      x25519_public_key: SYNTHETIC_X25519_PUB_HEX,
+      dest_kind: STAGE9_BACKUP_DEST_KIND.S3_WORM,
+      dest_uri: 's3://ops-backups/etcd-prod',
+      cron_expr: '0 2 * * *',
+    });
+    expect(updateWithPolicyId.policy_id).toBe(POLICY_ID);
+
+    expect(() =>
+      buildBackupPolicyEtcdUpsertApprovalPayload({
+        node_id: NODE_ID,
+        name: 'etcd-daily',
+        target_path_or_db: 'https://127.0.0.1:2379',
+        secret_ref: 'env:ETCD_SNAPSHOT_ENV',
+        x25519_public_key: 'short-hex',
+        dest_kind: STAGE9_BACKUP_DEST_KIND.S3_STANDARD,
+        dest_uri: 's3://ops-backups/etcd-prod',
+        cron_expr: '0 2 * * *',
+      }),
+    ).toThrow(/64-character hexadecimal/);
+
+    expect(() =>
+      buildBackupPolicyEtcdUpsertApprovalPayload({
+        node_id: NODE_ID,
+        name: 'etcd-daily',
+        driver: 'postgres' as unknown as (typeof STAGE9_BACKUP_DRIVER)['ETCD'],
+        target_path_or_db: 'https://127.0.0.1:2379',
+        secret_ref: 'env:ETCD_SNAPSHOT_ENV',
+        x25519_public_key: SYNTHETIC_X25519_PUB_HEX,
+        dest_kind: STAGE9_BACKUP_DEST_KIND.S3_STANDARD,
+        dest_uri: 's3://ops-backups/etcd-prod',
+        cron_expr: '0 2 * * *',
+      }),
+    ).toThrow(/Invalid etcd backup policy driver/);
+
+    expect(() =>
+      buildBackupPolicyEtcdUpsertApprovalPayload({
+        node_id: NODE_ID,
+        name: 'etcd-daily',
+        target_path_or_db: 'https://127.0.0.1:2379',
+        secret_ref: 'raw:INVALID',
+        x25519_public_key: SYNTHETIC_X25519_PUB_HEX,
+        dest_kind: STAGE9_BACKUP_DEST_KIND.S3_STANDARD,
+        dest_uri: 's3://ops-backups/etcd-prod',
+        cron_expr: '0 2 * * *',
+      }),
+    ).toThrow(/secret_ref/);
+
+    expect(formatApprovalActionLabel(ACTION_HOST_SYSCTL_WRITE)).toBe('Host Sysctl Mutation');
+    expect(formatApprovalActionLabel(ACTION_SWARM_NODE_AVAILABILITY)).toBe(
+      'Swarm Node Availability',
+    );
+    expect(formatApprovalActionLabel(ACTION_SCRIPT_SCHEDULE_MUTATE)).toBe(
+      'Mutate Script Schedule',
+    );
+    expect(formatApprovalActionLabel(ACTION_BACKUP_ETCD_POLICY_MUTATE)).toBe(
+      'Mutate Etcd Backup Policy',
+    );
+  });
 });
 
 const sharedGoldenFixture = rawGoldenFixture as unknown as GoldenVectorsFile;
 
-describe('Stage 7/8 — Shared Rust-Generated Golden Fixture Parity (v01..v12)', () => {
-  it('Class 1: Shared fixture has schema_version === 1 and canonical vector IDs (10 pre-merge / 12 post-merge) with zero silent skips', async () => {
+describe('Stage 7/8/9 — Shared Rust-Generated Golden Fixture Parity (v01..v17)', () => {
+  it('Class 1: Shared fixture has schema_version === 1 and all 17 canonical vector IDs (v01..v17) with zero silent skips', async () => {
     const selfContained = await buildSelfContainedGoldenVectors();
     const selfContainedById = new Map(selfContained.vectors.map((v) => [v.id, v]));
 
@@ -659,18 +1182,32 @@ describe('Stage 7/8 — Shared Rust-Generated Golden Fixture Parity (v01..v12)',
       null_handling: 'preserve_explicit_null_drop_undefined',
       digest: 'sha256_lowercase_hex_64',
     });
-    expect(sharedGoldenFixture.vectors.length).toBeGreaterThanOrEqual(10);
-    expect(sharedGoldenFixture.vectors.length).toBeLessThanOrEqual(STAGE7_GOLDEN_VECTOR_IDS.length);
-    const expectedIds = STAGE7_GOLDEN_VECTOR_IDS.slice(0, sharedGoldenFixture.vectors.length);
-    expect(sharedGoldenFixture.vectors.map((v) => v.id)).toEqual([...expectedIds]);
+    expect(sharedGoldenFixture.vectors).toHaveLength(STAGE7_GOLDEN_VECTOR_IDS.length);
+    expect(sharedGoldenFixture.vectors.map((v) => v.id)).toEqual([...STAGE7_GOLDEN_VECTOR_IDS]);
 
     for (const v of sharedGoldenFixture.vectors) {
       const registered = selfContainedById.get(v.id);
       expect(registered, `missing self-contained golden registration for ${v.id}`).toBeDefined();
-      if (v.stage === 'stage8') {
+      if (v.stage === 'stage8' || v.stage === 'stage9') {
         expect(v.expected_canonical_json).toBe(registered!.expected_canonical_json);
         expect(v.expected_sha256_hex).toBe(registered!.expected_sha256_hex);
       }
+    }
+  });
+
+  it('Class 3: Concurrent parallel evaluation across all 17 shared golden vectors is 100% deterministic and free of shared-state races', async () => {
+    const [run1, run2] = await Promise.all([
+      Promise.all(sharedGoldenFixture.vectors.map((v) => evaluateGoldenVector(v))),
+      Promise.all(sharedGoldenFixture.vectors.map((v) => evaluateGoldenVector(v))),
+    ]);
+    expect(run1).toHaveLength(17);
+    expect(run2).toHaveLength(17);
+    for (let i = 0; i < sharedGoldenFixture.vectors.length; i += 1) {
+      const expected = sharedGoldenFixture.vectors[i];
+      expect(run1[i].sha256_hex).toBe(expected.expected_sha256_hex);
+      expect(run2[i].sha256_hex).toBe(expected.expected_sha256_hex);
+      expect(run1[i].canonical_json).toBe(expected.expected_canonical_json);
+      expect(run2[i].canonical_json).toBe(expected.expected_canonical_json);
     }
   });
 

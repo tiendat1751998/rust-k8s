@@ -1,4 +1,18 @@
-import { canonicalJsonStringify, computeCanonicalSha256Hex } from '@/api/approvals';
+import {
+  buildBackupPolicyEtcdUpsertApprovalPayload,
+  buildHostSysctlApplyApprovalPayload,
+  buildK8sSecretCreateApprovalPayload,
+  buildScriptScheduleMutateApprovalPayload,
+  buildSwarmNodeAvailabilityApprovalPayload,
+  canonicalJsonStringify,
+  computeCanonicalSha256Hex,
+  K8S_SECRET_CREATE_MODE,
+  type K8sSecretCreateEntryInput,
+  type Stage9BackupDestKind,
+  type Stage9BackupDriver,
+  type SwarmNodeAvailability,
+  type SysctlKeyValueInput,
+} from '@/api/approvals';
 import {
   buildHostRedisMutateApprovalPayload,
   computeDbTargetSha256,
@@ -51,7 +65,7 @@ export interface GoldenVectorsFile {
 
 export interface GoldenVector {
   id: string;
-  stage: 'stage3' | 'stage5' | 'stage6' | 'stage8';
+  stage: 'stage3' | 'stage5' | 'stage6' | 'stage8' | 'stage9';
   action_kind: string;
   target_id: string;
   rust_handler_ref: string;
@@ -81,6 +95,11 @@ export const STAGE7_GOLDEN_VECTOR_IDS = [
   'v10_db_redis_mutate_set',
   'v11_db_redis_mutate_hset',
   'v12_db_redis_mutate_xadd',
+  'v13_host_sysctl_apply',
+  'v14_swarm_node_availability_drain',
+  'v15_script_schedule_enable',
+  'v16_k8s_secret_create_tls',
+  'v17_backup_policy_etcd_upsert',
 ] as const;
 
 export type Stage7GoldenVectorId = (typeof STAGE7_GOLDEN_VECTOR_IDS)[number];
@@ -422,6 +441,78 @@ async function buildPayloadForVector(v: GoldenVector): Promise<Record<string, un
         stream_id: optStr(inp, 'stream_id', 'streamId'),
         stream_fields: streamFields,
         target_sha256: targetSha256,
+      });
+    }
+
+    case 'v13_host_sysctl_apply': {
+      const rawEntries = pick(inp, 'entries');
+      if (!Array.isArray(rawEntries)) {
+        throw new Error('v13_host_sysctl_apply requires entries[]');
+      }
+      const entries = rawEntries as SysctlKeyValueInput[];
+      return buildHostSysctlApplyApprovalPayload({
+        node_id: reqStr(inp, 'node_id', 'nodeId'),
+        entries,
+        persist: reqBool(inp, 'persist'),
+      });
+    }
+
+    case 'v14_swarm_node_availability_drain': {
+      return buildSwarmNodeAvailabilityApprovalPayload({
+        node_id: reqStr(inp, 'node_id', 'nodeId'),
+        target_node: reqStr(inp, 'target_node', 'targetNode'),
+        availability: reqStr(inp, 'availability') as SwarmNodeAvailability,
+      });
+    }
+
+    case 'v15_script_schedule_enable': {
+      const rawBody = optStr(inp, 'script_body', 'scriptBody');
+      const scriptSha256 =
+        optStr(inp, 'script_sha256', 'scriptSha256') ??
+        (rawBody !== null ? await sha256HexUtf8(rawBody) : null);
+      if (!scriptSha256) {
+        throw new Error('v15_script_schedule_enable requires script_sha256 or script_body');
+      }
+      return buildScriptScheduleMutateApprovalPayload({
+        template_id: reqStr(inp, 'template_id', 'templateId'),
+        cron_enabled: reqBool(inp, 'cron_enabled', 'cronEnabled'),
+        cron_expr: optStr(inp, 'cron_expr', 'cronExpr'),
+        target_node_ids: reqStrArray(inp, 'target_node_ids', 'targetNodeIds'),
+        script_sha256: scriptSha256,
+      });
+    }
+
+    case 'v16_k8s_secret_create_tls': {
+      const mode = optStr(inp, 'mode');
+      if (mode !== null && mode !== K8S_SECRET_CREATE_MODE) {
+        throw new Error(`v16_k8s_secret_create_tls expected mode "${K8S_SECRET_CREATE_MODE}", got "${mode}"`);
+      }
+      const rawEntries = pick(inp, 'entries');
+      if (!Array.isArray(rawEntries)) {
+        throw new Error('v16_k8s_secret_create_tls requires entries[]');
+      }
+      return buildK8sSecretCreateApprovalPayload({
+        clusterId: reqStr(inp, 'clusterId', 'cluster_id'),
+        namespace: reqStr(inp, 'namespace'),
+        name: reqStr(inp, 'name'),
+        secretType: reqStr(inp, 'secretType', 'secret_type'),
+        entries: rawEntries as K8sSecretCreateEntryInput[],
+      });
+    }
+
+    case 'v17_backup_policy_etcd_upsert': {
+      const driver = optStr(inp, 'driver');
+      return buildBackupPolicyEtcdUpsertApprovalPayload({
+        node_id: reqStr(inp, 'node_id', 'nodeId'),
+        policy_id: optStr(inp, 'policy_id', 'policyId'),
+        name: reqStr(inp, 'name'),
+        driver: driver !== null ? (driver as Stage9BackupDriver) : undefined,
+        target_path_or_db: reqStr(inp, 'target_path_or_db', 'targetPathOrDb'),
+        secret_ref: reqStr(inp, 'secret_ref', 'secretRef'),
+        x25519_public_key: reqStr(inp, 'x25519_public_key', 'x25519PublicKey'),
+        dest_kind: reqStr(inp, 'dest_kind', 'destKind') as Stage9BackupDestKind,
+        dest_uri: reqStr(inp, 'dest_uri', 'destUri'),
+        cron_expr: reqStr(inp, 'cron_expr', 'cronExpr'),
       });
     }
 

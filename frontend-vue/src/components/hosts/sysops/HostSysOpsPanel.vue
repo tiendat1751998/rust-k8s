@@ -2,7 +2,9 @@
 import { computed, ref, useId, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import type { HostSummaryDto } from '@/api/hosts';
+import { CAPABILITY } from '@/api/iam';
 import { SYSOPS_PANEL, type SysOpsPanelKind } from '@/api/sysops';
+import { useAuthStore } from '@/stores/authStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import EmptyState from '@/components/common/EmptyState.vue';
 import HostFirewallPanel from '@/components/hosts/sysops/HostFirewallPanel.vue';
@@ -21,11 +23,12 @@ const SUB_TABS: ReadonlyArray<{ id: SysOpsPanelKind; label: string; icon: string
   { id: SYSOPS_PANEL.NGINX, label: 'Nginx Proxy', icon: 'globe' },
 ];
 
-function normalizePanel(raw: unknown): SysOpsPanelKind {
+function normalizePanel(raw: unknown): SysOpsPanelKind | null {
+  if (raw === SYSOPS_PANEL.FIREWALL) return SYSOPS_PANEL.FIREWALL;
   if (raw === SYSOPS_PANEL.PACKAGES) return SYSOPS_PANEL.PACKAGES;
   if (raw === SYSOPS_PANEL.SCHEDULES) return SYSOPS_PANEL.SCHEDULES;
   if (raw === SYSOPS_PANEL.NGINX) return SYSOPS_PANEL.NGINX;
-  return SYSOPS_PANEL.FIREWALL;
+  return null;
 }
 
 const props = defineProps<{
@@ -37,10 +40,36 @@ const props = defineProps<{
 
 const route = useRoute();
 const router = useRouter();
+const auth = useAuthStore();
 const hostSelectId = `sysops-host-${useId()}`;
 
+const canReadSysOps = computed<boolean>(() => auth.can(CAPABILITY.SYSOPS_READ));
+const canWriteSysOps = computed<boolean>(() => auth.can(CAPABILITY.SYSOPS_WRITE));
+const canReadNginx = computed<boolean>(() => auth.can(CAPABILITY.NGINX_READ));
+const canWriteNginx = computed<boolean>(() => auth.can(CAPABILITY.NGINX_WRITE));
+
+const visibleSubTabs = computed(() =>
+  SUB_TABS.filter((tab) =>
+    tab.id === SYSOPS_PANEL.NGINX ? canReadNginx.value : canReadSysOps.value,
+  ),
+);
+const visibleSubTabKey = computed(() => visibleSubTabs.value.map((t) => t.id).join(','));
+
+function resolveAllowedPanel(raw: unknown): SysOpsPanelKind {
+  const allowed = visibleSubTabs.value;
+  const normalized = normalizePanel(raw);
+  if (normalized && allowed.some((t) => t.id === normalized)) {
+    return normalized;
+  }
+  return allowed[0]?.id ?? SYSOPS_PANEL.NGINX;
+}
+
 const selectedNodeId = ref('');
-const activePanel = ref<SysOpsPanelKind>(normalizePanel(route.query.panel));
+const activePanel = ref<SysOpsPanelKind>(resolveAllowedPanel(route.query.panel));
+
+const canWriteActivePanel = computed<boolean>(() =>
+  activePanel.value === SYSOPS_PANEL.NGINX ? canWriteNginx.value : canWriteSysOps.value,
+);
 
 const firewallRef = ref<InstanceType<typeof HostFirewallPanel> | null>(null);
 const packagesRef = ref<InstanceType<typeof HostPackagesPanel> | null>(null);
@@ -81,6 +110,7 @@ function pickInitialNode(): void {
 }
 
 function selectPanel(panel: SysOpsPanelKind): void {
+  if (!visibleSubTabs.value.some((t) => t.id === panel)) return;
   activePanel.value = panel;
   syncUrl(selectedNodeId.value, panel);
 }
@@ -123,12 +153,26 @@ watch(
 watch(
   () => route.query.panel,
   (qPanel) => {
-    const normalized = normalizePanel(qPanel);
-    if (normalized !== activePanel.value) {
-      activePanel.value = normalized;
+    const resolved = resolveAllowedPanel(qPanel);
+    if (resolved !== activePanel.value) {
+      activePanel.value = resolved;
+    }
+    if (typeof qPanel === 'string' && visibleSubTabs.value.length > 0 && qPanel !== resolved) {
+      syncUrl(selectedNodeId.value, resolved);
     }
   },
 );
+
+watch(visibleSubTabKey, () => {
+  if (
+    visibleSubTabs.value.length > 0 &&
+    !visibleSubTabs.value.some((t) => t.id === activePanel.value)
+  ) {
+    const fallback = resolveAllowedPanel(route.query.panel);
+    activePanel.value = fallback;
+    syncUrl(selectedNodeId.value, fallback);
+  }
+});
 
 watch(
   () => props.workspaceId,
@@ -170,9 +214,9 @@ defineExpose({ refresh });
           </span>
         </div>
 
-        <div class="segmented-control sub-tabs" role="tablist" aria-label="Host System Ops panels">
+        <div v-if="visibleSubTabs.length > 0" class="segmented-control sub-tabs" role="tablist" aria-label="Host System Ops panels">
           <button
-            v-for="tab in SUB_TABS"
+            v-for="tab in visibleSubTabs"
             :key="tab.id"
             type="button"
             role="tab"
@@ -189,9 +233,15 @@ defineExpose({ refresh });
       </div>
     </div>
 
-    <div v-if="!isAdmin" class="readonly-banner" role="status" data-testid="sysops-readonly-banner">
+    <div v-if="visibleSubTabs.length > 0 && !canWriteActivePanel" class="readonly-banner" role="status" data-testid="sysops-readonly-banner">
       <BaseIcon name="lock" :size="14" />
-      <span>Read-only inspection mode — Firewall, APT, Cron, and Nginx mutations require Workspace Admin permissions.</span>
+      <span>
+        {{
+          activePanel === SYSOPS_PANEL.NGINX
+            ? 'Read-only inspection mode — Nginx mutations require nginx:write permissions.'
+            : 'Read-only inspection mode — Firewall, APT, and Cron mutations require sysops:write permissions.'
+        }}
+      </span>
     </div>
 
     <div v-if="selectedHost && selectedHost.sysops_enabled === false" class="warn-banner" role="status">
@@ -203,38 +253,45 @@ defineExpose({ refresh });
     </div>
 
     <EmptyState
-      v-if="!selectedHost"
+      v-if="visibleSubTabs.length === 0"
+      icon="lock"
+      title="No System Ops permissions"
+      description="Your IAM policy does not grant sysops:read or nginx:read access on this workspace."
+    />
+
+    <EmptyState
+      v-else-if="!selectedHost"
       icon="server"
       title="No host selected"
       description="Enroll an online Linux node with System Ops enabled to manage Firewall, OS Packages, Schedules, and Nginx."
     />
 
     <HostFirewallPanel
-      v-else-if="activePanel === SYSOPS_PANEL.FIREWALL"
+      v-else-if="activePanel === SYSOPS_PANEL.FIREWALL && canReadSysOps"
       ref="firewallRef"
       :host="selectedHost"
-      :is-admin="isAdmin"
+      :is-admin="canWriteSysOps"
       :workspace-id="workspaceId"
     />
     <HostPackagesPanel
-      v-else-if="activePanel === SYSOPS_PANEL.PACKAGES"
+      v-else-if="activePanel === SYSOPS_PANEL.PACKAGES && canReadSysOps"
       ref="packagesRef"
       :host="selectedHost"
-      :is-admin="isAdmin"
+      :is-admin="canWriteSysOps"
       :workspace-id="workspaceId"
     />
     <HostSchedulesPanel
-      v-else-if="activePanel === SYSOPS_PANEL.SCHEDULES"
+      v-else-if="activePanel === SYSOPS_PANEL.SCHEDULES && canReadSysOps"
       ref="schedulesRef"
       :host="selectedHost"
-      :is-admin="isAdmin"
+      :is-admin="canWriteSysOps"
       :workspace-id="workspaceId"
     />
     <HostNginxPanel
-      v-else
+      v-else-if="activePanel === SYSOPS_PANEL.NGINX && canReadNginx"
       ref="nginxRef"
       :host="selectedHost"
-      :is-admin="isAdmin"
+      :is-admin="canWriteNginx"
       :workspace-id="workspaceId"
     />
   </div>

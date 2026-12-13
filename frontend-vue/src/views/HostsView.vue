@@ -6,6 +6,7 @@ import {
   buildHostPtyApprovalPayload, deleteCluster, deleteHost, drainHost, listClusters, listHosts, testCluster,
   type ClusterSummaryDto, type HostSummaryDto,
 } from '@/api/hosts';
+import { CAPABILITY } from '@/api/iam';
 import { deletePgHaCluster, inspectPgHaCluster, listPgHaClusters, type PgHaClusterDto } from '@/api/pgHa';
 import { fetchOverviewMetrics, type NodeMetricsSummary, type OverviewMetricsResponse } from '@/api/telemetry';
 import { getWorkspaceSettings } from '@/api/settings';
@@ -96,7 +97,41 @@ const auth = useAuthStore();
 const app = useAppStore();
 const terminalStore = useTerminalStore();
 
-const activeTab = ref<HostsTab>(normalizeHostsTab(route.query.tab));
+const canReadHosts = computed<boolean>(() => auth.can(CAPABILITY.HOSTS_READ));
+const canReadClusters = computed<boolean>(() => auth.can(CAPABILITY.K8S_READ));
+const canReadPgHa = computed<boolean>(() => auth.can(CAPABILITY.POSTGRES_READ));
+const canReadDoctor = computed<boolean>(() =>
+  auth.canAny([CAPABILITY.K8S_READ, CAPABILITY.SYSOPS_READ]),
+);
+const canReadFiles = computed<boolean>(
+  () => !auth.isCustomPolicyOnly || auth.can(CAPABILITY.HOST_FILES_READ),
+);
+const canReadSysOps = computed<boolean>(() =>
+  auth.canAny([CAPABILITY.SYSOPS_READ, CAPABILITY.NGINX_READ]),
+);
+const canReadSettings = computed<boolean>(() => auth.can(CAPABILITY.SETTINGS_MANAGE));
+
+const allowedTabIds = computed<HostsTab[]>(() => {
+  const list: HostsTab[] = [];
+  if (canReadHosts.value) list.push(HOSTS_TAB.HOSTS);
+  if (canReadClusters.value) list.push(HOSTS_TAB.CLUSTERS);
+  if (canReadHosts.value) list.push(HOSTS_TAB.DRIFT);
+  if (canReadPgHa.value) list.push(HOSTS_TAB.PG_HA);
+  if (canReadDoctor.value) list.push(HOSTS_TAB.DOCTOR);
+  if (canReadFiles.value) list.push(HOSTS_TAB.FILES);
+  if (canReadSysOps.value) list.push(HOSTS_TAB.SYSOPS);
+  return list;
+});
+const allowedTabKey = computed(() => allowedTabIds.value.join(','));
+
+function resolveAllowedHostsTab(raw: unknown): HostsTab {
+  const allowed = allowedTabIds.value;
+  const normalized = normalizeHostsTab(raw);
+  if (allowed.includes(normalized)) return normalized;
+  return allowed[0] ?? HOSTS_TAB.HOSTS;
+}
+
+const activeTab = ref<HostsTab>(resolveAllowedHostsTab(route.query.tab));
 const pgHaClusters = ref<PgHaClusterDto[]>([]);
 const pgHaLoading = ref(false);
 const testingClusterId = ref<string | null>(null);
@@ -145,10 +180,16 @@ const inventoryQuery = useSwrQuery<HostsInventoryBundle>(
   'hosts:inventory',
   async (signal) => {
     const [hRes, cRes, ovRes, settingsRes] = await Promise.all([
-      listHosts({ limit: 100 }, signal),
-      listClusters(100, signal),
-      fetchOverviewMetrics(signal).catch(() => null),
-      auth.isAdmin
+      canReadHosts.value
+        ? listHosts({ limit: 100 }, signal)
+        : Promise.resolve({ data: [] as HostSummaryDto[] }),
+      canReadClusters.value
+        ? listClusters(100, signal)
+        : Promise.resolve({ data: [] as ClusterSummaryDto[] }),
+      canReadHosts.value
+        ? fetchOverviewMetrics(signal).catch(() => null)
+        : Promise.resolve(null),
+      canReadSettings.value
         ? getWorkspaceSettings(signal).catch(() => null)
         : Promise.resolve(null),
     ]);
@@ -194,27 +235,37 @@ let pgHaEpoch = 0;
 watch(
   [() => route.query.tab, () => route.query.panel],
   ([q, panel]) => {
-    const normalized = normalizeHostsTab(q);
-    activeTab.value = normalized;
+    const resolved = resolveAllowedHostsTab(q);
+    activeTab.value = resolved;
     const nextQuery = { ...route.query };
     let needsReplace = false;
-    if (q === 'inventory') {
-      nextQuery.tab = HOSTS_TAB.HOSTS;
+    if (q === 'inventory' || (typeof q === 'string' && allowedTabIds.value.length > 0 && q !== resolved)) {
+      nextQuery.tab = resolved;
       needsReplace = true;
     }
-    if (normalized !== HOSTS_TAB.SYSOPS && panel !== undefined) {
+    if (resolved !== HOSTS_TAB.SYSOPS && panel !== undefined) {
       delete nextQuery.panel;
       needsReplace = true;
     }
     if (needsReplace) {
       void router.replace({ query: nextQuery });
     }
-    if (normalized === HOSTS_TAB.PG_HA) {
+    if (resolved === HOSTS_TAB.PG_HA && canReadPgHa.value) {
       void loadPgHaClusters();
     }
   },
   { immediate: true },
 );
+
+watch(allowedTabKey, () => {
+  if (allowedTabIds.value.length > 0 && !allowedTabIds.value.includes(activeTab.value)) {
+    const fallback = resolveAllowedHostsTab(route.query.tab);
+    activeTab.value = fallback;
+    if (typeof route.query.tab === 'string' && route.query.tab !== fallback) {
+      void router.replace({ query: { ...route.query, tab: fallback } });
+    }
+  }
+});
 
 watch(
   () => route.query.enroll,
@@ -389,13 +440,13 @@ const summaryItems = computed<SummaryStripItem[]>(() => {
 });
 
 const tabs = computed(() => [
-  { id: HOSTS_TAB.HOSTS, label: 'Linux & Agent Nodes', count: hosts.value.length },
-  { id: HOSTS_TAB.CLUSTERS, label: 'Kubernetes & Swarm Clusters', count: clusters.value.length },
-  { id: HOSTS_TAB.DRIFT, label: 'Baseline Drift' },
-  { id: HOSTS_TAB.PG_HA, label: 'PG HA', count: pgHaClusters.value.length },
-  { id: HOSTS_TAB.DOCTOR, label: 'Cluster Doctor' },
-  { id: HOSTS_TAB.FILES, label: 'Files' },
-  { id: HOSTS_TAB.SYSOPS, label: 'System Ops' },
+  ...(canReadHosts.value ? [{ id: HOSTS_TAB.HOSTS, label: 'Linux & Agent Nodes', count: hosts.value.length }] : []),
+  ...(canReadClusters.value ? [{ id: HOSTS_TAB.CLUSTERS, label: 'Kubernetes & Swarm Clusters', count: clusters.value.length }] : []),
+  ...(canReadHosts.value ? [{ id: HOSTS_TAB.DRIFT, label: 'Baseline Drift' }] : []),
+  ...(canReadPgHa.value ? [{ id: HOSTS_TAB.PG_HA, label: 'PG HA', count: pgHaClusters.value.length }] : []),
+  ...(canReadDoctor.value ? [{ id: HOSTS_TAB.DOCTOR, label: 'Cluster Doctor' }] : []),
+  ...(canReadFiles.value ? [{ id: HOSTS_TAB.FILES, label: 'Files' }] : []),
+  ...(canReadSysOps.value ? [{ id: HOSTS_TAB.SYSOPS, label: 'System Ops' }] : []),
 ]);
 
 const hostNamesById = computed(() => {
@@ -455,6 +506,12 @@ async function loadInventory(): Promise<void> {
 }
 
 async function loadPgHaClusters(): Promise<void> {
+  if (!canReadPgHa.value) {
+    pgHaClusters.value = [];
+    pgHaLoading.value = false;
+    pgHaError.value = null;
+    return;
+  }
   pgHaController?.abort();
   const reqController = new AbortController();
   pgHaController = reqController;
@@ -813,7 +870,7 @@ onUnmounted(() => {
       </div>
 
       <ClustersInventoryTable
-        v-else
+        v-else-if="activeTab === HOSTS_TAB.CLUSTERS && canReadClusters"
         :rows="filteredClusters"
         :host-names-by-id="hostNamesById"
         :loading="initialLoading"
@@ -830,7 +887,7 @@ onUnmounted(() => {
     </template>
 
     <HostFileManagerPanel
-      v-else-if="activeTab === HOSTS_TAB.FILES"
+      v-else-if="activeTab === HOSTS_TAB.FILES && canReadFiles"
       ref="filesTabRef"
       :hosts="hosts"
       :is-admin="auth.isAdmin"
@@ -839,7 +896,7 @@ onUnmounted(() => {
     />
 
     <HostSysOpsPanel
-      v-else-if="activeTab === HOSTS_TAB.SYSOPS"
+      v-else-if="activeTab === HOSTS_TAB.SYSOPS && canReadSysOps"
       ref="sysopsTabRef"
       :hosts="hosts"
       :is-admin="auth.isAdmin"
@@ -848,7 +905,7 @@ onUnmounted(() => {
     />
 
     <ConfigDriftTab
-      v-else-if="activeTab === HOSTS_TAB.DRIFT"
+      v-else-if="activeTab === HOSTS_TAB.DRIFT && canReadHosts"
       ref="driftTabRef"
       :hosts="hosts"
       :clusters="clusters"
@@ -859,7 +916,7 @@ onUnmounted(() => {
     />
 
     <PgHaTab
-      v-else-if="activeTab === HOSTS_TAB.PG_HA"
+      v-else-if="activeTab === HOSTS_TAB.PG_HA && canReadPgHa"
       :clusters="pgHaClusters"
       :hosts="hosts"
       :loading="pgHaLoading"
@@ -876,7 +933,7 @@ onUnmounted(() => {
     />
 
     <ClusterDoctorTab
-      v-else
+      v-else-if="activeTab === HOSTS_TAB.DOCTOR && canReadDoctor"
       ref="doctorTabRef"
       :hosts="hosts"
       :clusters="clusters"
@@ -941,5 +998,11 @@ onUnmounted(() => {
 .hosts-faceted-main { min-width: 0; }
 @media (max-width: 1023.98px) {
   .hosts-faceted-layout { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+}
+@media (max-width: 767.98px) {
+  :deep(.filter-toolbar .segmented-btn) {
+    min-height: 44px;
+    height: auto;
+  }
 }
 </style>

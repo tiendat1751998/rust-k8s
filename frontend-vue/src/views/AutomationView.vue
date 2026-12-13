@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
-import { useRoute } from 'vue-router';
+import { useRoute, useRouter } from 'vue-router';
 import {
   deletePlaybook,
   listPlaybooks,
@@ -56,15 +56,16 @@ const AUTOMATION_TAB_MAP: Record<string, AutomationTab> = {
   schedules: AUTOMATION_TAB.SCHEDULES,
 };
 
-function normalizeAutomationTab(raw: unknown): AutomationTab {
-  return typeof raw === 'string' && raw in AUTOMATION_TAB_MAP
-    ? AUTOMATION_TAB_MAP[raw]
-    : AUTOMATION_TAB.PLAYBOOKS;
-}
-
 const route = useRoute();
+const router = useRouter();
 const auth = useAuthStore();
 
+const canReadAutomation = computed<boolean>(() => auth.can(CAPABILITY.AUTOMATION_READ));
+const canViewGitOps = computed<boolean>(
+  () => auth.can(CAPABILITY.GITHUB_MANAGE) || !auth.isCustomPolicyOnly,
+);
+const canViewScripts = computed<boolean>(() => auth.can(CAPABILITY.SCRIPTS_RUN));
+const canViewDeploy = computed<boolean>(() => auth.can(CAPABILITY.DEPLOY_READ));
 const canViewSchedules = computed<boolean>(() =>
   auth.canAny([
     CAPABILITY.AUTOMATION_READ,
@@ -73,13 +74,40 @@ const canViewSchedules = computed<boolean>(() =>
     CAPABILITY.SYSOPS_READ,
   ]),
 );
+const canReadHosts = computed<boolean>(() => auth.can(CAPABILITY.HOSTS_READ));
+const canReadBackups = computed<boolean>(() => auth.can(CAPABILITY.BACKUPS_READ));
+const canReadAudit = computed<boolean>(() => auth.can(CAPABILITY.AUDIT_READ));
+
+const allowedTabIds = computed<AutomationTab[]>(() => {
+  const list: AutomationTab[] = [];
+  if (canReadAutomation.value) {
+    list.push(AUTOMATION_TAB.PLAYBOOKS, AUTOMATION_TAB.HISTORY);
+  }
+  if (canViewGitOps.value) {
+    list.push(AUTOMATION_TAB.GITOPS);
+  }
+  if (canViewScripts.value) {
+    list.push(AUTOMATION_TAB.SCRIPTS);
+  }
+  if (canViewDeploy.value) {
+    list.push(AUTOMATION_TAB.DEPLOY);
+  }
+  if (canViewSchedules.value) {
+    list.push(AUTOMATION_TAB.SCHEDULES);
+  }
+  return list;
+});
+const allowedTabKey = computed(() => allowedTabIds.value.join(','));
 
 function resolveAllowedTab(raw: unknown): AutomationTab {
-  const tab = normalizeAutomationTab(raw);
-  if (tab === AUTOMATION_TAB.SCHEDULES && !canViewSchedules.value) {
-    return AUTOMATION_TAB.PLAYBOOKS;
+  const allowed = allowedTabIds.value;
+  if (typeof raw === 'string' && raw in AUTOMATION_TAB_MAP) {
+    const normalized = AUTOMATION_TAB_MAP[raw];
+    if (allowed.includes(normalized)) {
+      return normalized;
+    }
   }
-  return tab;
+  return allowed[0] ?? AUTOMATION_TAB.PLAYBOOKS;
 }
 
 const activeTab = ref<AutomationTab>(resolveAllowedTab(route.query.tab));
@@ -105,13 +133,25 @@ const outputEntry = ref<ExecutionHistoryEntry | null>(null);
 let controller: AbortController | null = null;
 const EXEC_ACTIONS = new Set(['automation.playbook.executed', 'automation.playbook.failed', 'automation.skipped_unapproved']);
 
-watch(() => route.query.tab, (q) => {
-  activeTab.value = resolveAllowedTab(q);
-});
+watch(
+  () => route.query.tab,
+  (q) => {
+    const resolved = resolveAllowedTab(q);
+    activeTab.value = resolved;
+    if (allowedTabIds.value.length > 0 && typeof q === 'string' && q !== resolved) {
+      void router.replace({ query: { ...route.query, tab: resolved } });
+    }
+  },
+  { immediate: true },
+);
 
-watch(canViewSchedules, (ok) => {
-  if (!ok && activeTab.value === AUTOMATION_TAB.SCHEDULES) {
-    activeTab.value = AUTOMATION_TAB.PLAYBOOKS;
+watch(allowedTabKey, () => {
+  if (allowedTabIds.value.length > 0 && !allowedTabIds.value.includes(activeTab.value)) {
+    const fallback = resolveAllowedTab(route.query.tab);
+    activeTab.value = fallback;
+    if (typeof route.query.tab === 'string' && route.query.tab !== fallback) {
+      void router.replace({ query: { ...route.query, tab: fallback } });
+    }
   }
 });
 
@@ -225,16 +265,21 @@ const summaryItems = computed<SummaryStripItem[]>(() => {
 });
 
 const tabs = computed(() => [
-  { id: AUTOMATION_TAB.PLAYBOOKS, label: 'Playbooks', count: playbooks.value.length },
-  { id: AUTOMATION_TAB.HISTORY, label: 'Execution History' },
-  { id: AUTOMATION_TAB.GITOPS, label: 'GitOps Webhooks' },
-  { id: AUTOMATION_TAB.SCRIPTS, label: 'Script Runner' },
-  { id: AUTOMATION_TAB.DEPLOY, label: 'Git Deploy Apps' },
+  ...(canReadAutomation.value
+    ? [
+        { id: AUTOMATION_TAB.PLAYBOOKS, label: 'Playbooks', count: playbooks.value.length },
+        { id: AUTOMATION_TAB.HISTORY, label: 'Execution History' },
+      ]
+    : []),
+  ...(canViewGitOps.value ? [{ id: AUTOMATION_TAB.GITOPS, label: 'GitOps Webhooks' }] : []),
+  ...(canViewScripts.value ? [{ id: AUTOMATION_TAB.SCRIPTS, label: 'Script Runner' }] : []),
+  ...(canViewDeploy.value ? [{ id: AUTOMATION_TAB.DEPLOY, label: 'Git Deploy Apps' }] : []),
   ...(canViewSchedules.value ? [{ id: AUTOMATION_TAB.SCHEDULES, label: 'Schedule Matrix' }] : []),
 ]);
 
 const isStandaloneTab = computed(
   () =>
+    !canReadAutomation.value ||
     activeTab.value === AUTOMATION_TAB.GITOPS ||
     activeTab.value === AUTOMATION_TAB.SCRIPTS ||
     activeTab.value === AUTOMATION_TAB.DEPLOY ||
@@ -242,15 +287,15 @@ const isStandaloneTab = computed(
 );
 
 function handleRefresh(): void {
-  if (activeTab.value === AUTOMATION_TAB.GITOPS) {
+  if (activeTab.value === AUTOMATION_TAB.GITOPS && canViewGitOps.value) {
     void gitopsRef.value?.loadWebhooks();
     return;
   }
-  if (activeTab.value === AUTOMATION_TAB.SCRIPTS) {
+  if (activeTab.value === AUTOMATION_TAB.SCRIPTS && canViewScripts.value) {
     void scriptsRef.value?.refreshAll();
     return;
   }
-  if (activeTab.value === AUTOMATION_TAB.DEPLOY) {
+  if (activeTab.value === AUTOMATION_TAB.DEPLOY && canViewDeploy.value) {
     void deployRef.value?.refreshAll();
     return;
   }
@@ -258,7 +303,9 @@ function handleRefresh(): void {
     void schedulesRef.value?.refresh();
     return;
   }
-  void loadAll();
+  if (canReadAutomation.value) {
+    void loadAll();
+  }
 }
 
 function commandTargetSummary(pb: PlaybookDto): string {
@@ -286,19 +333,40 @@ const TRIGGER_FILTER_OPTIONS: { value: 'all' | PlaybookTriggerKind; label: strin
 async function loadAll(): Promise<void> {
   controller?.abort();
   controller = new AbortController();
+  const readPlaybooks = canReadAutomation.value;
+  const readHosts = canReadHosts.value;
+  const readBackups = canReadBackups.value;
+  const readAudit = canReadAutomation.value && canReadAudit.value;
+  if (!readPlaybooks && !readHosts && !readBackups && !readAudit) {
+    playbooks.value = [];
+    hosts.value = [];
+    policies.value = [];
+    auditEvents.value = [];
+    loading.value = false;
+    errorMessage.value = null;
+    return;
+  }
   loading.value = true;
   errorMessage.value = null;
   try {
     const [pbRes, hostRes, polRes, audRes] = await Promise.all([
-      listPlaybooks({ limit: 100 }, controller.signal),
-      listHosts({ limit: 100 }, controller.signal).catch(() => null),
-      listBackupPolicies({ limit: 100 }, controller.signal).catch(() => null),
-      auth.isAdmin ? listAuditEvents({ action: 'automation.*', limit: 100 }, controller.signal).catch(() => null) : Promise.resolve(null),
+      readPlaybooks
+        ? listPlaybooks({ limit: 100 }, controller.signal)
+        : Promise.resolve({ data: [] as PlaybookDto[] }),
+      readHosts
+        ? listHosts({ limit: 100 }, controller.signal).catch(() => null)
+        : Promise.resolve(null),
+      readBackups
+        ? listBackupPolicies({ limit: 100 }, controller.signal).catch(() => null)
+        : Promise.resolve(null),
+      readAudit
+        ? listAuditEvents({ action: 'automation.*', limit: 100 }, controller.signal).catch(() => null)
+        : Promise.resolve(null),
     ]);
     playbooks.value = Array.isArray(pbRes.data) ? pbRes.data : [];
-    if (hostRes?.data) hosts.value = hostRes.data;
-    if (polRes?.data) policies.value = polRes.data;
-    if (audRes?.data) auditEvents.value = audRes.data;
+    hosts.value = hostRes?.data ?? [];
+    policies.value = polRes?.data ?? [];
+    auditEvents.value = audRes?.data ?? [];
   } catch (err) {
     if (isAbortError(err)) return;
     errorMessage.value = err instanceof Error ? err.message : 'Failed to load automation playbooks.';
@@ -415,7 +483,7 @@ onUnmounted(() => controller?.abort());
       </template>
     </FilterToolbar>
 
-    <OperationalTable v-if="activeTab === AUTOMATION_TAB.PLAYBOOKS" :columns="playbookColumns" :rows="(filteredPlaybooks as unknown as Record<string, unknown>[])" :loading="loading" :error="errorMessage" @retry="loadAll">
+    <OperationalTable v-if="activeTab === AUTOMATION_TAB.PLAYBOOKS && canReadAutomation" :columns="playbookColumns" :rows="(filteredPlaybooks as unknown as Record<string, unknown>[])" :loading="loading" :error="errorMessage" @retry="loadAll">
       <template #empty>
         <EmptyState
           icon="zap"
@@ -465,7 +533,7 @@ onUnmounted(() => controller?.abort());
     </OperationalTable>
 
     <ScriptRunnerPanel
-      v-else-if="activeTab === AUTOMATION_TAB.SCRIPTS"
+      v-else-if="activeTab === AUTOMATION_TAB.SCRIPTS && canViewScripts"
       ref="scriptsRef"
       :hosts="hosts"
       :is-admin="auth.isAdmin"
@@ -473,7 +541,7 @@ onUnmounted(() => controller?.abort());
     />
 
     <GitOpsWebhooksTab
-      v-else-if="activeTab === AUTOMATION_TAB.GITOPS"
+      v-else-if="activeTab === AUTOMATION_TAB.GITOPS && canViewGitOps"
       ref="gitopsRef"
       :is-admin="auth.isAdmin"
       :is-operator-or-higher="auth.isOperatorOrHigher"
@@ -482,7 +550,7 @@ onUnmounted(() => controller?.abort());
     />
 
     <GitDeployAppsPanel
-      v-else-if="activeTab === AUTOMATION_TAB.DEPLOY"
+      v-else-if="activeTab === AUTOMATION_TAB.DEPLOY && canViewDeploy"
       ref="deployRef"
       :hosts="hosts"
       :is-admin="auth.isAdmin"
@@ -496,7 +564,7 @@ onUnmounted(() => controller?.abort());
       :workspace-id="auth.workspaceId"
     />
 
-    <template v-else>
+    <template v-else-if="activeTab === AUTOMATION_TAB.HISTORY && canReadAutomation">
       <div v-if="!auth.isAdmin" class="card role-note">
         Full historical workspace audit queries require Workspace Admin permissions. Manual executions triggered in this session remain visible below.
       </div>
@@ -521,6 +589,13 @@ onUnmounted(() => controller?.abort());
         </template>
       </OperationalTable>
     </template>
+
+    <EmptyState
+      v-else
+      icon="lock"
+      title="No automation modules available"
+      description="Your current IAM policy does not grant access to playbooks, scripts, webhooks, or Git deploy apps."
+    />
 
     <PlaybookEditorDrawer :open="editorOpen" :playbook="editingPlaybook" :hosts="hosts" :policies="policies" @close="editorOpen = false" @saved="loadAll" />
     <ExecutionOutputDrawer :open="Boolean(outputEntry)" :entry="outputEntry" @close="outputEntry = null" />

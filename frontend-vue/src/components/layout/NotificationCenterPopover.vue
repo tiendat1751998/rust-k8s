@@ -9,6 +9,7 @@ import {
   rejectApproval,
   type ChangeRequestDto,
 } from '@/api/approvals';
+import { CAPABILITY, canRequestApprovals } from '@/api/iam';
 import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
 import { formatRelativeTime, isAbortError } from '@/utils/format';
@@ -30,13 +31,24 @@ const decidingApprovalIds = ref<Set<string>>(new Set());
 const triggerRef = ref<HTMLButtonElement | null>(null);
 let activeController: AbortController | null = null;
 
+const canReadAlerts = computed<boolean>(() => auth.can(CAPABILITY.ALERTS_READ));
+const canAckAlerts = computed<boolean>(() => auth.can(CAPABILITY.ALERTS_WRITE));
+const canViewApprovals = computed<boolean>(() =>
+  canRequestApprovals(auth.effectivePermissions),
+);
+
 const badgeCount = computed(() => {
-  if (!hasLoaded.value) return app.alertCount;
-  return incidents.value.length + (auth.isOperatorOrHigher ? approvals.value.length : 0);
+  if (!hasLoaded.value) return canReadAlerts.value ? app.alertCount : 0;
+  return (
+    (canReadAlerts.value ? incidents.value.length : 0) +
+    (canViewApprovals.value ? approvals.value.length : 0)
+  );
 });
 
 const hasItems = computed(
-  () => incidents.value.length > 0 || (auth.isOperatorOrHigher && approvals.value.length > 0),
+  () =>
+    (canReadAlerts.value && incidents.value.length > 0) ||
+    (canViewApprovals.value && approvals.value.length > 0),
 );
 
 function abortInFlight(): void {
@@ -54,6 +66,16 @@ async function refreshNotifications(force = false): Promise<void> {
     return;
   }
 
+  if (!canReadAlerts.value && !canViewApprovals.value) {
+    abortInFlight();
+    incidents.value = [];
+    approvals.value = [];
+    hasLoaded.value = true;
+    loading.value = false;
+    fetchError.value = null;
+    return;
+  }
+
   abortInFlight();
   const controller = new AbortController();
   activeController = controller;
@@ -61,13 +83,16 @@ async function refreshNotifications(force = false): Promise<void> {
   fetchError.value = null;
 
   try {
-    const canViewApprovals = auth.isOperatorOrHigher;
+    const readAlerts = canReadAlerts.value;
+    const viewApprovals = canViewApprovals.value;
     const [openList, aprRes] = await Promise.all([
-      app.refreshOpenIncidents({ force, signal: controller.signal }).catch((err) => {
-        if (!isAbortError(err)) throw err;
-        return null;
-      }),
-      canViewApprovals
+      readAlerts
+        ? app.refreshOpenIncidents({ force, signal: controller.signal }).catch((err) => {
+            if (!isAbortError(err)) throw err;
+            return null;
+          })
+        : Promise.resolve(null),
+      viewApprovals
         ? listApprovals({ status: APPROVAL_STATUS.PENDING, limit: 10 }, controller.signal).catch((err) => {
             if (!isAbortError(err)) throw err;
             return null;
@@ -77,14 +102,16 @@ async function refreshNotifications(force = false): Promise<void> {
 
     if (controller.signal.aborted) return;
 
-    if (openList) {
+    if (readAlerts && openList) {
       incidents.value = openList.slice(0, 10);
       hasLoaded.value = true;
+    } else if (!readAlerts) {
+      incidents.value = [];
     }
-    if (canViewApprovals && aprRes && Array.isArray(aprRes.data)) {
+    if (viewApprovals && aprRes && Array.isArray(aprRes.data)) {
       approvals.value = aprRes.data.filter((item) => item.status === APPROVAL_STATUS.PENDING);
       hasLoaded.value = true;
-    } else if (!canViewApprovals) {
+    } else if (!viewApprovals) {
       approvals.value = [];
     }
   } catch (err) {
@@ -103,7 +130,7 @@ async function refreshNotifications(force = false): Promise<void> {
 }
 
 async function handleAck(incidentId: string): Promise<void> {
-  if (!auth.isOperatorOrHigher || ackingIds.value.has(incidentId)) return;
+  if (!canAckAlerts.value || ackingIds.value.has(incidentId)) return;
   const nextBusy = new Set(ackingIds.value);
   nextBusy.add(incidentId);
   ackingIds.value = nextBusy;
@@ -210,17 +237,20 @@ watch(
 );
 
 watch(
-  [() => auth.isAuthenticated, () => auth.workspaceId, () => auth.isOperatorOrHigher],
-  ([isAuth, wsId]) => {
+  [() => auth.isAuthenticated, () => auth.workspaceId, canReadAlerts, canViewApprovals],
+  ([isAuth, wsId, readsAlerts, viewsApprovals]) => {
     incidents.value = [];
     approvals.value = [];
     hasLoaded.value = false;
     fetchError.value = null;
     actionError.value = null;
-    if (isAuth && wsId.trim()) {
+    if (isAuth && wsId.trim() && (readsAlerts || viewsApprovals)) {
       void refreshNotifications(false);
     } else {
       abortInFlight();
+      if (isAuth && wsId.trim()) {
+        hasLoaded.value = true;
+      }
     }
   },
   { immediate: true },
@@ -285,7 +315,7 @@ onUnmounted(() => {
               type="button"
               class="btn btn-ghost btn-xs icon-btn"
               aria-label="Refresh notifications"
-              :disabled="loading"
+              :disabled="loading || (!canReadAlerts && !canViewApprovals)"
               @click="refreshNotifications(true)"
             >
               <span v-if="loading" class="spinner" aria-hidden="true" />
@@ -362,7 +392,7 @@ onUnmounted(() => {
                   </div>
                 </div>
                 <button
-                  v-if="auth.isOperatorOrHigher"
+                  v-if="canAckAlerts"
                   type="button"
                   class="btn btn-secondary btn-xs"
                   :data-testid="`notif-ack-${inc.id}`"
@@ -375,7 +405,7 @@ onUnmounted(() => {
             </ul>
           </div>
 
-          <div v-if="auth.isOperatorOrHigher && approvals.length > 0" class="flex flex-col gap-2">
+          <div v-if="canViewApprovals && approvals.length > 0" class="flex flex-col gap-2">
             <div
               class="font-mono text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]"
             >
@@ -432,10 +462,11 @@ onUnmounted(() => {
         </div>
 
         <footer
+          v-if="canViewApprovals || canReadAlerts"
           class="flex items-center justify-between gap-2 border-t border-[var(--color-border-subtle)] bg-[var(--surface-2)] px-4 py-2"
         >
           <button
-            v-if="auth.isOperatorOrHigher"
+            v-if="canViewApprovals"
             type="button"
             class="btn btn-ghost btn-xs"
             data-testid="open-approvals-inbox-btn"
@@ -445,6 +476,7 @@ onUnmounted(() => {
             <span>Open Approvals Inbox</span>
           </button>
           <router-link
+            v-if="canReadAlerts"
             to="/alerts"
             class="ml-auto inline-flex items-center gap-2 text-xs font-semibold text-[var(--color-primary)] hover:underline"
             @click="closePopover(false)"

@@ -837,22 +837,22 @@ describe('Stage 8 M8.1B — Granular IAM Contracts, 4 Personas, UI & useSwrQuery
   });
 
   it('Class 1 & 2: filters AppSidebar & MobileBottomBar adaptively and enforces non-looping router guards for custom_policy_only users', async () => {
-    // User A holds deploy:read + logs:read -> sees /workloads, /github (Deploy Traceability only), and /logs in sidebar
+    // User A holds deploy:read + logs:read -> sees /logs and /automation in sidebar (NOT /workloads or /github)
     seedSession({ id: USER_A_ID, role: 'operator', permissions: makePersonaUserA() });
     const routerA = createAppRouter(createMemoryHistory());
     await routerA.push('/hosts');
     await routerA.isReady();
-    expect(routerA.currentRoute.value.path).toBe('/workloads');
+    expect(routerA.currentRoute.value.path).toBe('/logs');
 
     const sidebarA = mount(AppSidebar, { global: { plugins: [routerA, ui] } });
     const hrefsA = sidebarA.findAll('.sidebar-link').map((el) => el.attributes('href'));
-    expect(hrefsA).toEqual(['/workloads', '/github', '/logs']);
-    expect(sidebarA.findAll('.sidebar-group')).toHaveLength(1);
+    expect(hrefsA).toEqual(['/logs', '/automation']);
+    expect(sidebarA.findAll('.sidebar-group')).toHaveLength(2);
     sidebarA.unmount();
 
     const mobileA = mount(MobileBottomBar, { global: { plugins: [routerA, ui] } });
     const mobileHrefsA = mobileA.findAll('a.mobile-bottom-link').map((el) => el.attributes('href'));
-    expect(mobileHrefsA).toEqual(['/workloads']);
+    expect(mobileHrefsA).toEqual([]);
     mobileA.unmount();
 
     // User B sees ONLY /backups and redirects cleanly from / and /settings -> /backups

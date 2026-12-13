@@ -19,6 +19,7 @@ import {
   type DeployBuildKind,
 } from '@/api/deployApps';
 import { listClusters, type ClusterSummaryDto, type HostSummaryDto } from '@/api/hosts';
+import { CAPABILITY, RESOURCE_KIND, type PermissionTarget } from '@/api/iam';
 import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
@@ -41,6 +42,30 @@ const props = defineProps<{
 
 const auth = useAuthStore();
 const appStore = useAppStore();
+
+const canReadClusters = computed<boolean>(() => auth.can(CAPABILITY.K8S_READ));
+const canCreateDeployApp = computed<boolean>(() => auth.can(CAPABILITY.DEPLOY_WRITE));
+
+function deployAppTarget(app: DeployAppDto): PermissionTarget {
+  return {
+    resourceKind: RESOURCE_KIND.DEPLOY_APP,
+    resourceId: app.id,
+    nodeId: app.node_id ?? null,
+    clusterId: app.cluster_id ?? null,
+  };
+}
+
+function canWriteDeployApp(app: DeployAppDto): boolean {
+  return auth.can(CAPABILITY.DEPLOY_WRITE, deployAppTarget(app));
+}
+
+function canDeleteDeployApp(app: DeployAppDto): boolean {
+  return props.isAdmin && canWriteDeployApp(app);
+}
+
+function canTriggerDeployApp(app: DeployAppDto): boolean {
+  return auth.can(CAPABILITY.DEPLOY_TRIGGER, deployAppTarget(app));
+}
 
 const apps = ref<DeployAppDto[]>([]);
 const clusters = ref<ClusterSummaryDto[]>([]);
@@ -164,7 +189,9 @@ async function refreshAll(): Promise<void> {
   try {
     const [appRes, clRes] = await Promise.all([
       listDeployApps({ limit: 100 }, ctrl.signal),
-      listClusters(100, ctrl.signal).catch(() => null),
+      canReadClusters.value
+        ? listClusters(100, ctrl.signal).catch(() => null)
+        : Promise.resolve(null),
     ]);
     if (myEpoch !== loadEpoch || ctrl.signal.aborted || props.workspaceId !== reqWs) return;
     apps.value = Array.isArray(appRes.data) ? appRes.data : [];
@@ -205,7 +232,7 @@ function handleDrawerUpdated(updated: DeployAppDto): void {
 }
 
 async function handleQuickDeploy(app: DeployAppDto): Promise<void> {
-  if (busyId.value) return;
+  if (!canTriggerDeployApp(app) || busyId.value) return;
   if (isPrivilegedDeployConfig(app) || app.require_approval) {
     detailApp.value = app;
     return;
@@ -234,7 +261,7 @@ async function handleQuickDeploy(app: DeployAppDto): Promise<void> {
 }
 
 function openDeleteAppConfirm(app: DeployAppDto): void {
-  if (!props.isAdmin || busyId.value) return;
+  if (!canDeleteDeployApp(app) || busyId.value) return;
   deleteTarget.value = app;
   deleteApprovalId.value = '';
   deleteTeardownRuntime.value = false;
@@ -250,7 +277,7 @@ function closeDeleteAppConfirm(): void {
 }
 
 async function handleDeleteApp(app: DeployAppDto): Promise<void> {
-  if (!props.isAdmin || busyId.value) return;
+  if (!canDeleteDeployApp(app) || busyId.value) return;
   if (deleteTarget.value?.id !== app.id) {
     openDeleteAppConfirm(app);
     return;
@@ -430,7 +457,7 @@ defineExpose({ refreshAll });
           </button>
         </div>
         <button
-          v-if="isOperatorOrHigher"
+          v-if="canCreateDeployApp"
           type="button"
           class="btn btn-primary btn-sm"
           data-testid="new-deploy-app-btn"
@@ -454,7 +481,7 @@ defineExpose({ refreshAll });
           title="No Git Deploy applications yet"
           description="Connect an HTTPS Git repository to build and deploy Dockerfiles, Compose stacks, or K8s manifests."
         >
-          <template v-if="isOperatorOrHigher" #actions>
+          <template v-if="canCreateDeployApp" #actions>
             <button type="button" class="btn btn-primary btn-sm" @click="editingApp = null; modalOpen = true">
               + New Deploy App
             </button>
@@ -499,16 +526,16 @@ defineExpose({ refreshAll });
       </template>
       <template #cell-actions="{ row }">
         <div class="row-actions">
-          <button v-if="isOperatorOrHigher" type="button" class="btn btn-primary btn-xs" :disabled="busyId === asApp(row).id" @click="handleQuickDeploy(asApp(row))">
+          <button v-if="canTriggerDeployApp(asApp(row))" type="button" class="btn btn-primary btn-xs" :disabled="busyId === asApp(row).id" @click="handleQuickDeploy(asApp(row))">
             Deploy
           </button>
           <button type="button" class="btn btn-secondary btn-xs" :data-testid="`inspect-deploy-app-${asApp(row).id}`" @click="detailApp = asApp(row)">
             Inspect / Logs
           </button>
-          <button v-if="isOperatorOrHigher" type="button" class="btn btn-secondary btn-xs" @click="editingApp = asApp(row); modalOpen = true">
+          <button v-if="canWriteDeployApp(asApp(row))" type="button" class="btn btn-secondary btn-xs" @click="editingApp = asApp(row); modalOpen = true">
             Edit
           </button>
-          <button v-if="isAdmin" type="button" class="btn btn-danger btn-xs" :data-testid="`delete-deploy-app-${asApp(row).id}`" :disabled="busyId === asApp(row).id" @click="handleDeleteApp(asApp(row))">
+          <button v-if="canDeleteDeployApp(asApp(row))" type="button" class="btn btn-danger btn-xs" :data-testid="`delete-deploy-app-${asApp(row).id}`" :disabled="busyId === asApp(row).id" @click="handleDeleteApp(asApp(row))">
             Delete
           </button>
         </div>

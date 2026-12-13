@@ -929,6 +929,7 @@ describe('Stage 8 M8.4 — Datadog Dashboards, Nginx Traffic Center, Schedule Ma
   it('5. FleetScheduleMatrixTab filters by visible_kinds & search, renders AutomationView Schedule Matrix tab gated on 4 capabilities, and aborts on unmount', async () => {
     const matrixCalls: AbortSignal[] = [];
     const playbookCalls: string[] = [];
+    const deployAppCalls: string[] = [];
     let holdMatrixForever = false;
 
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
@@ -953,6 +954,10 @@ describe('Stage 8 M8.4 — Datadog Dashboards, Nginx Traffic Center, Schedule Ma
       if (url.includes('/api/v1/automation/playbooks')) {
         playbookCalls.push(url);
         return jsonRes({ data: [], meta: { request_id: 'r-pb' } });
+      }
+      if (url.includes('/api/v1/deploy/apps')) {
+        deployAppCalls.push(url);
+        return jsonRes({ data: [], meta: { request_id: 'r-dep' } });
       }
       return jsonRes({ data: [], meta: { request_id: 'r-x' } });
     });
@@ -1015,12 +1020,13 @@ describe('Stage 8 M8.4 — Datadog Dashboards, Nginx Traffic Center, Schedule Ma
     expect(pendingMatrixSignal?.aborted).toBe(true);
     holdMatrixForever = false;
 
-    // Adversarial RBAC: direct navigation to /automation?tab=schedules for restricted user falls back to Playbooks & Refresh works
+    // Adversarial RBAC: direct navigation to /automation?tab=schedules for deploy:read-only user hides Schedule Matrix,
+    // falls back to first permitted tab (Git Deploy Apps) with zero /playbooks calls, and Refresh refreshes Git Deploy Apps
     seedSession({
       role: 'viewer',
       permissions: {
         workspace_id: WS_ID,
-        user_id: 'u-logs-only',
+        user_id: 'u-deploy-only',
         base_role: 'viewer',
         is_superadmin: false,
         custom_policy_only: true,
@@ -1028,15 +1034,16 @@ describe('Stage 8 M8.4 — Datadog Dashboards, Nginx Traffic Center, Schedule Ma
         grants: [
           {
             effect: GRANT_EFFECT.ALLOW,
-            capability: CAPABILITY.LOGS_READ,
+            capability: CAPABILITY.DEPLOY_READ,
             resource_kind: RESOURCE_KIND.WILDCARD,
             resource_id: null,
           },
         ],
-        effective_capabilities: [CAPABILITY.LOGS_READ],
+        effective_capabilities: [CAPABILITY.DEPLOY_READ],
       },
     });
     playbookCalls.length = 0;
+    deployAppCalls.length = 0;
     await router.push('/automation?tab=schedules');
     await router.isReady();
     const restrictedWrap = mount(AutomationView, {
@@ -1044,16 +1051,18 @@ describe('Stage 8 M8.4 — Datadog Dashboards, Nginx Traffic Center, Schedule Ma
     });
     await flushPromises();
     const restrictedTabs = restrictedWrap.findAll('[role="tab"]');
-    expect(restrictedTabs.map((t) => t.text())).not.toContain('Schedule Matrix');
+    expect(restrictedTabs.map((t) => t.text().trim())).toEqual(['Git Deploy Apps']);
     expect(restrictedWrap.findComponent(FleetScheduleMatrixTab).exists()).toBe(false);
     expect(restrictedTabs[0]?.attributes('aria-selected')).toBe('true');
-    const callsBeforeRefresh = playbookCalls.length;
+    expect(playbookCalls).toHaveLength(0);
+    const callsBeforeRefresh = deployAppCalls.length;
     const restrictedRefreshBtn = restrictedWrap
       .findAll('button')
       .find((b) => b.text().trim() === 'Refresh')!;
     await restrictedRefreshBtn.trigger('click');
     await flushPromises();
-    expect(playbookCalls.length).toBeGreaterThan(callsBeforeRefresh);
+    expect(deployAppCalls.length).toBeGreaterThan(callsBeforeRefresh);
+    expect(playbookCalls).toHaveLength(0);
     restrictedWrap.unmount();
   });
 

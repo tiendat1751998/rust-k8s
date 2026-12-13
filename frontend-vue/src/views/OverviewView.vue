@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
 import { listAlertRules } from '@/api/alerts';
 import { listBackupPolicies } from '@/api/backups';
+import { CAPABILITY } from '@/api/iam';
 import { isDashboardTimeRange } from '@/api/observabilityDash';
 import { getWorkspaceSettings } from '@/api/settings';
 import {
@@ -121,19 +122,42 @@ const overviewQuery = useSwrQuery<OverviewBundle>(
   async (signal) => {
     const forceIncidents = forceIncidentsNext;
     forceIncidentsNext = false;
+    const canReadHosts = auth.can(CAPABILITY.HOSTS_READ);
+    const canReadWorkloads = auth.canAny([CAPABILITY.DOCKER_READ, CAPABILITY.K8S_READ]);
+    const canReadAlerts = auth.can(CAPABILITY.ALERTS_READ);
+    const canReadBackups = auth.can(CAPABILITY.BACKUPS_READ);
+    const canReadSettings = auth.can(CAPABILITY.SETTINGS_MANAGE);
     const [ovRes, wlRes, openIncidentsList, prom, rulesRes, policiesRes, settingsRes] =
       await Promise.all([
-        fetchOverviewMetrics(signal),
-        listWorkloads({ limit: 100 }, signal).catch(() => null),
-        app.refreshOpenIncidents({ force: forceIncidents, signal }).catch(() => []),
+        canReadHosts
+          ? fetchOverviewMetrics(signal)
+          : Promise.resolve({
+              data: {
+                total_nodes: 0,
+                online_nodes: 0,
+                degraded_nodes: 0,
+                offline_nodes: 0,
+                avg_cpu_pct: null,
+                total_mem_used_bytes: 0,
+                total_mem_total_bytes: 0,
+                checked_at: new Date().toISOString(),
+                nodes: [],
+              } as OverviewMetricsResponse,
+            }),
+        canReadWorkloads
+          ? listWorkloads({ limit: 100 }, signal).catch(() => null)
+          : Promise.resolve(null),
+        canReadAlerts
+          ? app.refreshOpenIncidents({ force: forceIncidents, signal }).catch(() => [])
+          : Promise.resolve([]),
         fetchReadinessSnapshot(signal),
-        auth.isOperatorOrHigher
+        auth.isOperatorOrHigher && canReadAlerts
           ? listAlertRules({ limit: 1 }, signal).catch(() => null)
           : Promise.resolve(null),
-        auth.isOperatorOrHigher
+        auth.isOperatorOrHigher && canReadBackups
           ? listBackupPolicies({ limit: 1 }, signal).catch(() => null)
           : Promise.resolve(null),
-        auth.isAdmin
+        auth.isAdmin && canReadSettings
           ? getWorkspaceSettings(signal).catch(() => null)
           : Promise.resolve(null),
       ]);
@@ -509,7 +533,7 @@ watch(
     <CompactSummaryStrip :items="summaryItems" />
 
     <OnboardingChecklistCard
-      v-if="auth.isOperatorOrHigher"
+      v-if="auth.isOperatorOrHigher && auth.canAny([CAPABILITY.HOSTS_WRITE, CAPABILITY.ALERTS_WRITE, CAPABILITY.BACKUPS_WRITE])"
       :total-nodes="overview?.total_nodes ?? 0"
       :has-alert-rule-or-channel="hasAlertRuleOrChannel"
       :has-backup-policy="hasBackupPolicy"

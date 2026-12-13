@@ -13,6 +13,7 @@ import {
   type DeployAppDto, type DeployEnvVarDto, type DeployReleaseDto, type DeployReleaseLogDto,
   type DeploySlot,
 } from '@/api/deployApps';
+import { CAPABILITY, RESOURCE_KIND, type PermissionTarget } from '@/api/iam';
 import { SSE_STREAM_STATE, useSseStream } from '@/composables/useSseStream';
 import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
@@ -112,14 +113,51 @@ let mutateController: AbortController | null = null;
 let pollInFlight = false;
 let awaitingStepUp = false;
 
+const appTarget = computed<PermissionTarget | undefined>(() =>
+  props.app
+    ? {
+        resourceKind: RESOURCE_KIND.DEPLOY_APP,
+        resourceId: props.app.id,
+        nodeId: props.app.node_id ?? null,
+        clusterId: props.app.cluster_id ?? null,
+      }
+    : undefined,
+);
 const isPrivilegedApp = computed(() => (props.app ? isPrivilegedDeployConfig(props.app) : false));
 const needsTriggerGov = computed(() => Boolean(props.app && (isPrivilegedApp.value || props.app.require_approval)));
 const needsEnvGov = computed(() => Boolean(props.app && (isPrivilegedApp.value || props.app.require_approval)));
 const canTriggerDeploy = computed(() =>
-  Boolean(props.app && (isPrivilegedApp.value ? props.isAdmin : props.isOperatorOrHigher)),
+  Boolean(
+    props.app &&
+      auth.can(CAPABILITY.DEPLOY_TRIGGER, appTarget.value) &&
+      (!isPrivilegedApp.value || props.isAdmin),
+  ),
 );
 const canMutateEnv = computed(() =>
-  Boolean(props.app && (needsEnvGov.value ? props.isAdmin : props.isOperatorOrHigher)),
+  Boolean(
+    props.app &&
+      auth.can(CAPABILITY.DEPLOY_WRITE, appTarget.value) &&
+      (!needsEnvGov.value || props.isAdmin),
+  ),
+);
+const canRotateWebhook = computed(() =>
+  Boolean(props.app && props.isAdmin && auth.can(CAPABILITY.DEPLOY_WRITE, appTarget.value)),
+);
+const canManageRuntimeContainers = computed(() =>
+  Boolean(
+    props.app &&
+      auth.can(
+        CAPABILITY.DOCKER_WRITE,
+        props.app.node_id
+          ? {
+              resourceKind: RESOURCE_KIND.NODE,
+              resourceId: props.app.node_id,
+              nodeId: props.app.node_id,
+              clusterId: props.app.cluster_id ?? null,
+            }
+          : undefined,
+      ),
+  ),
 );
 
 const originUrl = computed(() =>
@@ -554,7 +592,7 @@ async function handleDeployNow(): Promise<void> {
 }
 
 async function executeRollback(release: DeployReleaseDto): Promise<void> {
-  if (!props.app || rollingBackId.value || !canRollbackDeployRelease(props.app, release)) return;
+  if (!props.app || !canTriggerDeploy.value || rollingBackId.value || !canRollbackDeployRelease(props.app, release)) return;
   if (isPrivilegedApp.value && !props.isAdmin) {
     errorMessage.value = 'Workspace Admin role is required to rollback privileged apps.';
     return;
@@ -699,7 +737,7 @@ async function handleDeleteEnvVar(envKey: string): Promise<void> {
 }
 
 async function handleRotateWebhookSecret(): Promise<void> {
-  if (!props.app || rotatingSecret.value || !props.isAdmin) return;
+  if (!props.app || rotatingSecret.value || !canRotateWebhook.value) return;
   if (!auth.canBypassFourEyes && !APPROVAL_UUID_REGEX.test(rotateApprovalId.value.trim())) {
     errorMessage.value = 'Approved 4-Eyes ticket UUID is required to rotate webhook secret.';
     return;
@@ -935,7 +973,7 @@ async function handleRotateWebhookSecret(): Promise<void> {
         v-else-if="activeSubTab === SUBTAB.RUNTIME"
         :app="app"
         :workspace-id="workspaceId"
-        :is-operator-or-higher="isOperatorOrHigher"
+        :is-operator-or-higher="canManageRuntimeContainers"
       />
 
       <!-- SUBTAB 2: ENV VAULT -->
@@ -1064,7 +1102,7 @@ async function handleRotateWebhookSecret(): Promise<void> {
           <code class="font-mono secret-code">{{ rotatedSecretOnce }}</code>
         </div>
 
-        <div v-if="isAdmin" class="card pad-card">
+        <div v-if="canRotateWebhook" class="card pad-card">
           <div class="toolbar-row">
             <div>
               <strong>Rotate Webhook Secret</strong>

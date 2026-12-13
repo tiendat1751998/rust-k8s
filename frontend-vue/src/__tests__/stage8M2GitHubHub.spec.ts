@@ -565,10 +565,7 @@ describe('Stage 8 M8.2B — Dedicated /github Hub, Wire Contracts, RBAC & Tracea
       '/automation',
       '/settings',
     ]);
-    expect(ROUTE_CAPABILITY_MAP['/github']).toEqual([
-      CAPABILITY.GITHUB_MANAGE,
-      CAPABILITY.DEPLOY_READ,
-    ]);
+    expect(ROUTE_CAPABILITY_MAP['/github']).toEqual([CAPABILITY.GITHUB_MANAGE]);
 
     // Verify all 4 offline Git icons render synchronously without fetch
     const fetchSpy = vi.spyOn(globalThis, 'fetch');

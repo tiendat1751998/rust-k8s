@@ -295,7 +295,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <main class="view-container" data-testid="github-hub-view">
+  <div class="view-container" data-testid="github-hub-view">
     <PageHeader
       title="GitHub & GitOps"
       description="Manage Git providers, browse repositories & pull requests, audit HMAC webhooks, and verify commit-to-deploy traceability."
@@ -380,5 +380,5 @@ onUnmounted(() => {
       @close="modalOpen = false"
       @saved="handleProviderSaved"
     />
-  </main>
+  </div>
 </template>

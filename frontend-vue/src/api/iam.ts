@@ -208,8 +208,8 @@ export const ROUTE_CAPABILITY_MAP: Record<string, readonly Capability[]> = {
     CAPABILITY.SYSOPS_READ,
     CAPABILITY.HOST_FILES_READ,
   ],
-  '/workloads': [CAPABILITY.DOCKER_READ, CAPABILITY.K8S_READ, CAPABILITY.DEPLOY_READ],
-  '/github': [CAPABILITY.GITHUB_MANAGE, CAPABILITY.DEPLOY_READ],
+  '/workloads': [CAPABILITY.DOCKER_READ, CAPABILITY.K8S_READ],
+  '/github': [CAPABILITY.GITHUB_MANAGE],
   '/logs': [CAPABILITY.LOGS_READ],
   '/alerts': [CAPABILITY.ALERTS_READ],
   '/backups': [
@@ -218,7 +218,12 @@ export const ROUTE_CAPABILITY_MAP: Record<string, readonly Capability[]> = {
     CAPABILITY.REDIS_READ,
     CAPABILITY.DB_CONNECTIONS_MANAGE,
   ],
-  '/automation': [CAPABILITY.AUTOMATION_READ, CAPABILITY.SCRIPTS_RUN, CAPABILITY.GITHUB_MANAGE],
+  '/automation': [
+    CAPABILITY.AUTOMATION_READ,
+    CAPABILITY.DEPLOY_READ,
+    CAPABILITY.GITHUB_MANAGE,
+    CAPABILITY.SCRIPTS_RUN,
+  ],
   '/settings': [CAPABILITY.SETTINGS_MANAGE, CAPABILITY.IAM_MANAGE, CAPABILITY.AUDIT_READ],
 };
 
@@ -768,6 +773,28 @@ export function evaluateAnyCapability(
 ): boolean {
   if (capabilities.length === 0) return true;
   return capabilities.some((cap) => evaluateCapability(perms, cap, target));
+}
+
+export function canRequestApprovals(perms: EffectivePermissionsDto): boolean {
+  if (
+    perms.is_superadmin ||
+    (perms.base_role === WORKSPACE_ROLE_KIND.ADMIN && !perms.api_key_max_role)
+  ) {
+    return true;
+  }
+  if (perms.api_key_max_role === WORKSPACE_ROLE_KIND.VIEWER) {
+    return false;
+  }
+  if (
+    !perms.custom_policy_only &&
+    (perms.base_role === WORKSPACE_ROLE_KIND.OPERATOR ||
+      perms.base_role === WORKSPACE_ROLE_KIND.ADMIN)
+  ) {
+    return true;
+  }
+  return ALL_CAPABILITIES.some(
+    (cap) => !isReadOnlyCapability(cap) && evaluateCapability(perms, cap),
+  );
 }
 
 export function isValidEffectivePermissionsDto(raw: unknown): raw is EffectivePermissionsDto {

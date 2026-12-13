@@ -3,7 +3,7 @@
 #[cfg(any(test, feature = "test-support"))]
 use std::path::PathBuf;
 
-use common::{AgentCommand, AgentResponse, ErrorCode, TunnelFrame};
+use common::{AgentCommand, TunnelFrame};
 use tokio::sync::mpsc;
 
 use crate::baseline;
@@ -36,6 +36,33 @@ impl AgentDispatcher {
     #[cfg(any(test, feature = "test-support"))]
     pub fn with_certbot_override(mut self, bin: Option<String>, live_dir: Option<PathBuf>) -> Self {
         self.sysops.set_certbot_override(bin, live_dir);
+        self
+    }
+
+    /// Overrides diagnostics root paths, loopback probe test mode, and CLI binaries for isolated tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_diagnostics_overrides(
+        mut self,
+        etc_root: Option<PathBuf>,
+        allow_loopback_net_probe: bool,
+        journalctl_bin: Option<String>,
+        systemctl_bin: Option<String>,
+        sysctl_bin: Option<String>,
+    ) -> Self {
+        if let Some(etc) = etc_root {
+            self.diagnostics.set_etc_root(etc);
+        }
+        self.diagnostics
+            .set_allow_loopback_net_probe(allow_loopback_net_probe);
+        if journalctl_bin.is_some() {
+            self.diagnostics.set_journalctl_override(journalctl_bin);
+        }
+        if systemctl_bin.is_some() {
+            self.diagnostics.set_systemctl_override(systemctl_bin);
+        }
+        if sysctl_bin.is_some() {
+            self.diagnostics.set_sysctl_override(sysctl_bin);
+        }
         self
     }
 
@@ -219,17 +246,14 @@ impl AgentDispatcher {
                 self.sysops.inspect_nginx_traffic(req).await
             }
             AgentCommand::QueryHostNginxLogs(req) => self.sysops.query_nginx_logs(req).await,
-            AgentCommand::RunNodeNetProbe(_)
-            | AgentCommand::InspectTcpSocketSummary
-            | AgentCommand::ReadKernelAndPriorityJournal(_)
-            | AgentCommand::InspectSysctl(_)
-            | AgentCommand::ApplySysctlDropIn(_)
-            | AgentCommand::AuditHostSshAndUsers
-            | AgentCommand::AnalyzeDiskUsage(_) => AgentResponse::Error {
-                code: ErrorCode::UnprocessableEntity,
-                message: "host diagnostics command pending Stage 9 Wave 9.1 implementation"
-                    .to_owned(),
-            },
+            AgentCommand::RunNodeNetProbe(req) => self.diagnostics.run_net_probe(req).await,
+            AgentCommand::InspectTcpSocketSummary => self.diagnostics.inspect_tcp_sockets().await,
+            AgentCommand::ReadKernelAndPriorityJournal(req) => {
+                self.diagnostics.read_kernel_and_priority_journal(req).await
+            }
+            AgentCommand::InspectSysctl(req) => self.diagnostics.inspect_sysctl(req).await,
+            AgentCommand::ApplySysctlDropIn(req) => self.diagnostics.apply_sysctl_dropin(req).await,
+            AgentCommand::AuditHostSshAndUsers => self.diagnostics.audit_ssh_and_users().await,
             other => return DispatchOutcome::unhandled(other),
         };
         DispatchOutcome::handled(resp)

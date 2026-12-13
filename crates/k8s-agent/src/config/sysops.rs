@@ -12,10 +12,29 @@ use tokio_tungstenite::tungstenite::http::Uri;
 pub const DEFAULT_ENABLE_SYSOPS: bool = false;
 /// Certbot TLS certificate issuance opt-in defaults strictly fail-closed (`false`), independent of `AGENT_ENABLE_SYSOPS`.
 pub const DEFAULT_ALLOW_CERTBOT: bool = false;
+/// Sysctl managed drop-in write opt-in defaults strictly fail-closed (`false`), independent of `AGENT_ENABLE_SYSOPS`.
+pub const DEFAULT_ALLOW_SYSCTL_WRITE: bool = false;
+/// Default `/etc/sysctl.d` drop-in directory for managed sysctl persistence.
+pub const DEFAULT_SYSCTL_DROPIN_DIR: &str = "/etc/sysctl.d";
 /// Default timeout for Certbot ACME issuance/renewal (`180s`).
 pub const DEFAULT_CERTBOT_TIMEOUT_SECS: u64 = 180;
 /// Default Let's Encrypt live certificate directory.
 pub const DEFAULT_CERTBOT_LIVE_DIR: &str = "/etc/letsencrypt/live";
+
+/// Maximum concurrent active zero-SSH network probes per edge agent.
+pub const NET_PROBE_CONCURRENCY: usize = 2;
+/// Minimum allowed timeout for `RunNodeNetProbe` (`250ms`).
+pub const NET_PROBE_MIN_TIMEOUT_MS: u64 = 250;
+/// Maximum allowed timeout for `RunNodeNetProbe` (`5,000ms`).
+pub const NET_PROBE_MAX_TIMEOUT_MS: u64 = 5_000;
+/// Short bounded TCP banner sniff timeout after connect (`50ms`).
+pub const NET_PROBE_BANNER_READ_TIMEOUT: Duration = Duration::from_millis(50);
+/// Hard cap for `systemctl is-active sshd` checks during SSH posture audit (`3s`).
+pub const SSH_POSTURE_SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(3);
+/// Hard cap for `journalctl` kernel/priority reads (`10s`).
+pub const JOURNAL_EXT_CMD_TIMEOUT: Duration = Duration::from_secs(10);
+/// Hard cap for `sysctl -p` / `sysctl -w` execution (`10s`).
+pub const SYSCTL_APPLY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Default `/etc/cron.d` directory for managed cron files (`k8sagents-<slug>`).
 pub const DEFAULT_SYSOPS_CRON_D_DIR: &str = "/etc/cron.d";
@@ -90,6 +109,7 @@ pub struct SysOpsBinOverrides {
     pub apt_get_bin: Option<String>,
     pub systemctl_bin: Option<String>,
     pub nginx_bin: Option<String>,
+    pub sysctl_bin: Option<String>,
 }
 
 /// Validated agent-local configuration for Stage 5 M2 Linux System Ops.
@@ -102,6 +122,8 @@ pub struct SysOpsAgentConfig {
     pub allow_cron: bool,
     pub allow_nginx: bool,
     pub allow_certbot: bool,
+    pub allow_sysctl_write: bool,
+    pub sysctl_dropin_dir: PathBuf,
     pub cron_d_dir: PathBuf,
     pub crontab_path: PathBuf,
     pub nginx_dir: PathBuf,
@@ -133,6 +155,7 @@ impl SysOpsAgentConfig {
             || self.allow_cron
             || self.allow_nginx
             || self.allow_certbot
+            || self.allow_sysctl_write
     }
 }
 
@@ -175,6 +198,16 @@ pub(crate) fn parse_sysops_config(
         map.remove("AGENT_ALLOW_CERTBOT"),
         DEFAULT_ALLOW_CERTBOT,
         "AGENT_ALLOW_CERTBOT",
+    )?;
+    let allow_sysctl_write = parse_bool_default(
+        map.remove("AGENT_ALLOW_SYSCTL_WRITE"),
+        DEFAULT_ALLOW_SYSCTL_WRITE,
+        "AGENT_ALLOW_SYSCTL_WRITE",
+    )?;
+    let sysctl_dropin_dir = parse_abs_path(
+        map.remove("AGENT_SYSCTL_DROPIN_DIR"),
+        DEFAULT_SYSCTL_DROPIN_DIR,
+        "AGENT_SYSCTL_DROPIN_DIR",
     )?;
 
     let cron_d_dir = parse_abs_path(
@@ -293,6 +326,10 @@ pub(crate) fn parse_sysops_config(
             map.remove("AGENT_SYSOPS_NGINX_BIN"),
             "AGENT_SYSOPS_NGINX_BIN",
         )?,
+        sysctl_bin: parse_optional_bin(
+            map.remove("AGENT_SYSOPS_SYSCTL_BIN"),
+            "AGENT_SYSOPS_SYSCTL_BIN",
+        )?,
     };
 
     #[cfg(any(test, feature = "test-support"))]
@@ -322,6 +359,8 @@ pub(crate) fn parse_sysops_config(
         allow_cron,
         allow_nginx,
         allow_certbot,
+        allow_sysctl_write,
+        sysctl_dropin_dir,
         cron_d_dir,
         crontab_path,
         nginx_dir,

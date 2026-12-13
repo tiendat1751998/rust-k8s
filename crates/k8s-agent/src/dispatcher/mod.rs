@@ -22,8 +22,9 @@ pub use crate::config::child_env::{
     DEFAULT_CONNECT_TIMEOUT, DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_MAX_BACKOFF,
     DEFAULT_SERVER_SILENCE_TIMEOUT,
 };
-use crate::config::{AgentConfig, K8sRescueAgentConfig, LogArchiveAgentConfig};
+use crate::config::{AgentConfig, EtcdBackupConfig, K8sRescueAgentConfig, LogArchiveAgentConfig};
 use crate::db_ops::DbOpsService;
+use crate::diagnostics::HostDiagnosticsService;
 use crate::docker_compose_cli::DockerComposeRunner;
 use crate::docker_ops::DockerOps;
 use crate::git_deploy::GitDeployService;
@@ -193,6 +194,7 @@ pub struct AgentDispatcher {
     pub(super) stream_hub: LogStreamHub,
     pub(super) docker_sock_path: PathBuf,
     pub(super) backup_cfg: BackupRuntimeConfig,
+    pub(super) etcd_backup: EtcdBackupConfig,
     pub(super) backup_sem: Arc<Semaphore>,
     pub(super) k8s_relay: K8sRelayProxy,
     pub(super) k8s_rescue: K8sRescueAgentConfig,
@@ -200,6 +202,7 @@ pub struct AgentDispatcher {
     pub(super) host_files: HostFileService,
     pub(super) script_runner: ScriptRunner,
     pub(super) sysops: HostSysOpsService,
+    pub(super) diagnostics: HostDiagnosticsService,
     pub(super) docker_compose: DockerComposeRunner,
     pub(super) git_deploy: GitDeployService,
     pub(super) db_ops: DbOpsService,
@@ -317,6 +320,7 @@ impl AgentDispatcher {
                 allowed_volume_roots: config.allowed_volume_roots.clone(),
                 allowed_local_nfs_roots: config.allowed_local_nfs_roots.clone(),
             },
+            etcd_backup: config.etcd_backup.clone(),
             backup_sem: Arc::new(Semaphore::new(1)),
             k8s_relay: K8sRelayProxy::new(K8sRelayConfig::from_agent_config(config)),
             k8s_rescue: config.k8s_rescue.clone(),
@@ -327,6 +331,7 @@ impl AgentDispatcher {
                 crate::host_files::HostFileJail::from_agent_config(config),
             ),
             sysops: HostSysOpsService::from_agent_config(config),
+            diagnostics: HostDiagnosticsService::from_agent_config(config),
             docker_compose,
             git_deploy,
             db_ops,

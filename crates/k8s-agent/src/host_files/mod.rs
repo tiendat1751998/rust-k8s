@@ -1,26 +1,31 @@
 //! Stage 5 M1 Zero-SSH Host File Manager facade (`HostFileService`), jail, atomic ops, and staged uploads.
 
+pub mod disk_usage;
 pub mod jail;
 pub mod ops;
 pub mod staging;
+
+use std::sync::Arc;
 
 use common::{
     AbortHostFileWriteRequest, AgentResponse, AppendHostFileChunkRequest,
     BeginHostFileWriteRequest, ChmodHostPathRequest, CommitHostFileWriteRequest,
     CompressHostPathsRequest, CopyHostPathRequest, CreateHostDirRequest, DeleteHostPathRequest,
-    ExtractHostArchiveRequest, ListHostDirRequest, MoveHostPathRequest, ReadHostFileChunkRequest,
-    SearchHostFilesRequest, WriteHostFileRequest,
+    DiskUsageRequest, ExtractHostArchiveRequest, ListHostDirRequest, MoveHostPathRequest,
+    ReadHostFileChunkRequest, SearchHostFilesRequest, WriteHostFileRequest,
 };
+use tokio::sync::Semaphore;
 
 use crate::config::AgentConfig;
 
 pub use jail::{HostFileError, HostFileJail};
 use staging::StagedUploadManager;
 
-/// Cohesive dispatcher service owning root confinement jail and per-tunnel staged uploads.
+/// Cohesive dispatcher service owning root confinement jail, bounded `du` semaphore, and staged uploads.
 pub struct HostFileService {
     jail: HostFileJail,
     staging: StagedUploadManager,
+    du_sem: Arc<Semaphore>,
 }
 
 impl HostFileService {
@@ -28,6 +33,7 @@ impl HostFileService {
         Self {
             jail: HostFileJail::from_agent_config(config),
             staging: StagedUploadManager::new(),
+            du_sem: Arc::new(Semaphore::new(2)),
         }
     }
 
@@ -154,6 +160,13 @@ impl HostFileService {
     pub async fn extract_archive(&self, req: ExtractHostArchiveRequest) -> AgentResponse {
         match crate::host_archive::extract_archive(self.jail.clone(), req).await {
             Ok(res) => AgentResponse::HostArchiveExtracted(res),
+            Err(err) => err_to_response(err),
+        }
+    }
+
+    pub async fn analyze_disk_usage(&self, req: DiskUsageRequest) -> AgentResponse {
+        match disk_usage::analyze_disk_usage(self.jail.clone(), &self.du_sem, req).await {
+            Ok(res) => AgentResponse::DiskUsageReport(res),
             Err(err) => err_to_response(err),
         }
     }

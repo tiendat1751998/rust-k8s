@@ -1,6 +1,6 @@
 //! Docker, Swarm, Compose, container exec, volumes, networks, and images RPC dispatch.
 
-use common::{AgentCommand, AgentResponse, ErrorCode, TunnelFrame};
+use common::{AgentCommand, TunnelFrame};
 use tokio::sync::mpsc;
 
 use crate::docker_ops::ExecContainerOpts;
@@ -184,13 +184,28 @@ impl AgentDispatcher {
             AgentCommand::PruneDockerImages { dangling_only } => {
                 self.docker.prune_docker_images(dangling_only).await
             }
-            AgentCommand::SetSwarmNodeAvailability { .. }
-            | AgentCommand::ListSwarmTasks { .. }
-            | AgentCommand::UpdateSwarmService(_)
-            | AgentCommand::ResolveDockerVolumeMount { .. } => AgentResponse::Error {
-                code: ErrorCode::UnprocessableEntity,
-                message: "swarm/volume command pending Stage 9 Wave 9.2 implementation".to_owned(),
-            },
+            AgentCommand::SetSwarmNodeAvailability {
+                target_node,
+                availability,
+            } => {
+                self.docker
+                    .set_swarm_node_availability(&target_node, availability)
+                    .await
+            }
+            AgentCommand::ListSwarmTasks { service_id } => {
+                self.docker
+                    .list_swarm_tasks(Some(service_id.as_str()))
+                    .await
+            }
+            AgentCommand::UpdateSwarmService(req) => self.docker.update_swarm_service(req).await,
+            AgentCommand::ResolveDockerVolumeMount { volume_name } => {
+                self.docker
+                    .resolve_docker_volume_mount(
+                        &volume_name,
+                        &self.backup_cfg.allowed_volume_roots,
+                    )
+                    .await
+            }
             other => return DispatchOutcome::unhandled(other),
         };
         DispatchOutcome::handled(resp)

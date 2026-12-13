@@ -27,6 +27,10 @@ required-features = ["test-support"]
 name = "stage3_m4_logs_seek_and_archive"
 required-features = ["test-support"]
 
+[[test]]
+name = "stage9_wave1a_agent_ops"
+required-features = ["test-support"]
+
 [lints]
 workspace = true
 

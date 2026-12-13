@@ -3,6 +3,7 @@
 pub mod aws_creds;
 pub mod codec;
 pub mod crypto_stream;
+pub mod etcd_snapshot;
 pub mod exec_transport;
 pub mod mongo_driver;
 pub mod mysql_driver;
@@ -34,11 +35,14 @@ use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 use zeroize::Zeroizing;
 
+use crate::config::EtcdBackupConfig;
 use crate::docker_ops::DockerOps;
 use crypto_stream::{
     BackupCryptoError, decrypt_stream, encrypt_stream, parse_x25519_private_key,
     parse_x25519_public_key,
 };
+pub use etcd_snapshot::sweep_orphan_etcd_snapshots;
+use etcd_snapshot::{execute_etcd_backup, execute_etcd_restore};
 use exec_transport::{AbortOnDrop, ValkeyTarget};
 use mongo_driver::{execute_mongo_backup, execute_mongo_restore};
 use mysql_driver::{execute_mysql_backup, execute_mysql_restore};
@@ -149,6 +153,7 @@ pub struct BackupExecOptions {
     pub docker_sock_path: Option<PathBuf>,
     pub min_free_bytes: Option<u64>,
     pub allowed_systemd_units: Vec<String>,
+    pub etcd_backup: EtcdBackupConfig,
 }
 
 /// Verifies a Unix file mode has zero group/world permissions (`(mode & 0o077) == 0`).
@@ -349,14 +354,17 @@ pub async fn execute_run_backup_with_options(
     .map_err(|err| BackupExecError::InvalidInput(err.to_string()))?;
 
     let validated_vol_src = if req.driver == BackupDriver::VolumeDir {
-        Some(path_jail::validate_contained_path(
-            Path::new(&req.target_path_or_db),
-            &cfg.allowed_volume_roots,
-            "AGENT_ALLOWED_VOLUME_ROOTS",
-        )?)
+        Some(resolve_volume_dir_path(cfg, &req.target_path_or_db, &opts).await?)
     } else {
         None
     };
+
+    if req.driver == BackupDriver::Etcd && !opts.etcd_backup.allow_etcd_snapshot {
+        return Err(BackupExecError::Forbidden(
+            "etcd snapshot backups are disabled fail-closed (AGENT_ALLOW_ETCD_SNAPSHOT is false)"
+                .to_owned(),
+        ));
+    }
 
     let headroom_path = match req.dest_kind {
         BackupDestKind::LocalNfs => {
@@ -404,9 +412,9 @@ pub async fn execute_run_backup_with_options(
             BackupDriver::Valkey => {
                 execute_valkey_backup(cfg, &req, &opts, pub_key, &emitter, deadline).await
             }
-            BackupDriver::Etcd => Err(BackupExecError::InvalidInput(
-                "etcd backup driver pending Stage 9 Wave 9.2 implementation".to_owned(),
-            )),
+            BackupDriver::Etcd => {
+                execute_etcd_backup(cfg, &req, &opts, pub_key, &emitter, deadline).await
+            }
         }
     };
 
@@ -428,6 +436,34 @@ pub async fn execute_run_backup_with_options(
             Err(err)
         }
     }
+}
+
+async fn resolve_volume_dir_path(
+    cfg: &BackupRuntimeConfig,
+    raw_target: &str,
+    opts: &BackupExecOptions,
+) -> Result<PathBuf, BackupExecError> {
+    if let Some(ref volume_name) = opts.driver_options.docker_volume_name {
+        let Some(ref docker) = opts.docker else {
+            return Err(BackupExecError::Forbidden(
+                "docker_volume_name requires Docker daemon access, which is unavailable".to_owned(),
+            ));
+        };
+        let (_, host_path) = docker
+            .resolve_docker_volume_mount_host_path(volume_name, &cfg.allowed_volume_roots)
+            .await
+            .map_err(|(code, msg)| match code {
+                ErrorCode::Forbidden => BackupExecError::Forbidden(msg),
+                ErrorCode::InvalidInput => BackupExecError::InvalidInput(msg),
+                _ => BackupExecError::Process(msg),
+            })?;
+        return Ok(host_path);
+    }
+    path_jail::validate_contained_path(
+        Path::new(raw_target),
+        &cfg.allowed_volume_roots,
+        "AGENT_ALLOWED_VOLUME_ROOTS",
+    )
 }
 
 async fn execute_volume_backup(
@@ -586,14 +622,17 @@ pub async fn execute_run_restore_with_options(
     .map_err(|err| BackupExecError::InvalidInput(err.to_string()))?;
 
     let validated_vol_target = if req.driver == BackupDriver::VolumeDir {
-        Some(path_jail::validate_contained_path(
-            Path::new(&req.target_path_or_db),
-            &cfg.allowed_volume_roots,
-            "AGENT_ALLOWED_VOLUME_ROOTS",
-        )?)
+        Some(resolve_volume_dir_path(cfg, &req.target_path_or_db, &opts).await?)
     } else {
         None
     };
+
+    if req.driver == BackupDriver::Etcd && !opts.etcd_backup.allow_etcd_snapshot {
+        return Err(BackupExecError::Forbidden(
+            "etcd snapshot restore is disabled fail-closed (AGENT_ALLOW_ETCD_SNAPSHOT is false)"
+                .to_owned(),
+        ));
+    }
     let validated_valkey_host_dir = if req.driver == BackupDriver::Valkey {
         match ValkeyTarget::parse(&req.target_path_or_db)? {
             ValkeyTarget::Host { rdb_path, .. } => {
@@ -805,9 +844,21 @@ pub async fn execute_run_restore_with_options(
                 )
                 .await
             }
-            BackupDriver::Etcd => Err(BackupExecError::InvalidInput(
-                "etcd restore driver pending Stage 9 Wave 9.2 implementation".to_owned(),
-            )),
+            BackupDriver::Etcd => {
+                execute_etcd_restore(
+                    cfg,
+                    &req,
+                    &opts,
+                    DriverRestoreStream {
+                        rx_in,
+                        priv_key,
+                        expected_manifest,
+                        deadline,
+                    },
+                    &emitter,
+                )
+                .await
+            }
         };
 
         let source_res = source_task

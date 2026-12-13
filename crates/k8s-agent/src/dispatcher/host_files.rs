@@ -22,6 +22,7 @@ impl AgentDispatcher {
             AgentCommand::SearchHostFiles(req) => self.host_files.search_files(req).await,
             AgentCommand::CompressHostPaths(req) => self.host_files.compress_paths(req).await,
             AgentCommand::ExtractHostArchive(req) => self.host_files.extract_archive(req).await,
+            AgentCommand::AnalyzeDiskUsage(req) => self.host_files.analyze_disk_usage(req).await,
             other => return DispatchOutcome::unhandled(other),
         };
         DispatchOutcome::handled(resp)

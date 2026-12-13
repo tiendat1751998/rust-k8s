@@ -327,6 +327,7 @@ impl AgentDispatcher {
                         docker_sock_path: Some(self.docker_sock_path.clone()),
                         min_free_bytes: None,
                         allowed_systemd_units: self.allowed_systemd_units.clone(),
+                        etcd_backup: self.etcd_backup.clone(),
                     },
                 )
                 .await
@@ -372,6 +373,7 @@ impl AgentDispatcher {
                         docker_sock_path: Some(self.docker_sock_path.clone()),
                         min_free_bytes: None,
                         allowed_systemd_units: self.allowed_systemd_units.clone(),
+                        etcd_backup: self.etcd_backup.clone(),
                     },
                 )
                 .await

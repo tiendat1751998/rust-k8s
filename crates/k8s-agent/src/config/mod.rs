@@ -4,6 +4,7 @@ mod aws;
 pub mod child_env;
 pub mod db_ops;
 pub mod docker_compose;
+pub mod etcd_backup;
 pub mod git_deploy;
 pub mod host_files;
 pub mod host_telemetry;
@@ -61,6 +62,7 @@ pub use docker_compose::{
     DEFAULT_COMPOSE_MAX_CONCURRENCY, DEFAULT_COMPOSE_STACKS_DIR, DEFAULT_COMPOSE_TIMEOUT_SECS,
     DockerComposeAgentConfig,
 };
+pub use etcd_backup::EtcdBackupConfig;
 pub use git_deploy::{
     DEFAULT_DEPLOY_APPS_DIR, DEFAULT_DEPLOY_MAX_CONCURRENCY, DEFAULT_DEPLOY_TIMEOUT_SECS,
     DEFAULT_ENABLE_GIT_DEPLOY, DeployBuildNetwork, GitDeployConfig,
@@ -142,6 +144,7 @@ pub struct AgentConfig {
     pub script_runner: ScriptRunnerAgentConfig,
     pub sysops: SysOpsAgentConfig,
     pub docker_compose: DockerComposeAgentConfig,
+    pub etcd_backup: EtcdBackupConfig,
     pub git_deploy: GitDeployConfig,
     pub db_ops: DbOpsConfig,
     pub log_filter: String,
@@ -279,6 +282,7 @@ impl AgentConfig {
         let script_runner = script_runner::parse_script_runner_config(&mut map)?;
         let sysops = sysops::parse_sysops_config(&mut map, &control_plane_url)?;
         let docker_compose = docker_compose::parse_docker_compose_config(&mut map)?;
+        let etcd_backup = etcd_backup::parse_etcd_backup_config(&mut map)?;
         let git_deploy = git_deploy::parse_git_deploy_config(&mut map)?;
         let db_ops = db_ops::parse_db_ops_config(&mut map)?;
         let log_filter = logs::parse_log_filter(map.remove("RUST_LOG"))?;
@@ -388,6 +392,7 @@ impl AgentConfig {
             script_runner,
             sysops,
             docker_compose,
+            etcd_backup,
             git_deploy,
             db_ops,
             log_filter,
@@ -467,6 +472,7 @@ impl fmt::Debug for AgentConfig {
             .field("script_runner", &self.script_runner)
             .field("sysops", &self.sysops)
             .field("docker_compose", &self.docker_compose)
+            .field("etcd_backup", &self.etcd_backup)
             .field("git_deploy", &self.git_deploy)
             .field("db_ops", &self.db_ops)
             .field("aws_creds", &self.aws_creds)

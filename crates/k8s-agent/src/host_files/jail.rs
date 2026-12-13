@@ -165,6 +165,10 @@ impl HostFileJail {
             dynamic_denied.push(p.clone());
         }
         dynamic_denied.push(config.k8s_sa_dir.clone());
+        dynamic_denied.push(config.etcd_backup.scratch_dir.clone());
+        if let Some(ref p) = config.etcd_backup.key_path {
+            dynamic_denied.push(p.clone());
+        }
 
         Self {
             allowed_roots: config.host_files.allowed_roots.clone(),

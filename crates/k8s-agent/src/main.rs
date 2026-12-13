@@ -30,6 +30,9 @@ async fn main() -> anyhow::Result<()> {
         .with_context(|| format!("invalid RUST_LOG filter '{}'", config.log_filter))?;
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
+    let _swept_etcd =
+        k8s_agent::backup::sweep_orphan_etcd_snapshots(&config.etcd_backup.scratch_dir);
+
     let telemetry = Arc::new(AgentTelemetryState::new());
     let docker = DockerOps::connect_with_exec_idle_timeout(
         &config.docker_sock_path,
@@ -59,6 +62,8 @@ async fn main() -> anyhow::Result<()> {
         swarm_active = docker.is_swarm_active(),
         git_deploy_enabled = config.git_deploy.enabled,
         db_ops_enabled = config.db_ops.enabled,
+        allow_sysctl_write = config.sysops.allow_sysctl_write,
+        allow_etcd_snapshot = config.etcd_backup.allow_etcd_snapshot,
         "k8s-agent initialized"
     );
 

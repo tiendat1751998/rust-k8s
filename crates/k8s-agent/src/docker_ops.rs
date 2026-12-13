@@ -10,7 +10,8 @@ use std::time::Duration;
 use common::{
     AgentResponse, ContainerLiveStatsDto, CreateContainerRequest, DockerStackSpec,
     EphemeralRegistryAuth, ErrorCode, InStreamRedactor, PullDockerImageRequest,
-    RecreateContainerRequest, TunnelFrame,
+    RecreateContainerRequest, ResolvedDockerVolumeMount, SwarmNodeAvailability, TunnelFrame,
+    UpdateSwarmServiceRequest,
 };
 #[cfg(any(unix, test, feature = "test-support"))]
 use tokio::sync::Semaphore;
@@ -72,6 +73,8 @@ pub struct DockerOps {
     client: Option<bollard::Docker>,
     #[cfg(unix)]
     sock_path: PathBuf,
+    #[cfg(any(test, feature = "test-support"))]
+    http_test_url: Option<String>,
     exec_idle_timeout: Duration,
     custom_exec_idle_timeout: bool,
     allow_root_container_exec: bool,
@@ -98,6 +101,8 @@ impl DockerOps {
             client: None,
             #[cfg(unix)]
             sock_path: PathBuf::new(),
+            #[cfg(any(test, feature = "test-support"))]
+            http_test_url: None,
             exec_idle_timeout: DEFAULT_EXEC_IDLE_TIMEOUT,
             custom_exec_idle_timeout: false,
             allow_root_container_exec: false,
@@ -118,6 +123,8 @@ impl DockerOps {
         Self {
             client: Some(client),
             sock_path,
+            #[cfg(any(test, feature = "test-support"))]
+            http_test_url: None,
             exec_idle_timeout,
             custom_exec_idle_timeout,
             allow_root_container_exec: false,
@@ -176,12 +183,33 @@ impl DockerOps {
             client: Some(docker),
             #[cfg(unix)]
             sock_path: PathBuf::new(),
+            #[cfg(any(test, feature = "test-support"))]
+            http_test_url: Some(addr.to_owned()),
             exec_idle_timeout,
             custom_exec_idle_timeout: true,
             allow_root_container_exec: false,
             flags,
             op_sem: Arc::new(Semaphore::new(2)),
         })
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_swarm_active_for_tests(&self, active: bool) {
+        let (docker_available, _) = self.flags.snapshot();
+        self.flags.set(docker_available, active);
+    }
+
+    #[cfg(any(unix, test, feature = "test-support"))]
+    fn swarm_api_endpoint(&self) -> Option<crate::docker_swarm::SwarmApiEndpoint<'_>> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(ref url) = self.http_test_url {
+            return Some(crate::docker_swarm::SwarmApiEndpoint::Http(url.as_str()));
+        }
+        #[cfg(unix)]
+        if !self.sock_path.as_os_str().is_empty() {
+            return Some(crate::docker_swarm::SwarmApiEndpoint::Unix(&self.sock_path));
+        }
+        None
     }
 
     pub(crate) fn apply_config_exec_idle_timeout(&mut self, exec_idle_timeout: Duration) {
@@ -488,6 +516,129 @@ impl DockerOps {
         }
         let _unused = target_node;
         runtime_unavailable()
+    }
+
+    pub async fn set_swarm_node_availability(
+        &self,
+        target_node: &str,
+        availability: SwarmNodeAvailability,
+    ) -> AgentResponse {
+        #[cfg(any(unix, test, feature = "test-support"))]
+        if let (Some(docker), Some(endpoint)) = (&self.client, self.swarm_api_endpoint()) {
+            return crate::docker_swarm::set_swarm_node_availability(
+                docker,
+                endpoint,
+                &self.flags,
+                target_node,
+                availability,
+            )
+            .await;
+        }
+        let _unused = (target_node, availability);
+        runtime_unavailable()
+    }
+
+    pub async fn list_swarm_tasks(&self, service_id: Option<&str>) -> AgentResponse {
+        #[cfg(any(unix, test, feature = "test-support"))]
+        if let (Some(docker), Some(endpoint)) = (&self.client, self.swarm_api_endpoint()) {
+            return crate::docker_swarm::list_swarm_tasks(
+                docker,
+                endpoint,
+                &self.flags,
+                service_id,
+            )
+            .await;
+        }
+        let _unused = service_id;
+        AgentResponse::SwarmTasks { tasks: Vec::new() }
+    }
+
+    pub async fn update_swarm_service(&self, req: UpdateSwarmServiceRequest) -> AgentResponse {
+        #[cfg(any(unix, test, feature = "test-support"))]
+        if let Some(docker) = &self.client {
+            return crate::docker_swarm::update_swarm_service(
+                docker,
+                &self.flags,
+                &self.op_sem,
+                req,
+            )
+            .await;
+        }
+        let _unused = req;
+        runtime_unavailable()
+    }
+
+    pub async fn stream_swarm_service_logs(
+        &self,
+        service_id: &str,
+        tail: u32,
+        timestamps: bool,
+        follow: bool,
+        emitter: &StreamEmitter,
+        cancel: &CancellationToken,
+    ) {
+        #[cfg(any(unix, test, feature = "test-support"))]
+        if let (Some(docker), Some(endpoint)) = (&self.client, self.swarm_api_endpoint()) {
+            crate::docker_swarm::stream_swarm_service_logs(
+                docker,
+                endpoint,
+                &self.flags,
+                service_id,
+                tail,
+                timestamps,
+                follow,
+                emitter,
+                cancel,
+            )
+            .await;
+            return;
+        }
+        let _unused = (service_id, tail, timestamps, follow, cancel);
+        emitter
+            .finish_error(
+                ErrorCode::AgentUnreachable,
+                "RUNTIME_UNAVAILABLE: Docker daemon is not available on this host",
+            )
+            .await;
+    }
+
+    pub async fn resolve_docker_volume_mount(
+        &self,
+        volume_name: &str,
+        allowed_volume_roots: &[PathBuf],
+    ) -> AgentResponse {
+        #[cfg(any(unix, test, feature = "test-support"))]
+        if let Some(docker) = &self.client {
+            return crate::docker_swarm::resolve_docker_volume_mount(
+                docker,
+                volume_name,
+                allowed_volume_roots,
+            )
+            .await;
+        }
+        let _unused = (volume_name, allowed_volume_roots);
+        runtime_unavailable()
+    }
+
+    pub(crate) async fn resolve_docker_volume_mount_host_path(
+        &self,
+        volume_name: &str,
+        allowed_volume_roots: &[PathBuf],
+    ) -> Result<(ResolvedDockerVolumeMount, PathBuf), (ErrorCode, String)> {
+        #[cfg(any(unix, test, feature = "test-support"))]
+        if let Some(docker) = &self.client {
+            return crate::docker_swarm::resolve_docker_volume_mount_with_host_path(
+                docker,
+                volume_name,
+                allowed_volume_roots,
+            )
+            .await;
+        }
+        let _unused = (volume_name, allowed_volume_roots);
+        Err((
+            ErrorCode::AgentUnreachable,
+            "RUNTIME_UNAVAILABLE: Docker daemon socket is not available on this host".to_owned(),
+        ))
     }
 
     pub async fn exec_container(

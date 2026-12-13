@@ -682,6 +682,7 @@ async fn mysql_docker_replica_lag_guard_binary_fallback_and_dry_run_e2e() {
             docker_sock_path: None,
             min_free_bytes: None,
             allowed_systemd_units: Vec::new(),
+            etcd_backup: Default::default(),
         },
     )
     .await

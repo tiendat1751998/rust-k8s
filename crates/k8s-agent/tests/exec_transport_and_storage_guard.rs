@@ -881,6 +881,7 @@ async fn pg_backup_with_prefer_replica_and_progress_tx_records_lag_metadata() {
             docker_sock_path: None,
             min_free_bytes: None,
             allowed_systemd_units: Vec::new(),
+            etcd_backup: Default::default(),
         },
     )
     .await
@@ -989,6 +990,7 @@ async fn pg_backup_with_prefer_replica_and_progress_tx_records_lag_metadata() {
             docker_sock_path: None,
             min_free_bytes: None,
             allowed_systemd_units: Vec::new(),
+            etcd_backup: Default::default(),
         },
     )
     .await

@@ -406,6 +406,7 @@ fn main() {{
             apt_get_bin: Some(apt_get_bin.to_string_lossy().into_owned()),
             systemctl_bin: Some(systemctl_bin.to_string_lossy().into_owned()),
             nginx_bin: Some(nginx_bin.to_string_lossy().into_owned()),
+            sysctl_bin: None,
         },
     }
 }

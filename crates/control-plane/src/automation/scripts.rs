@@ -31,6 +31,10 @@ use super::script_runner::{
     FanoutJob, SpawnTarget, execute_script_run_fanout, recompute_run_summary_in_tx,
 };
 pub use super::script_runner::{reconcile_stale_runs_in_workspace, spawn_stale_run_reconciler};
+pub use super::script_templates::{
+    CreateScriptTemplateRequest, UpdateScriptTemplateRequest, create_script_template,
+    delete_script_template, list_script_templates, update_script_template,
+};
 
 use crate::AppState;
 use crate::alerts::rules::map_json_rejection;
@@ -48,17 +52,17 @@ use crate::http::{ok_json, paginated_json};
 use crate::inventory::JobStreamKind;
 use crate::workloads::rbac_scope::RequestAuditCtx;
 
-const MAX_TEMPLATE_NAME_LEN: usize = 128;
+pub(crate) const MAX_TEMPLATE_NAME_LEN: usize = 128;
 const MAX_RUN_NAME_LEN: usize = 160;
 const MAX_TEMPLATE_DESC_LEN: usize = 500;
 const DEFAULT_AD_HOC_RUN_NAME: &str = "Ad-hoc Script";
 const RATE_LIMIT_RETRY_AFTER_SECS: u64 = 5;
 
-const TEMPLATE_COLS: &str = "id, workspace_id, name, description, shell, script_body, timeout_secs, working_dir, created_by, created_at, updated_at";
-const RUN_SUMMARY_COLS: &str = "id, workspace_id, template_id, name, shell, script_sha256, timeout_secs, working_dir, status, target_count, succeeded_count, failed_count, owner_replica_id, triggered_by, started_at, finished_at";
-const TARGET_COLS: &str = "id, run_id, node_id, hostname, status, exit_code, stdout_text, stderr_text, stdout_truncated, stderr_truncated, duration_ms, error_message, started_at, finished_at";
+pub(crate) const TEMPLATE_COLS: &str = "id, workspace_id, name, description, shell, script_body, timeout_secs, working_dir, created_by, created_at, updated_at, cron_expr, cron_enabled, cron_target_node_ids, schedule_actor_id, last_scheduled_run_at, next_run_at";
+pub(crate) const RUN_SUMMARY_COLS: &str = "id, workspace_id, template_id, name, shell, script_sha256, timeout_secs, working_dir, status, target_count, succeeded_count, failed_count, owner_replica_id, triggered_by, started_at, finished_at";
+pub(crate) const TARGET_COLS: &str = "id, run_id, node_id, hostname, status, exit_code, stdout_text, stderr_text, stdout_truncated, stderr_truncated, duration_ms, error_message, started_at, finished_at";
 
-const fn default_timeout_secs() -> u16 {
+pub(crate) const fn default_timeout_secs() -> u16 {
     DEFAULT_SCRIPT_TIMEOUT_SECS
 }
 
@@ -78,6 +82,16 @@ pub struct ScriptTemplateDto {
     pub created_by: Option<UserId>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cron_expr: Option<String>,
+    pub cron_enabled: bool,
+    pub cron_target_node_ids: Vec<NodeId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schedule_actor_id: Option<UserId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_scheduled_run_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_run_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -147,42 +161,6 @@ pub struct PaginationQuery {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct CreateScriptTemplateRequest {
-    pub name: String,
-    #[serde(default)]
-    pub description: Option<String>,
-    #[serde(default)]
-    pub shell: ScriptShellKind,
-    pub script_body: String,
-    #[serde(default = "default_timeout_secs")]
-    pub timeout_secs: u16,
-    #[serde(default)]
-    pub working_dir: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct UpdateScriptTemplateRequest {
-    #[serde(default)]
-    pub name: Option<String>,
-    #[serde(default)]
-    pub description: Option<String>,
-    #[serde(default)]
-    pub clear_description: bool,
-    #[serde(default)]
-    pub shell: Option<ScriptShellKind>,
-    #[serde(default)]
-    pub script_body: Option<String>,
-    #[serde(default)]
-    pub timeout_secs: Option<u16>,
-    #[serde(default)]
-    pub working_dir: Option<String>,
-    #[serde(default)]
-    pub clear_working_dir: bool,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RunScriptRequest {
     #[serde(default)]
     pub template_id: Option<Uuid>,
@@ -199,7 +177,7 @@ pub struct RunScriptRequest {
     pub node_ids: Vec<NodeId>,
 }
 
-fn validate_label(raw: &str, field: &str, max_len: usize) -> Result<String, AppError> {
+pub(crate) fn validate_label(raw: &str, field: &str, max_len: usize) -> Result<String, AppError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().count() > max_len {
         return Err(AppError::new(
@@ -216,7 +194,7 @@ fn validate_label(raw: &str, field: &str, max_len: usize) -> Result<String, AppE
     Ok(trimmed.to_owned())
 }
 
-fn validate_optional_description(raw: Option<&str>) -> Result<Option<String>, AppError> {
+pub(crate) fn validate_optional_description(raw: Option<&str>) -> Result<Option<String>, AppError> {
     let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
@@ -229,7 +207,7 @@ fn validate_optional_description(raw: Option<&str>) -> Result<Option<String>, Ap
     Ok(Some(text.to_owned()))
 }
 
-fn validate_optional_working_dir(raw: Option<&str>) -> Result<Option<String>, AppError> {
+pub(crate) fn validate_optional_working_dir(raw: Option<&str>) -> Result<Option<String>, AppError> {
     let Some(dir) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
@@ -237,7 +215,7 @@ fn validate_optional_working_dir(raw: Option<&str>) -> Result<Option<String>, Ap
     Ok(Some(dir.to_owned()))
 }
 
-fn validate_script_spec(
+pub(crate) fn validate_script_spec(
     script_body: &str,
     timeout_secs: u16,
     working_dir: Option<&str>,
@@ -282,7 +260,9 @@ pub(crate) fn dedup_target_nodes(raw: &[NodeId]) -> Result<Vec<NodeId>, AppError
     Ok(unique)
 }
 
-fn decode_ts_cursor(raw: Option<&str>) -> Result<Option<(DateTime<Utc>, Uuid)>, AppError> {
+pub(crate) fn decode_ts_cursor(
+    raw: Option<&str>,
+) -> Result<Option<(DateTime<Utc>, Uuid)>, AppError> {
     let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
@@ -292,7 +272,7 @@ fn decode_ts_cursor(raw: Option<&str>) -> Result<Option<(DateTime<Utc>, Uuid)>, 
     Ok(Some((ts, c.id)))
 }
 
-fn finalize_ts_page<T>(
+pub(crate) fn finalize_ts_page<T>(
     mut items: Vec<T>,
     limit: u16,
     key_of: impl Fn(&T) -> (DateTime<Utc>, Uuid),
@@ -320,7 +300,10 @@ fn finalize_ts_page<T>(
     Ok((items, next_cursor, has_more))
 }
 
-fn row_to_template_dto(row: &sqlx::postgres::PgRow) -> Result<ScriptTemplateDto, AppError> {
+pub(crate) fn row_to_template_dto(
+    row: &sqlx::postgres::PgRow,
+) -> Result<ScriptTemplateDto, AppError> {
+    let raw_target_ids: Vec<Uuid> = row.try_get("cron_target_node_ids")?;
     Ok(ScriptTemplateDto {
         id: row.try_get("id")?,
         workspace_id: WorkspaceId::from(row.try_get::<Uuid, _>("workspace_id")?),
@@ -336,10 +319,20 @@ fn row_to_template_dto(row: &sqlx::postgres::PgRow) -> Result<ScriptTemplateDto,
             .map(UserId::from),
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
+        cron_expr: row.try_get("cron_expr")?,
+        cron_enabled: row.try_get("cron_enabled")?,
+        cron_target_node_ids: raw_target_ids.into_iter().map(NodeId::from_uuid).collect(),
+        schedule_actor_id: row
+            .try_get::<Option<Uuid>, _>("schedule_actor_id")?
+            .map(UserId::from),
+        last_scheduled_run_at: row.try_get("last_scheduled_run_at")?,
+        next_run_at: row.try_get("next_run_at")?,
     })
 }
 
-fn row_to_run_summary_dto(row: &sqlx::postgres::PgRow) -> Result<ScriptRunSummaryDto, AppError> {
+pub(crate) fn row_to_run_summary_dto(
+    row: &sqlx::postgres::PgRow,
+) -> Result<ScriptRunSummaryDto, AppError> {
     Ok(ScriptRunSummaryDto {
         id: row.try_get("id")?,
         workspace_id: WorkspaceId::from(row.try_get::<Uuid, _>("workspace_id")?),
@@ -363,7 +356,9 @@ fn row_to_run_summary_dto(row: &sqlx::postgres::PgRow) -> Result<ScriptRunSummar
     })
 }
 
-fn row_to_target_dto(row: &sqlx::postgres::PgRow) -> Result<ScriptRunTargetDto, AppError> {
+pub(crate) fn row_to_target_dto(
+    row: &sqlx::postgres::PgRow,
+) -> Result<ScriptRunTargetDto, AppError> {
     Ok(ScriptRunTargetDto {
         id: row.try_get("id")?,
         run_id: row.try_get("run_id")?,
@@ -385,7 +380,7 @@ fn row_to_target_dto(row: &sqlx::postgres::PgRow) -> Result<ScriptRunTargetDto, 
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn audit_script_in_tx(
+pub(crate) async fn audit_script_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     chain_key: &[u8; 32],
     ctx: &RequestAuditCtx,
@@ -414,7 +409,7 @@ async fn audit_script_in_tx(
     Ok(())
 }
 
-async fn fetch_ts_paginated_rows(
+pub(crate) async fn fetch_ts_paginated_rows(
     state: &AppState,
     workspace_id: WorkspaceId,
     table: &str,
@@ -451,208 +446,6 @@ async fn fetch_ts_paginated_rows(
     };
     tx.commit().await?;
     Ok(rows)
-}
-
-/// `GET /api/v1/automation/scripts/templates` (`operator+`).
-#[tracing::instrument(skip(state, query), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id))]
-pub async fn list_script_templates(
-    State(state): State<AppState>,
-    req_id: RequestId,
-    auth: AuthUser,
-    ws: WorkspaceContext,
-    policy: PolicyEngine,
-    Query(query): Query<PaginationQuery>,
-) -> Result<impl IntoResponse, AppError> {
-    policy.require_any_scope(Capability::ScriptsRun, WorkspaceRole::Operator)?;
-    let limit = clamp_limit(query.limit)?;
-    let cursor = decode_ts_cursor(query.cursor.as_deref())?;
-    let rows = fetch_ts_paginated_rows(
-        &state,
-        ws.workspace_id,
-        "script_templates",
-        TEMPLATE_COLS,
-        "updated_at",
-        cursor,
-        limit,
-    )
-    .await?;
-    let items: Vec<ScriptTemplateDto> = rows
-        .iter()
-        .map(row_to_template_dto)
-        .collect::<Result<_, _>>()?;
-    let (items, next_cursor, has_more) = finalize_ts_page(items, limit, |t| (t.updated_at, t.id))?;
-    Ok(paginated_json(&req_id, items, next_cursor, has_more, limit))
-}
-
-/// `POST /api/v1/automation/scripts/templates` (`admin`, `256 KiB` limit).
-#[tracing::instrument(skip(state, ctx, payload), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id))]
-pub async fn create_script_template(
-    State(state): State<AppState>,
-    ctx: RequestAuditCtx,
-    payload: Result<Json<CreateScriptTemplateRequest>, JsonRejection>,
-) -> Result<impl IntoResponse, AppError> {
-    ctx.policy
-        .require_workspace(Capability::ScriptsRun, WorkspaceRole::Admin)?;
-    let req = map_json_rejection(payload)?;
-    let name = validate_label(&req.name, "name", MAX_TEMPLATE_NAME_LEN)?;
-    let description = validate_optional_description(req.description.as_deref())?;
-    let working_dir = validate_optional_working_dir(req.working_dir.as_deref())?;
-    validate_script_spec(&req.script_body, req.timeout_secs, working_dir.as_deref())?;
-
-    let script_sha256 = hex::encode(Sha256::digest(req.script_body.as_bytes()));
-    let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
-    let sql = format!(
-        "INSERT INTO script_templates (workspace_id, name, description, shell, script_body, timeout_secs, working_dir, created_by) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING {TEMPLATE_COLS}"
-    );
-    let row = sqlx::query(&sql)
-        .bind(ctx.ws.workspace_id.as_uuid())
-        .bind(&name)
-        .bind(&description)
-        .bind(req.shell.as_str())
-        .bind(&req.script_body)
-        .bind(i16::try_from(req.timeout_secs).unwrap_or(DEFAULT_SCRIPT_TIMEOUT_SECS as i16))
-        .bind(&working_dir)
-        .bind(ctx.auth.user_id.as_uuid())
-        .fetch_one(&mut *tx)
-        .await?;
-    let dto = row_to_template_dto(&row)?;
-    let tid = dto.id.to_string();
-    audit_script_in_tx(
-        &mut tx,
-        state.audit_chain_key.as_bytes(),
-        &ctx,
-        false,
-        "script.template.created",
-        "script_template",
-        &tid,
-        json!({ "name": dto.name, "shell": dto.shell.as_str(), "timeout_secs": dto.timeout_secs, "script_sha256": script_sha256 }),
-    )
-    .await?;
-    tx.commit().await?;
-    Ok((StatusCode::CREATED, ok_json(&ctx.req_id, dto)))
-}
-
-/// `PUT /api/v1/automation/scripts/templates/{id}` (`admin`, `256 KiB` limit).
-#[tracing::instrument(skip(state, ctx, payload), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id, template_id = %id))]
-pub async fn update_script_template(
-    State(state): State<AppState>,
-    ctx: RequestAuditCtx,
-    Path(id): Path<Uuid>,
-    payload: Result<Json<UpdateScriptTemplateRequest>, JsonRejection>,
-) -> Result<impl IntoResponse, AppError> {
-    ctx.policy
-        .require_workspace(Capability::ScriptsRun, WorkspaceRole::Admin)?;
-    let req = map_json_rejection(payload)?;
-
-    let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
-    let sel = format!(
-        "SELECT {TEMPLATE_COLS} FROM script_templates WHERE id = $1 AND workspace_id = $2 FOR UPDATE"
-    );
-    let existing = row_to_template_dto(
-        &sqlx::query(&sel)
-            .bind(id)
-            .bind(ctx.ws.workspace_id.as_uuid())
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or_else(|| AppError::new(ErrorCode::NotFound, "script template not found"))?,
-    )?;
-
-    let name = match req.name.as_deref() {
-        Some(r) => validate_label(r, "name", MAX_TEMPLATE_NAME_LEN)?,
-        None => existing.name,
-    };
-    let description = if req.clear_description {
-        None
-    } else if let Some(ref r) = req.description {
-        validate_optional_description(Some(r))?
-    } else {
-        existing.description
-    };
-    let shell = req.shell.unwrap_or(existing.shell);
-    let script_body = req.script_body.unwrap_or(existing.script_body);
-    let timeout_secs = req.timeout_secs.unwrap_or(existing.timeout_secs);
-    let working_dir = if req.clear_working_dir {
-        None
-    } else if let Some(ref r) = req.working_dir {
-        validate_optional_working_dir(Some(r))?
-    } else {
-        existing.working_dir
-    };
-    validate_script_spec(&script_body, timeout_secs, working_dir.as_deref())?;
-
-    let script_sha256 = hex::encode(Sha256::digest(script_body.as_bytes()));
-    let upd = format!(
-        "UPDATE script_templates SET name = $3, description = $4, shell = $5, script_body = $6, \
-         timeout_secs = $7, working_dir = $8, updated_at = now() \
-         WHERE id = $1 AND workspace_id = $2 RETURNING {TEMPLATE_COLS}"
-    );
-    let row = sqlx::query(&upd)
-        .bind(id)
-        .bind(ctx.ws.workspace_id.as_uuid())
-        .bind(&name)
-        .bind(&description)
-        .bind(shell.as_str())
-        .bind(&script_body)
-        .bind(i16::try_from(timeout_secs).unwrap_or(DEFAULT_SCRIPT_TIMEOUT_SECS as i16))
-        .bind(&working_dir)
-        .fetch_one(&mut *tx)
-        .await?;
-    let dto = row_to_template_dto(&row)?;
-    let tid = dto.id.to_string();
-    audit_script_in_tx(
-        &mut tx,
-        state.audit_chain_key.as_bytes(),
-        &ctx,
-        false,
-        "script.template.updated",
-        "script_template",
-        &tid,
-        json!({ "name": dto.name, "shell": dto.shell.as_str(), "timeout_secs": dto.timeout_secs, "script_sha256": script_sha256 }),
-    )
-    .await?;
-    tx.commit().await?;
-    Ok(ok_json(&ctx.req_id, dto))
-}
-
-/// `DELETE /api/v1/automation/scripts/templates/{id}` (`admin`).
-#[tracing::instrument(skip(state, ctx), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id, template_id = %id))]
-pub async fn delete_script_template(
-    State(state): State<AppState>,
-    ctx: RequestAuditCtx,
-    Path(id): Path<Uuid>,
-) -> Result<impl IntoResponse, AppError> {
-    ctx.policy
-        .require_workspace(Capability::ScriptsRun, WorkspaceRole::Admin)?;
-    let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
-    let deleted: Option<String> = sqlx::query_scalar(
-        "DELETE FROM script_templates WHERE id = $1 AND workspace_id = $2 RETURNING name",
-    )
-    .bind(id)
-    .bind(ctx.ws.workspace_id.as_uuid())
-    .fetch_optional(&mut *tx)
-    .await?;
-    let Some(name) = deleted else {
-        tx.rollback().await?;
-        return Err(AppError::new(
-            ErrorCode::NotFound,
-            "script template not found",
-        ));
-    };
-    let tid = id.to_string();
-    audit_script_in_tx(
-        &mut tx,
-        state.audit_chain_key.as_bytes(),
-        &ctx,
-        false,
-        "script.template.deleted",
-        "script_template",
-        &tid,
-        json!({ "name": name }),
-    )
-    .await?;
-    tx.commit().await?;
-    Ok(ok_json(&ctx.req_id, json!({ "id": id, "deleted": true })))
 }
 
 struct ResolvedRunSpec {
@@ -731,11 +524,22 @@ pub async fn run_script(
     ctx: RequestAuditCtx,
     payload: Result<Json<RunScriptRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
+    let req = map_json_rejection(payload)?;
+    let detail = execute_script_run_request(&state, &ctx, req).await?;
+    Ok((StatusCode::ACCEPTED, ok_json(&ctx.req_id, detail)))
+}
+
+/// Enforces `ScriptsRun` IAM + Step-Up + mandatory `ACTION_SCRIPT_RUN` 4-Eyes, commits `script_runs`
+/// + `script_run_targets`, and spawns bounded fanout execution (shared by `/scripts/run` & schedule matrix `trigger`).
+pub(crate) async fn execute_script_run_request(
+    state: &AppState,
+    ctx: &RequestAuditCtx,
+    req: RunScriptRequest,
+) -> Result<ScriptRunDetailDto, AppError> {
     ctx.policy
         .require_any_scope(Capability::ScriptsRun, WorkspaceRole::Admin)?;
-    let req = map_json_rejection(payload)?;
     let node_ids = dedup_target_nodes(&req.node_ids)?;
-    let cluster_map = ctx.policy.lookup_node_clusters(&state, &node_ids).await?;
+    let cluster_map = ctx.policy.lookup_node_clusters(state, &node_ids).await?;
     for &node_id in &node_ids {
         ctx.policy.require_node(
             Capability::ScriptsRun,
@@ -750,7 +554,7 @@ pub async fn run_script(
 
     let target_binding = ctx.ws.workspace_id.to_string();
     let peek = StepUpVerified::peek_with_governance(
-        &state,
+        state,
         &ctx.headers,
         &ctx.auth,
         ctx.ws,
@@ -822,7 +626,7 @@ pub async fn run_script(
         }
     };
     let step_up = match StepUpVerified::consume_with_governance(
-        &state,
+        state,
         &ctx.headers,
         &ctx.auth,
         ctx.ws,
@@ -915,7 +719,7 @@ pub async fn run_script(
     audit_script_in_tx(
         &mut tx1,
         state.audit_chain_key.as_bytes(),
-        &ctx,
+        ctx,
         step_up.used_totp,
         "script.run.started",
         "script_run",
@@ -952,17 +756,11 @@ pub async fn run_script(
     };
     tokio::spawn(execute_script_run_fanout(bg, global_permit));
 
-    Ok((
-        StatusCode::ACCEPTED,
-        ok_json(
-            &ctx.req_id,
-            ScriptRunDetailDto {
-                run: run_summary,
-                script_body: spec.script_body,
-                targets: target_dtos,
-            },
-        ),
-    ))
+    Ok(ScriptRunDetailDto {
+        run: run_summary,
+        script_body: spec.script_body,
+        targets: target_dtos,
+    })
 }
 
 /// `GET /api/v1/automation/scripts/runs` (`operator+`, runs on-read stale-run reconciliation).

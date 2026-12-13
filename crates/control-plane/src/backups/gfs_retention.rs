@@ -1,4 +1,4 @@
-//! WORM-safe Grandfather-Father-Son (GFS) snapshot retention (`status = 'archived'` only; zero deletes).
+//! WORM-safe Grandfather-Father-Son (GFS) snapshot retention (`status = 'archived'` only; post-TX delete strictly for `local_nfs` and `s3_standard`, NEVER `s3_worm`).
 
 use std::collections::HashSet;
 use std::path::{Component, Path as FsPath};
@@ -8,7 +8,9 @@ use common::{BackupDestKind, PolicyId, RetentionPolicySpec, WorkspaceId};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
+use crate::backups::net_guard::validate_contained_artifact_uri;
 use crate::backups::parse_dest_kind;
+use crate::backups::s3_auditor::S3AuditorClient;
 use crate::db::begin_workspace_tx;
 use crate::error::AppError;
 
@@ -99,7 +101,9 @@ pub fn select_gfs_expired_ids(
         .collect()
 }
 
-/// Applies GFS retention in PG16 using `status = 'archived'` ONLY (never `DELETE FROM backup_runs`, never `s3:DeleteObject`).
+/// Applies GFS retention in PG16 using `status = 'archived'` ONLY (never `DELETE FROM backup_runs`).
+/// Post-TX object pruning runs only for `local_nfs`; pass an `S3AuditorClient` via
+/// [`apply_gfs_retention_for_policy_with_s3_auditor`] to prune `s3_standard` objects.
 #[tracing::instrument(skip(pool, retention_policy), fields(workspace_id = %workspace_id, policy_id = %policy_id))]
 pub async fn apply_gfs_retention_for_policy(
     pool: &PgPool,
@@ -107,6 +111,29 @@ pub async fn apply_gfs_retention_for_policy(
     policy_id: PolicyId,
     fallback_retention_count: i32,
     retention_policy: &RetentionPolicySpec,
+) -> Result<u64, AppError> {
+    apply_gfs_retention_for_policy_with_s3_auditor(
+        pool,
+        workspace_id,
+        policy_id,
+        fallback_retention_count,
+        retention_policy,
+        None,
+    )
+    .await
+}
+
+/// Applies GFS retention in PG16 using `status = 'archived'` ONLY (preserving `0008` WORM audit FKs).
+/// Post-TX, prunes expired objects strictly for `local_nfs` and `BackupDestKind::S3Standard`
+/// (NEVER issuing any S3 `DELETE` for `BackupDestKind::S3Worm`).
+#[tracing::instrument(skip(pool, retention_policy, s3_auditor), fields(workspace_id = %workspace_id, policy_id = %policy_id))]
+pub async fn apply_gfs_retention_for_policy_with_s3_auditor(
+    pool: &PgPool,
+    workspace_id: WorkspaceId,
+    policy_id: PolicyId,
+    fallback_retention_count: i32,
+    retention_policy: &RetentionPolicySpec,
+    s3_auditor: Option<&S3AuditorClient>,
 ) -> Result<u64, AppError> {
     let mut tx = begin_workspace_tx(pool, workspace_id).await?;
 
@@ -166,30 +193,92 @@ pub async fn apply_gfs_retention_for_policy(
         return Ok(0);
     }
 
-    // WORM preservation (`0006`/`0008`): NEVER DELETE FROM backup_runs and NEVER call s3:DeleteObject.
-    let res = sqlx::query(
+    // WORM preservation (`0006`/`0008`): NEVER DELETE FROM backup_runs (preserves audit FKs).
+    // RETURNING id ensures concurrent retention sweeps only prune objects they actually transitioned.
+    let archived_ids: Vec<Uuid> = sqlx::query_scalar(
         "UPDATE backup_runs SET status = 'archived' \
-         WHERE workspace_id = $1 AND id = ANY($2::uuid[]) AND status = 'succeeded'",
+         WHERE workspace_id = $1 AND id = ANY($2::uuid[]) AND status = 'succeeded' \
+         RETURNING id",
     )
     .bind(workspace_id.as_uuid())
     .bind(&expired_ids)
-    .execute(&mut *tx)
+    .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
 
-    if dest_kind == BackupDestKind::LocalNfs {
-        let expired_set: HashSet<Uuid> = expired_ids.into_iter().collect();
-        let expired_paths: Vec<String> = uri_by_id
-            .into_iter()
-            .filter(|(id, _)| expired_set.contains(id))
-            .filter_map(|(_, uri)| uri)
-            .collect();
-        if !expired_paths.is_empty() {
-            cleanup_local_nfs_artifacts(dest_uri, expired_paths).await;
+    let archived_count = u64::try_from(archived_ids.len()).unwrap_or(0);
+    let archived_set: HashSet<Uuid> = archived_ids.into_iter().collect();
+    let expired_uris: Vec<String> = uri_by_id
+        .into_iter()
+        .filter(|(id, _)| archived_set.contains(id))
+        .filter_map(|(_, uri)| uri)
+        .filter(|uri| !uri.trim().is_empty())
+        .collect();
+
+    match dest_kind {
+        // Explicit WORM compliance guard: NEVER issue any S3 DELETE against `s3_worm` buckets.
+        BackupDestKind::S3Worm => {}
+        BackupDestKind::S3Standard => {
+            if !expired_uris.is_empty() {
+                if let Some(auditor) = s3_auditor {
+                    cleanup_s3_standard_artifacts(
+                        auditor,
+                        workspace_id,
+                        policy_id,
+                        &dest_uri,
+                        expired_uris,
+                    )
+                    .await;
+                } else {
+                    tracing::warn!(
+                        workspace_id = %workspace_id,
+                        policy_id = %policy_id,
+                        expired_count = expired_uris.len(),
+                        "skipping s3_standard object pruning because S3 auditor client is not configured"
+                    );
+                }
+            }
+        }
+        BackupDestKind::LocalNfs => {
+            if !expired_uris.is_empty() {
+                cleanup_local_nfs_artifacts(dest_uri, expired_uris).await;
+            }
         }
     }
 
-    Ok(res.rows_affected())
+    Ok(archived_count)
+}
+
+async fn cleanup_s3_standard_artifacts(
+    auditor: &S3AuditorClient,
+    workspace_id: WorkspaceId,
+    policy_id: PolicyId,
+    dest_uri: &str,
+    uris: Vec<String>,
+) {
+    for uri in uris {
+        if let Err(err) =
+            validate_contained_artifact_uri(BackupDestKind::S3Standard, dest_uri, &uri)
+        {
+            tracing::warn!(
+                workspace_id = %workspace_id,
+                policy_id = %policy_id,
+                artifact_uri = %uri,
+                error = ?err,
+                "skipping s3_standard retention delete for artifact_uri outside policy dest_uri"
+            );
+            continue;
+        }
+        if let Err(err) = auditor.delete_object_standard(&uri).await {
+            tracing::warn!(
+                workspace_id = %workspace_id,
+                policy_id = %policy_id,
+                artifact_uri = %uri,
+                error = ?err,
+                "ignoring s3_standard retention object delete error; PG archival preserved"
+            );
+        }
+    }
 }
 
 async fn cleanup_local_nfs_artifacts(dest_dir: String, paths: Vec<String>) {

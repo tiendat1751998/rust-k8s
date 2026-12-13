@@ -21,11 +21,11 @@ use crate::AppState;
 use crate::alerts::NotifierClient;
 use crate::alerts::channels::{
     is_masked_secret_placeholder, mask_channel_secret, validate_discord_webhook_url_str,
-    validate_slack_webhook_url_str, validate_smtp_password_str, validate_smtp_username_str,
-    validate_telegram_bot_token_str, validate_telegram_chat_id_str, validate_to_emails_list,
-    validate_webhook_secret_str, validate_webhook_url_str,
+    validate_pagerduty_routing_key_str, validate_slack_webhook_url_str, validate_smtp_password_str,
+    validate_smtp_username_str, validate_telegram_bot_token_str, validate_telegram_chat_id_str,
+    validate_to_emails_list, validate_webhook_secret_str, validate_webhook_url_str,
 };
-use crate::alerts::notifiers::NotifierError;
+use crate::alerts::notifiers::{NotifierError, PagerDutyEventAction};
 use crate::alerts::rules::map_json_rejection;
 use crate::alerts::smtp::{
     SmtpConfig, SmtpTlsMode, validate_email_addr, validate_smtp_host, validate_smtp_port,
@@ -393,6 +393,7 @@ pub enum ChannelKind {
     Slack,
     Discord,
     Email,
+    Pagerduty,
 }
 
 impl ChannelKind {
@@ -403,6 +404,7 @@ impl ChannelKind {
             Self::Slack => "slack",
             Self::Discord => "discord",
             Self::Email => "email",
+            Self::Pagerduty => "pagerduty",
         }
     }
 }
@@ -534,6 +536,66 @@ pub(crate) fn resolve_masked_secret(
     }
 }
 
+/// HTTP payload accepted by `POST /api/v1/settings/channels/test` (superset of [`TestChannelRequest`]).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TestChannelHttpPayload {
+    #[serde(alias = "kind")]
+    channel: ChannelKind,
+    #[serde(default)]
+    webhook_url: Option<String>,
+    #[serde(default, alias = "webhook_secret_masked")]
+    webhook_secret: Option<SecretString>,
+    #[serde(default, alias = "telegram_bot_token_masked")]
+    telegram_bot_token: Option<SecretString>,
+    #[serde(default)]
+    telegram_chat_id: Option<String>,
+    #[serde(default, alias = "slack_webhook_url_masked")]
+    slack_webhook_url: Option<SecretString>,
+    #[serde(default, alias = "discord_webhook_url_masked")]
+    discord_webhook_url: Option<SecretString>,
+    #[serde(default)]
+    smtp_host: Option<String>,
+    #[serde(default)]
+    smtp_port: Option<u16>,
+    #[serde(default)]
+    smtp_tls_mode: Option<String>,
+    #[serde(default)]
+    smtp_username: Option<String>,
+    #[serde(default, alias = "smtp_password_masked")]
+    smtp_password: Option<SecretString>,
+    #[serde(default, alias = "from_email")]
+    smtp_from_email: Option<String>,
+    #[serde(default, alias = "to_emails")]
+    smtp_to_emails: Option<Vec<String>>,
+    #[serde(default, alias = "pagerduty_routing_key_masked")]
+    pagerduty_routing_key: Option<SecretString>,
+}
+
+impl TestChannelHttpPayload {
+    fn into_parts(self) -> (TestChannelRequest, Option<SecretString>) {
+        (
+            TestChannelRequest {
+                channel: self.channel,
+                webhook_url: self.webhook_url,
+                webhook_secret: self.webhook_secret,
+                telegram_bot_token: self.telegram_bot_token,
+                telegram_chat_id: self.telegram_chat_id,
+                slack_webhook_url: self.slack_webhook_url,
+                discord_webhook_url: self.discord_webhook_url,
+                smtp_host: self.smtp_host,
+                smtp_port: self.smtp_port,
+                smtp_tls_mode: self.smtp_tls_mode,
+                smtp_username: self.smtp_username,
+                smtp_password: self.smtp_password,
+                smtp_from_email: self.smtp_from_email,
+                smtp_to_emails: self.smtp_to_emails,
+            },
+            self.pagerduty_routing_key,
+        )
+    }
+}
+
 /// `POST /api/v1/settings/channels/test` (`admin`) — Executes SSRF-hardened delivery strictly outside DB TX.
 #[tracing::instrument(skip(state, payload), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id))]
 pub async fn test_channel(
@@ -543,10 +605,10 @@ pub async fn test_channel(
     auth: AuthUser,
     ws: WorkspaceContext,
     policy: PolicyEngine,
-    payload: Result<Json<TestChannelRequest>, JsonRejection>,
+    payload: Result<Json<TestChannelHttpPayload>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
     policy.require_workspace(Capability::SettingsManage, WorkspaceRole::Admin)?;
-    let req = map_json_rejection(payload)?;
+    let (req, pagerduty_routing_key) = map_json_rejection(payload)?.into_parts();
 
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     let stored_opt: Option<sqlx::types::Json<serde_json::Value>> =
@@ -562,8 +624,19 @@ pub async fn test_channel(
     let stored =
         crate::crypto::decrypt_settings_secrets(&state.crypto, ws.workspace_id, &stored_raw)
             .await?;
-    let notifier = NotifierClient::from_config(&state.config);
-    let outcome = execute_channel_test(&notifier, ws.workspace_id, &stored, &req).await;
+    let notifier = if req.channel == ChannelKind::Pagerduty {
+        NotifierClient::from_config_for_trusted_pagerduty(&state.config)
+    } else {
+        NotifierClient::from_config(&state.config)
+    };
+    let outcome = execute_channel_test_inner(
+        &notifier,
+        ws.workspace_id,
+        &stored,
+        &req,
+        pagerduty_routing_key.as_ref(),
+    )
+    .await;
 
     let ok_flag = outcome.is_ok();
     let latency_ms = outcome.as_ref().map_or(0, |o| o.latency_ms);
@@ -593,12 +666,22 @@ pub async fn test_channel(
     Ok(ok_json(&req_id, outcome?))
 }
 
-/// Runs one synthetic Webhook or Telegram delivery using `NotifierClient` outside any DB TX.
+/// Runs one synthetic notification channel delivery using `NotifierClient` outside any DB TX.
 pub async fn execute_channel_test(
     notifier: &NotifierClient,
     workspace_id: WorkspaceId,
     stored_settings: &serde_json::Value,
     req: &TestChannelRequest,
+) -> Result<ChannelTestOutcome, AppError> {
+    execute_channel_test_inner(notifier, workspace_id, stored_settings, req, None).await
+}
+
+async fn execute_channel_test_inner(
+    notifier: &NotifierClient,
+    workspace_id: WorkspaceId,
+    stored_settings: &serde_json::Value,
+    req: &TestChannelRequest,
+    pagerduty_routing_key: Option<&SecretString>,
 ) -> Result<ChannelTestOutcome, AppError> {
     let started = Instant::now();
     let res = match req.channel {
@@ -823,6 +906,41 @@ pub async fn execute_channel_test(
                     &smtp_cfg,
                     "k8sagents-rust synthetic notification test",
                     "This is a synthetic alert channel verification message from k8sagents-rust.",
+                )
+                .await
+        }
+        ChannelKind::Pagerduty => {
+            let prev = non_empty_str(stored_settings.get("pagerduty_routing_key"));
+            let routing_key = resolve_masked_secret(
+                prev.as_deref(),
+                pagerduty_routing_key.map(Some),
+                prev.is_some(),
+                false,
+                "pagerduty_routing_key",
+                validate_pagerduty_routing_key_str,
+            )?
+            .ok_or_else(|| {
+                AppError::new(
+                    ErrorCode::InvalidInput,
+                    "pagerduty_routing_key is not configured",
+                )
+            })?;
+            let dedup_key = format!("k8sagents-test-{workspace_id}");
+            let payload = serde_json::json!({
+                "summary": "k8sagents-rust synthetic notification test",
+                "source": "k8sagents-control-plane",
+                "severity": "info",
+                "custom_details": {
+                    "event": "settings.channel_test",
+                    "workspace_id": workspace_id,
+                },
+            });
+            notifier
+                .send_pagerduty_event(
+                    &SecretString::from(routing_key),
+                    PagerDutyEventAction::Trigger,
+                    &dedup_key,
+                    Some(&payload),
                 )
                 .await
         }

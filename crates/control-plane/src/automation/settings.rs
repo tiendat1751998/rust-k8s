@@ -40,7 +40,7 @@ pub use crate::automation::effective_policy::{
 };
 use crate::automation::settings_channels::{
     ExtendedChannelInputs, deserialize_double_option_u16, deserialize_double_option_vec_str,
-    mask_extended_channels, merge_extended_channels,
+    mask_extended_channels, merge_extended_channels, merge_pagerduty_channel,
 };
 use crate::backups::validate_x25519_public_key;
 #[cfg(any(test, feature = "test-support"))]
@@ -121,6 +121,7 @@ pub fn mask_workspace_settings_with_policy(
         smtp_password_masked: ext.smtp_password_masked,
         smtp_from_email: ext.smtp_from_email,
         smtp_to_emails: ext.smtp_to_emails,
+        pagerduty_routing_key_masked: ext.pagerduty_routing_key_masked,
         require_mfa: policy.require_mfa,
         require_four_eyes: policy.require_four_eyes,
         governance_mode: GovernanceMode::TeamFourEyes,
@@ -245,6 +246,10 @@ fn merge_settings_json_with_bounds(
             smtp_from_email: req.smtp_from_email.as_ref().map(|o| o.as_deref()),
             smtp_to_emails: req.smtp_to_emails.as_ref().map(|o| o.as_deref()),
         },
+    )?;
+    merge_pagerduty_channel(
+        &mut map,
+        req.pagerduty_routing_key.as_ref().map(|o| o.as_ref()),
     )?;
 
     if let Some(require_mfa) = req.require_mfa {
@@ -745,6 +750,7 @@ pub async fn update_settings(
                 "has_webhook_secret": next_settings.get("webhook_secret").is_some(),
                 "has_telegram": next_settings.get("telegram_bot_token").is_some()
                     && next_settings.get("telegram_chat_id").is_some(),
+                "has_pagerduty": next_settings.get("pagerduty_routing_key").is_some(),
             }),
             ip_addr,
         },
@@ -962,6 +968,8 @@ pub struct WorkspaceSettingsDto {
     #[serde(default)]
     pub smtp_to_emails: Vec<String>,
     #[serde(default)]
+    pub pagerduty_routing_key_masked: Option<String>,
+    #[serde(default)]
     pub require_mfa: bool,
     #[serde(default)]
     pub require_four_eyes: bool,
@@ -1069,6 +1077,12 @@ pub struct UpdateWorkspaceSettingsRequest {
     pub smtp_from_email: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_double_option_vec_str")]
     pub smtp_to_emails: Option<Option<Vec<String>>>,
+    #[serde(
+        default,
+        alias = "pagerduty_routing_key_masked",
+        deserialize_with = "deserialize_double_option_secret"
+    )]
+    pub pagerduty_routing_key: Option<Option<SecretString>>,
     #[serde(default)]
     pub require_mfa: Option<bool>,
     #[serde(default)]
@@ -1126,6 +1140,13 @@ impl fmt::Debug for UpdateWorkspaceSettingsRequest {
                     .map(|inner| inner.as_ref().map(|_| "[REDACTED]")),
             )
             .field("telegram_chat_id", &self.telegram_chat_id)
+            .field(
+                "pagerduty_routing_key",
+                &self
+                    .pagerduty_routing_key
+                    .as_ref()
+                    .map(|inner| inner.as_ref().map(|_| "[REDACTED]")),
+            )
             .field("require_mfa", &self.require_mfa)
             .field("require_four_eyes", &self.require_four_eyes)
             .field("governance_mode", &self.governance_mode)

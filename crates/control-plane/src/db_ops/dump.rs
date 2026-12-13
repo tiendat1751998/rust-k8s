@@ -175,8 +175,8 @@ async fn resolve_dump_s3_uri(
     let mut tx = begin_workspace_tx(&state.pool, ws_id).await?;
     let policy_uri: Option<String> = sqlx::query_scalar(
         "SELECT dest_uri FROM backup_policies \
-         WHERE workspace_id = $1 AND dest_kind = 's3_worm' AND enabled = true \
-         ORDER BY (node_id = $2) DESC, created_at DESC LIMIT 1",
+         WHERE workspace_id = $1 AND dest_kind IN ('s3_worm', 's3_standard') AND enabled = true \
+         ORDER BY (node_id = $2) DESC, (dest_kind = 's3_worm') DESC, created_at DESC LIMIT 1",
     )
     .bind(ws_id.as_uuid())
     .bind(node_id.as_uuid())

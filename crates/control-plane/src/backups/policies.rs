@@ -4,31 +4,33 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use base64::Engine as _;
-use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD as B64_URL};
 use chrono::{DateTime, Utc};
 use common::{
     BackupDestKind, BackupDriver, BackupDriverOptions, BackupJobPhase, BackupRunId, Capability,
-    DEFAULT_BACKUP_TIMEOUT_SECS, DomainError, ErrorCode, MAX_BACKUP_BWLIMIT_KBPS,
+    ClusterId, DEFAULT_BACKUP_TIMEOUT_SECS, DomainError, ErrorCode, MAX_BACKUP_BWLIMIT_KBPS,
     MAX_BACKUP_TIMEOUT_SECS, MIN_BACKUP_BWLIMIT_KBPS, MIN_BACKUP_TIMEOUT_SECS, NodeId, PageCursor,
     PolicyId, RetentionPolicySpec, SecretRefName, WorkspaceId, clamp_limit,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
 use sqlx::{Postgres, QueryBuilder, Row};
-use subtle::ConstantTimeEq;
 use uuid::Uuid;
-use zeroize::Zeroizing;
 
 use crate::AppState;
 use crate::approvals::{
-    ACTION_BACKUP_POLICY_DELETE, canonical_payload_sha256,
+    ACTION_BACKUP_ETCD_POLICY_MUTATE, ACTION_BACKUP_POLICY_DELETE, GovernanceApprovalAudit,
+    build_backup_policy_etcd_upsert_approval_payload, canonical_payload_sha256,
     consume_four_eyes_defer_audit_in_tx_with_governance,
+    consume_mandatory_four_eyes_defer_audit_in_tx_with_governance,
 };
-use crate::auth::policy::PolicyEngine;
+use crate::auth::policy::{PolicyEngine, PolicyResource};
 use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
 pub use crate::backups::cron_schedule::{CronSchedule, next_cron_after, validate_cron_expr};
+pub use crate::backups::policy_validation::{
+    parse_x25519_key_b32, validate_dest_uri, validate_docker_volume_name, validate_policy_name,
+    validate_target_path_or_db, validate_x25519_public_key,
+};
 use crate::backups::runs::dispatch_backup_policy;
 use crate::backups::{
     BackupPolicyDto, BackupRunDto, BackupTriggerKind, dest_kind_as_str, driver_as_str,
@@ -44,18 +46,29 @@ async fn ensure_node_in_workspace(
     tx: &mut sqlx::Transaction<'_, Postgres>,
     workspace_id: WorkspaceId,
     node_id: NodeId,
-) -> Result<(), AppError> {
-    let exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM nodes WHERE id = $1 AND workspace_id = $2)",
-    )
-    .bind(node_id.as_uuid())
-    .bind(workspace_id.as_uuid())
-    .fetch_one(&mut **tx)
-    .await?;
-    if !exists {
+) -> Result<Option<ClusterId>, AppError> {
+    let row = sqlx::query("SELECT cluster_id FROM nodes WHERE id = $1 AND workspace_id = $2")
+        .bind(node_id.as_uuid())
+        .bind(workspace_id.as_uuid())
+        .fetch_optional(&mut **tx)
+        .await?;
+    let Some(row) = row else {
         return Err(AppError::new(
             ErrorCode::InvalidInput,
             "target node does not exist in active workspace",
+        ));
+    };
+    Ok(row
+        .try_get::<Option<Uuid>, _>("cluster_id")?
+        .map(ClusterId::from_uuid))
+}
+
+pub(crate) fn require_unrestricted_etcd_admin(policy: &PolicyEngine) -> Result<(), AppError> {
+    policy.require_workspace_admin()?;
+    if policy.is_custom_policy_only() {
+        return Err(AppError::new(
+            ErrorCode::Forbidden,
+            "etcd backup policy mutations require an unrestricted workspace admin",
         ));
     }
     Ok(())
@@ -160,28 +173,188 @@ pub async fn get_policy(
     Ok(ok_json(&req_id, row_to_policy_dto(&row)?))
 }
 
-/// `POST /api/v1/backups/policies` (`admin`).
-#[tracing::instrument(skip(state, req), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id))]
+/// Consumes mandatory `v17` 4-Eyes + Step-Up governance for `BackupDriver::Etcd` mutations
+/// (shared by `create_policy`, `update_policy`, and Schedule Matrix `pause`/`resume`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn consume_etcd_policy_gov_for_fields_in_tx(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    state: &AppState,
+    ctx: &RequestAuditCtx,
+    node_id: NodeId,
+    existing_policy_id: Option<PolicyId>,
+    name: &str,
+    target_path_or_db: &str,
+    secret_ref: &str,
+    x25519_public_key: &str,
+    dest_kind: BackupDestKind,
+    dest_uri: &str,
+    cron_expr: &str,
+    peeked_totp: bool,
+) -> Result<(GovernanceApprovalAudit, bool), AppError> {
+    let target_binding = match existing_policy_id {
+        Some(pid) => pid.to_string(),
+        None => node_id.to_string(),
+    };
+    let payload = build_backup_policy_etcd_upsert_approval_payload(
+        node_id,
+        existing_policy_id,
+        name,
+        target_path_or_db,
+        secret_ref,
+        x25519_public_key,
+        dest_kind,
+        dest_uri,
+        cron_expr,
+    );
+    let payload_sha256 = canonical_payload_sha256(&payload);
+    let approval_audit = consume_mandatory_four_eyes_defer_audit_in_tx_with_governance(
+        tx,
+        ctx.ws.workspace_id,
+        ctx.auth.user_id,
+        ctx.ws.role,
+        ctx.auth.session_id.is_some(),
+        ctx.req_id.as_uuid(),
+        ctx.ip_addr,
+        &ctx.headers,
+        ACTION_BACKUP_ETCD_POLICY_MUTATE,
+        &target_binding,
+        &payload_sha256,
+        peeked_totp,
+    )
+    .await?;
+    let step_up = StepUpVerified::consume_with_governance_in_tx(
+        tx,
+        state,
+        &ctx.headers,
+        &ctx.auth,
+        ctx.ws,
+        Some((ACTION_BACKUP_ETCD_POLICY_MUTATE, &target_binding)),
+    )
+    .await?;
+    Ok((approval_audit, step_up.used_totp))
+}
+
+/// Consumes mandatory `v17` 4-Eyes + Step-Up governance for `BackupDriver::Etcd` create/update.
+async fn consume_etcd_policy_gov_in_tx(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    state: &AppState,
+    ctx: &RequestAuditCtx,
+    valid: &ValidatedPolicyInput,
+    existing_policy_id: Option<PolicyId>,
+    peeked_totp: bool,
+) -> Result<(GovernanceApprovalAudit, bool), AppError> {
+    consume_etcd_policy_gov_for_fields_in_tx(
+        tx,
+        state,
+        ctx,
+        valid.node_id,
+        existing_policy_id,
+        &valid.name,
+        &valid.target_path_or_db,
+        valid.secret_ref.as_str(),
+        &valid.x25519_public_key,
+        valid.dest_kind,
+        &valid.dest_uri,
+        &valid.cron_expr,
+        peeked_totp,
+    )
+    .await
+}
+
+fn normalize_optional_volume_name(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn merge_create_docker_volume_name(
+    mut http_req: CreateBackupPolicyHttpRequest,
+) -> Result<CreateBackupPolicyRequest, AppError> {
+    let top_vol = normalize_optional_volume_name(http_req.docker_volume_name.as_deref());
+    let opt_vol = http_req
+        .inner
+        .driver_options
+        .as_ref()
+        .and_then(|o| normalize_optional_volume_name(o.docker_volume_name.as_deref()));
+    let effective = match (top_vol, opt_vol) {
+        (Some(a), Some(b)) if a != b => {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "conflicting docker_volume_name between top-level and driver_options",
+            ));
+        }
+        (Some(a), _) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    if let Some(ref vol) = effective {
+        let mut opts = http_req.inner.driver_options.unwrap_or_default();
+        opts.docker_volume_name = Some(vol.clone());
+        http_req.inner.driver_options = Some(opts);
+        if http_req.inner.driver == BackupDriver::VolumeDir
+            && http_req.inner.target_path_or_db.trim().is_empty()
+        {
+            http_req.inner.target_path_or_db = format!("/var/lib/docker/volumes/{vol}/_data");
+        }
+    } else if let Some(ref mut opts) = http_req.inner.driver_options {
+        opts.docker_volume_name = None;
+    }
+    Ok(http_req.inner)
+}
+
+/// `POST /api/v1/backups/policies` (`admin`; `etcd` additionally requires uncapped `Admin` + `StepUpVerified` + `v17` 4-Eyes).
+#[tracing::instrument(skip(state, ctx, http_req), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id))]
 pub async fn create_policy(
     State(state): State<AppState>,
-    req_id: RequestId,
-    auth: AuthUser,
-    ws: WorkspaceContext,
-    policy: PolicyEngine,
-    ClientIp(ip_addr): ClientIp,
-    Json(req): Json<CreateBackupPolicyRequest>,
+    ctx: RequestAuditCtx,
+    Json(http_req): Json<CreateBackupPolicyHttpRequest>,
 ) -> Result<impl IntoResponse, AppError> {
-    policy.require_workspace(Capability::BackupsWrite, WorkspaceRole::Admin)?;
-    if req.driver == BackupDriver::Etcd {
-        return Err(AppError::new(
-            ErrorCode::UnprocessableEntity,
-            "etcd backup driver is pending Wave 9.2 4-Eyes and agent activation",
-        ));
-    }
+    ctx.policy
+        .require_any_scope(Capability::BackupsWrite, WorkspaceRole::Admin)?;
+    let req = merge_create_docker_volume_name(http_req)?;
     let valid = validate_create_policy_request(&req)?;
+    ctx.policy
+        .require_node_lookup(
+            &state,
+            Capability::BackupsWrite,
+            valid.node_id,
+            WorkspaceRole::Admin,
+        )
+        .await?;
 
-    let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
-    ensure_node_in_workspace(&mut tx, ws.workspace_id, valid.node_id).await?;
+    let peeked_totp = if valid.driver == BackupDriver::Etcd {
+        require_unrestricted_etcd_admin(&ctx.policy)?;
+        let target_binding = valid.node_id.to_string();
+        StepUpVerified::peek_with_governance(
+            &state,
+            &ctx.headers,
+            &ctx.auth,
+            ctx.ws,
+            Some((ACTION_BACKUP_ETCD_POLICY_MUTATE, &target_binding)),
+        )
+        .await?
+        .used_totp
+    } else {
+        false
+    };
+
+    let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
+    let node_cluster_id =
+        ensure_node_in_workspace(&mut tx, ctx.ws.workspace_id, valid.node_id).await?;
+    ctx.policy.require_node(
+        Capability::BackupsWrite,
+        valid.node_id,
+        node_cluster_id,
+        WorkspaceRole::Admin,
+    )?;
+
+    let (four_eyes_audit, step_up_used) = if valid.driver == BackupDriver::Etcd {
+        let (audit, used) =
+            consume_etcd_policy_gov_in_tx(&mut tx, &state, &ctx, &valid, None, peeked_totp).await?;
+        (Some(audit), used)
+    } else {
+        (None, false)
+    };
 
     let retention_json = serde_json::to_value(&valid.retention_policy).map_err(|err| {
         AppError::new(
@@ -201,13 +374,14 @@ pub async fn create_policy(
         "INSERT INTO backup_policies \
          (id, workspace_id, node_id, name, driver, target_path_or_db, secret_ref, \
           x25519_public_key, dest_kind, dest_uri, cron_expr, retention_count, enabled, \
-          next_run_at, timeout_secs, bwlimit_kbps, auto_verify, retention_policy, driver_options) \
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19) \
+          next_run_at, timeout_secs, bwlimit_kbps, auto_verify, retention_policy, driver_options, \
+          docker_volume_name) \
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20) \
          RETURNING {POLICY_COLUMNS}"
     );
     let row = sqlx::query(&sql)
         .bind(policy_id.as_uuid())
-        .bind(ws.workspace_id.as_uuid())
+        .bind(ctx.ws.workspace_id.as_uuid())
         .bind(valid.node_id.as_uuid())
         .bind(&valid.name)
         .bind(driver_as_str(valid.driver))
@@ -225,18 +399,24 @@ pub async fn create_policy(
         .bind(valid.auto_verify)
         .bind(retention_json)
         .bind(options_json)
+        .bind(&valid.docker_volume_name)
         .fetch_one(&mut *tx)
         .await?;
 
     let dto = row_to_policy_dto(&row)?;
+    if let Some(audit) = four_eyes_audit {
+        audit
+            .record(&mut tx, state.audit_chain_key.as_bytes())
+            .await?;
+    }
     record_audit_event(
         &mut tx,
         state.audit_chain_key.as_bytes(),
         AuditEventInsert {
-            workspace_id: ws.workspace_id,
-            actor_user_id: Some(auth.user_id),
-            request_id: req_id.as_uuid(),
-            step_up: false,
+            workspace_id: ctx.ws.workspace_id,
+            actor_user_id: Some(ctx.auth.user_id),
+            request_id: ctx.req_id.as_uuid(),
+            step_up: step_up_used,
             action: "backup_policy.created",
             target_type: "backup_policy",
             target_id: &dto.id.to_string(),
@@ -245,17 +425,18 @@ pub async fn create_policy(
                 "driver": dto.driver,
                 "dest_kind": dto.dest_kind,
                 "retention_count": dto.retention_count,
+                "docker_volume_name": dto.docker_volume_name,
             }),
-            ip_addr,
+            ip_addr: ctx.ip_addr,
         },
     )
     .await?;
     tx.commit().await?;
 
-    Ok((StatusCode::CREATED, ok_json(&req_id, dto)))
+    Ok((StatusCode::CREATED, ok_json(&ctx.req_id, dto)))
 }
 
-/// `PUT /api/v1/backups/policies/{id}` (`backups:write` / `admin`).
+/// `PUT /api/v1/backups/policies/{id}` (`backups:write` / `admin`; `etcd` additionally requires uncapped `Admin` + `StepUpVerified` + `v17` 4-Eyes).
 #[tracing::instrument(skip(state, ctx, req), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id, policy_id = %policy_id))]
 pub async fn update_policy(
     State(state): State<AppState>,
@@ -263,27 +444,131 @@ pub async fn update_policy(
     Path(policy_id): Path<PolicyId>,
     Json(req): Json<UpdateBackupPolicyRequest>,
 ) -> Result<impl IntoResponse, AppError> {
-    let RequestAuditCtx {
-        req_id,
-        ip_addr,
-        auth,
-        ws,
-        policy,
-        ..
-    } = ctx;
-    policy.require_workspace(Capability::BackupsWrite, WorkspaceRole::Admin)?;
-    let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
+    ctx.policy
+        .require_any_scope(Capability::BackupsWrite, WorkspaceRole::Admin)?;
+
+    // Peek existing driver + node_id in a short read TX so node auth & Step-Up peek happen strictly before row locks.
+    let (pre_driver, pre_node_id): (BackupDriver, NodeId) = {
+        let mut rtx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
+        let row = sqlx::query(
+            "SELECT driver, node_id FROM backup_policies WHERE id = $1 AND workspace_id = $2",
+        )
+        .bind(policy_id.as_uuid())
+        .bind(ctx.ws.workspace_id.as_uuid())
+        .fetch_optional(&mut *rtx)
+        .await?;
+        rtx.commit().await?;
+        let Some(row) = row else {
+            if !ctx.policy.allows(
+                Capability::BackupsWrite,
+                PolicyResource::Workspace,
+                WorkspaceRole::Admin,
+            ) {
+                return Err(AppError::new(
+                    ErrorCode::Forbidden,
+                    "insufficient permissions for backup policy",
+                ));
+            }
+            return Err(AppError::new(
+                ErrorCode::NotFound,
+                "backup policy not found",
+            ));
+        };
+        (
+            parse_driver(&row.try_get::<String, _>("driver")?)?,
+            NodeId::from_uuid(row.try_get::<Uuid, _>("node_id")?),
+        )
+    };
+    ctx.policy
+        .require_node_lookup(
+            &state,
+            Capability::BackupsWrite,
+            pre_node_id,
+            WorkspaceRole::Admin,
+        )
+        .await?;
+    if let Some(target_nid) = req.node_id
+        && target_nid != pre_node_id
+    {
+        ctx.policy
+            .require_node_lookup(
+                &state,
+                Capability::BackupsWrite,
+                target_nid,
+                WorkspaceRole::Admin,
+            )
+            .await?;
+    }
+    let policy_target = policy_id.to_string();
+    let peeked_totp = if pre_driver == BackupDriver::Etcd || req.driver == Some(BackupDriver::Etcd)
+    {
+        require_unrestricted_etcd_admin(&ctx.policy)?;
+        StepUpVerified::peek_with_governance(
+            &state,
+            &ctx.headers,
+            &ctx.auth,
+            ctx.ws,
+            Some((ACTION_BACKUP_ETCD_POLICY_MUTATE, &policy_target)),
+        )
+        .await?
+        .used_totp
+    } else {
+        false
+    };
+
+    let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
     let fetch_sql = format!(
         "SELECT {POLICY_COLUMNS} FROM backup_policies WHERE id = $1 AND workspace_id = $2 FOR UPDATE"
     );
     let existing = row_to_policy_dto(
         &sqlx::query(&fetch_sql)
             .bind(policy_id.as_uuid())
-            .bind(ws.workspace_id.as_uuid())
+            .bind(ctx.ws.workspace_id.as_uuid())
             .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(|| AppError::new(ErrorCode::NotFound, "backup policy not found"))?,
     )?;
+
+    let explicit_opt_vol = req
+        .driver_options
+        .as_ref()
+        .and_then(|o| normalize_optional_volume_name(o.docker_volume_name.as_deref()));
+    let mut next_opts = req
+        .driver_options
+        .unwrap_or_else(|| existing.driver_options.clone());
+    match req.docker_volume_name {
+        Some(Some(raw)) => {
+            let top_vol = normalize_optional_volume_name(Some(&raw));
+            if let (Some(a), Some(b)) = (&top_vol, &explicit_opt_vol)
+                && a != b
+            {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    "conflicting docker_volume_name between top-level and driver_options",
+                ));
+            }
+            if top_vol.is_none() && explicit_opt_vol.is_some() {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    "conflicting docker_volume_name between top-level and driver_options",
+                ));
+            }
+            next_opts.docker_volume_name = top_vol;
+        }
+        Some(None) => {
+            if explicit_opt_vol.is_some() {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    "conflicting docker_volume_name between top-level null and driver_options",
+                ));
+            }
+            next_opts.docker_volume_name = None;
+        }
+        None => {
+            next_opts.docker_volume_name =
+                normalize_optional_volume_name(next_opts.docker_volume_name.as_deref());
+        }
+    }
 
     let merged = CreateBackupPolicyRequest {
         node_id: req.node_id.unwrap_or(existing.node_id),
@@ -310,20 +595,53 @@ pub async fn update_policy(
             req.retention_policy
                 .unwrap_or_else(|| existing.retention_policy.clone()),
         ),
-        driver_options: Some(
-            req.driver_options
-                .unwrap_or_else(|| existing.driver_options.clone()),
-        ),
+        driver_options: Some(next_opts),
     };
-    if existing.driver == BackupDriver::Etcd || merged.driver == BackupDriver::Etcd {
-        tx.rollback().await?;
+    let valid = validate_create_policy_request(&merged)?;
+    // WORM immutability invariant: once a policy targets `s3_worm`, it MUST NOT be downgraded
+    // to a prunable destination (`s3_standard` / `local_nfs`) via `PUT`.
+    if existing.dest_kind == BackupDestKind::S3Worm && valid.dest_kind != BackupDestKind::S3Worm {
         return Err(AppError::new(
-            ErrorCode::UnprocessableEntity,
-            "etcd backup driver is pending Wave 9.2 4-Eyes and agent activation",
+            ErrorCode::Conflict,
+            "cannot downgrade an immutable s3_worm backup policy to a prunable destination",
         ));
     }
-    let valid = validate_create_policy_request(&merged)?;
-    ensure_node_in_workspace(&mut tx, ws.workspace_id, valid.node_id).await?;
+
+    let existing_cluster_id =
+        ensure_node_in_workspace(&mut tx, ctx.ws.workspace_id, existing.node_id).await?;
+    ctx.policy.require_node(
+        Capability::BackupsWrite,
+        existing.node_id,
+        existing_cluster_id,
+        WorkspaceRole::Admin,
+    )?;
+    if valid.node_id != existing.node_id {
+        let target_cluster_id =
+            ensure_node_in_workspace(&mut tx, ctx.ws.workspace_id, valid.node_id).await?;
+        ctx.policy.require_node(
+            Capability::BackupsWrite,
+            valid.node_id,
+            target_cluster_id,
+            WorkspaceRole::Admin,
+        )?;
+    }
+
+    let is_etcd = existing.driver == BackupDriver::Etcd || valid.driver == BackupDriver::Etcd;
+    let (four_eyes_audit, step_up_used) = if is_etcd {
+        require_unrestricted_etcd_admin(&ctx.policy)?;
+        let (audit, used) = consume_etcd_policy_gov_in_tx(
+            &mut tx,
+            &state,
+            &ctx,
+            &valid,
+            Some(policy_id),
+            peeked_totp,
+        )
+        .await?;
+        (Some(audit), used)
+    } else {
+        (None, false)
+    };
 
     let next_run_at =
         if valid.cron_expr != existing.cron_expr || (!existing.enabled && valid.enabled) {
@@ -350,13 +668,13 @@ pub async fn update_policy(
             x25519_public_key = $8, dest_kind = $9, dest_uri = $10, cron_expr = $11, \
             retention_count = $12, enabled = $13, next_run_at = $14, \
             timeout_secs = $15, bwlimit_kbps = $16, auto_verify = $17, \
-            retention_policy = $18, driver_options = $19 \
+            retention_policy = $18, driver_options = $19, docker_volume_name = $20 \
          WHERE id = $1 AND workspace_id = $2 RETURNING {POLICY_COLUMNS}"
     );
     let updated = row_to_policy_dto(
         &sqlx::query(&update_sql)
             .bind(policy_id.as_uuid())
-            .bind(ws.workspace_id.as_uuid())
+            .bind(ctx.ws.workspace_id.as_uuid())
             .bind(valid.node_id.as_uuid())
             .bind(&valid.name)
             .bind(driver_as_str(valid.driver))
@@ -374,29 +692,39 @@ pub async fn update_policy(
             .bind(valid.auto_verify)
             .bind(retention_json)
             .bind(options_json)
+            .bind(&valid.docker_volume_name)
             .fetch_one(&mut *tx)
             .await?,
     )?;
 
+    if let Some(audit) = four_eyes_audit {
+        audit
+            .record(&mut tx, state.audit_chain_key.as_bytes())
+            .await?;
+    }
     record_audit_event(
         &mut tx,
         state.audit_chain_key.as_bytes(),
         AuditEventInsert {
-            workspace_id: ws.workspace_id,
-            actor_user_id: Some(auth.user_id),
-            request_id: req_id.as_uuid(),
-            step_up: false,
+            workspace_id: ctx.ws.workspace_id,
+            actor_user_id: Some(ctx.auth.user_id),
+            request_id: ctx.req_id.as_uuid(),
+            step_up: step_up_used,
             action: "backup_policy.updated",
             target_type: "backup_policy",
             target_id: &updated.id.to_string(),
-            metadata: json!({ "enabled": updated.enabled, "retention_count": updated.retention_count }),
-            ip_addr,
+            metadata: json!({
+                "enabled": updated.enabled,
+                "retention_count": updated.retention_count,
+                "docker_volume_name": updated.docker_volume_name,
+            }),
+            ip_addr: ctx.ip_addr,
         },
     )
     .await?;
     tx.commit().await?;
 
-    Ok(ok_json(&req_id, updated))
+    Ok(ok_json(&ctx.req_id, updated))
 }
 
 /// `DELETE /api/v1/backups/policies/{id}` (`backups:write` / `admin` + `StepUpVerified` + optional 4-Eyes).
@@ -569,13 +897,31 @@ const MAX_RETENTION_COUNT: i32 = 10_000;
 pub(crate) const POLICY_COLUMNS: &str = "id, workspace_id, node_id, name, driver, target_path_or_db, \
     secret_ref, x25519_public_key, dest_kind, dest_uri, cron_expr, retention_count, \
     enabled, next_run_at, locked_until, timeout_secs, bwlimit_kbps, auto_verify, \
-    retention_policy, driver_options, created_at";
+    retention_policy, driver_options, docker_volume_name, created_at";
 
 fn deserialize_double_option_i32<'de, D>(deserializer: D) -> Result<Option<Option<i32>>, D::Error>
 where
     D: Deserializer<'de>,
 {
     Option::<i32>::deserialize(deserializer).map(Some)
+}
+
+fn deserialize_double_option_str<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
+/// HTTP payload for `POST /api/v1/backups/policies` supporting top-level `docker_volume_name`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreateBackupPolicyHttpRequest {
+    #[serde(flatten)]
+    pub inner: CreateBackupPolicyRequest,
+    #[serde(default)]
+    pub docker_volume_name: Option<String>,
 }
 
 /// Request payload for `POST /api/v1/backups/policies`.
@@ -641,6 +987,8 @@ pub struct UpdateBackupPolicyRequest {
     pub retention_policy: Option<RetentionPolicySpec>,
     #[serde(default)]
     pub driver_options: Option<BackupDriverOptions>,
+    #[serde(default, deserialize_with = "deserialize_double_option_str")]
+    pub docker_volume_name: Option<Option<String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -662,6 +1010,7 @@ pub struct ValidatedPolicyInput {
     pub auto_verify: bool,
     pub retention_policy: RetentionPolicySpec,
     pub driver_options: BackupDriverOptions,
+    pub docker_volume_name: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -727,7 +1076,21 @@ pub fn validate_create_policy_request(
 
     let retention_policy = req.retention_policy.clone().unwrap_or_default();
     retention_policy.validate()?;
-    let driver_options = req.driver_options.clone().unwrap_or_default();
+    let mut driver_options = req.driver_options.clone().unwrap_or_default();
+    let docker_volume_name =
+        match normalize_optional_volume_name(driver_options.docker_volume_name.as_deref()) {
+            Some(raw) => {
+                if req.driver != BackupDriver::VolumeDir {
+                    return Err(AppError::new(
+                        ErrorCode::InvalidInput,
+                        "docker_volume_name is only supported for driver 'volume_dir'",
+                    ));
+                }
+                Some(validate_docker_volume_name(&raw)?)
+            }
+            None => None,
+        };
+    driver_options.docker_volume_name = docker_volume_name.clone();
     driver_options.validate(req.driver)?;
 
     Ok(ValidatedPolicyInput {
@@ -748,6 +1111,7 @@ pub fn validate_create_policy_request(
         auto_verify: req.auto_verify.unwrap_or(true),
         retention_policy,
         driver_options,
+        docker_volume_name,
     })
 }
 
@@ -763,13 +1127,17 @@ pub(crate) fn row_to_policy_dto(row: &sqlx::postgres::PgRow) -> Result<BackupPol
                 format!("invalid stored retention_policy: {err}"),
             )
         })?;
-    let driver_options: BackupDriverOptions =
+    let mut driver_options: BackupDriverOptions =
         serde_json::from_value(options_val).map_err(|err| {
             AppError::new(
                 ErrorCode::InternalError,
                 format!("invalid stored driver_options: {err}"),
             )
         })?;
+    let col_vol: Option<String> = row.try_get("docker_volume_name")?;
+    let docker_volume_name = normalize_optional_volume_name(col_vol.as_deref())
+        .or_else(|| normalize_optional_volume_name(driver_options.docker_volume_name.as_deref()));
+    driver_options.docker_volume_name = docker_volume_name.clone();
 
     Ok(BackupPolicyDto {
         id: PolicyId::from(row.try_get::<Uuid, _>("id")?),
@@ -792,6 +1160,7 @@ pub(crate) fn row_to_policy_dto(row: &sqlx::postgres::PgRow) -> Result<BackupPol
         auto_verify: row.try_get("auto_verify")?,
         retention_policy,
         driver_options,
+        docker_volume_name,
         created_at: row.try_get("created_at")?,
     })
 }
@@ -827,427 +1196,6 @@ pub(crate) fn row_to_run_dto(row: &sqlx::postgres::PgRow) -> Result<BackupRunDto
             .map(BackupRunId::from),
         run_metadata: row.try_get("run_metadata")?,
     })
-}
-
-pub fn validate_policy_name(raw: &str) -> Result<String, AppError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 120 || trimmed.chars().any(char::is_control) {
-        return Err(AppError::new(
-            ErrorCode::InvalidInput,
-            "policy name must be 1..=120 non-control characters",
-        ));
-    }
-    Ok(trimmed.to_owned())
-}
-
-fn has_shell_metacharacters(s: &str) -> bool {
-    s.chars().any(|c| {
-        matches!(
-            c,
-            ';' | '&'
-                | '|'
-                | '$'
-                | '`'
-                | '<'
-                | '>'
-                | '('
-                | ')'
-                | '{'
-                | '}'
-                | '*'
-                | '?'
-                | '\''
-                | '"'
-        )
-    })
-}
-
-fn is_valid_host_abs_path(path: &str) -> bool {
-    if path.starts_with('/') {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        if std::path::Path::new(path).is_absolute() {
-            return true;
-        }
-    }
-    false
-}
-
-fn validate_container_name(container: &str) -> Result<(), AppError> {
-    if container.is_empty()
-        || container.len() > 128
-        || container.starts_with('-')
-        || container.starts_with('.')
-        || container.contains("..")
-        || !container
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
-    {
-        return Err(AppError::new(
-            ErrorCode::InvalidInput,
-            "docker container name must be 1..=128 valid identifier characters",
-        ));
-    }
-    Ok(())
-}
-
-fn validate_systemd_unit(unit: &str) -> Result<(), AppError> {
-    if unit.is_empty()
-        || unit.len() > 128
-        || unit.starts_with('-')
-        || unit.starts_with('.')
-        || unit.contains("..")
-        || !unit
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '@'))
-    {
-        return Err(AppError::new(
-            ErrorCode::InvalidInput,
-            "systemd unit name must be 1..=128 valid unit characters",
-        ));
-    }
-    Ok(())
-}
-
-fn validate_db_identifier(driver: BackupDriver, db: &str) -> Result<(), AppError> {
-    if db.is_empty()
-        || db.len() > 256
-        || db.starts_with('-')
-        || db.contains("://")
-        || db.contains("..")
-        || !db
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-    {
-        return Err(AppError::new(
-            ErrorCode::InvalidInput,
-            format!(
-                "{} database target must be a valid database name or docker:<container>/<db> (use secret_ref env:VAR for DSN)",
-                driver.as_str()
-            ),
-        ));
-    }
-    Ok(())
-}
-
-pub fn validate_target_path_or_db(driver: BackupDriver, raw: &str) -> Result<String, AppError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 512
-        || trimmed.contains('\0')
-        || trimmed.chars().any(char::is_control)
-        || has_shell_metacharacters(trimmed)
-    {
-        return Err(AppError::new(
-            ErrorCode::InvalidInput,
-            "target_path_or_db must be a non-empty valid identifier or path without shell metacharacters",
-        ));
-    }
-    match driver {
-        BackupDriver::Postgres | BackupDriver::Mysql | BackupDriver::Mongodb => {
-            if let Some(rest) = trimmed.strip_prefix("docker:") {
-                let (container, db) = rest.split_once('/').ok_or_else(|| {
-                    AppError::new(
-                        ErrorCode::InvalidInput,
-                        "docker target must use format docker:<container>/<database>",
-                    )
-                })?;
-                validate_container_name(container)?;
-                validate_db_identifier(driver, db)?;
-            } else {
-                validate_db_identifier(driver, trimmed)?;
-            }
-        }
-        BackupDriver::VolumeDir => {
-            if trimmed.starts_with("docker:") || trimmed.contains("://") {
-                return Err(AppError::new(
-                    ErrorCode::InvalidInput,
-                    "volume_dir target_path_or_db must be an absolute host directory path",
-                ));
-            }
-            if !is_valid_host_abs_path(trimmed) {
-                return Err(AppError::new(
-                    ErrorCode::InvalidInput,
-                    "volume_dir target_path_or_db must be an absolute directory path",
-                ));
-            }
-            if trimmed.split(['/', '\\']).any(|seg| seg == "..") {
-                return Err(AppError::new(
-                    ErrorCode::InvalidInput,
-                    "volume_dir target_path_or_db must not contain '..' path traversal",
-                ));
-            }
-            if is_forbidden_system_dir(trimmed) {
-                return Err(AppError::new(
-                    ErrorCode::InvalidInput,
-                    "volume_dir target_path_or_db must not target protected system directories (/etc, /usr, /bin, /sbin, /boot, /root, /proc, /sys)",
-                ));
-            }
-        }
-        BackupDriver::Valkey => {
-            if trimmed.contains("://")
-                || trimmed.chars().any(char::is_whitespace)
-                || trimmed.split(['/', '\\']).any(|seg| seg == "..")
-            {
-                return Err(AppError::new(
-                    ErrorCode::InvalidInput,
-                    "valkey target_path_or_db must not contain URLs, whitespace, or '..' traversal",
-                ));
-            }
-            if let Some(rest) = trimmed.strip_prefix("docker:") {
-                let (container, rdb_path) = rest.split_once(':').ok_or_else(|| {
-                    AppError::new(
-                        ErrorCode::InvalidInput,
-                        "valkey docker target must use format docker:<container>:</abs/dump.rdb>",
-                    )
-                })?;
-                validate_container_name(container)?;
-                if !rdb_path.starts_with('/') || rdb_path.contains('\\') {
-                    return Err(AppError::new(
-                        ErrorCode::InvalidInput,
-                        "valkey docker RDB path must start with '/'",
-                    ));
-                }
-                if is_forbidden_system_dir(rdb_path) {
-                    return Err(AppError::new(
-                        ErrorCode::InvalidInput,
-                        "valkey docker RDB path must not target protected system directories",
-                    ));
-                }
-            } else if let Some(rest) = trimmed.strip_prefix("systemd:") {
-                let (unit, host_path) = rest.split_once(':').ok_or_else(|| {
-                    AppError::new(
-                        ErrorCode::InvalidInput,
-                        "valkey systemd target must use format systemd:<unit>:<abs_path>",
-                    )
-                })?;
-                validate_systemd_unit(unit)?;
-                if !is_valid_host_abs_path(host_path) || is_forbidden_system_dir(host_path) {
-                    return Err(AppError::new(
-                        ErrorCode::InvalidInput,
-                        "valkey systemd target path must be an allowed absolute RDB path",
-                    ));
-                }
-            } else if !is_valid_host_abs_path(trimmed) || is_forbidden_system_dir(trimmed) {
-                return Err(AppError::new(
-                    ErrorCode::InvalidInput,
-                    "valkey target_path_or_db must be an allowed absolute RDB path",
-                ));
-            }
-        }
-        BackupDriver::Etcd => {
-            if trimmed.chars().any(char::is_whitespace) || trimmed.contains("..") {
-                return Err(AppError::new(
-                    ErrorCode::InvalidInput,
-                    "etcd target_path_or_db must be a clean https:// endpoint URL",
-                ));
-            }
-            let parsed = url::Url::parse(trimmed).map_err(|_| {
-                AppError::new(
-                    ErrorCode::InvalidInput,
-                    "etcd target_path_or_db must be a valid https:// endpoint URL",
-                )
-            })?;
-            if parsed.scheme() != "https"
-                || !parsed.username().is_empty()
-                || parsed.password().is_some()
-                || parsed.query().is_some()
-                || parsed.fragment().is_some()
-            {
-                return Err(AppError::new(
-                    ErrorCode::InvalidInput,
-                    "etcd target_path_or_db must use https:// without credentials, query, or fragment",
-                ));
-            }
-            let allowed_ip = |ip: std::net::IpAddr| -> bool {
-                match ip {
-                    std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
-                    std::net::IpAddr::V6(v6) => {
-                        v6.is_loopback()
-                            || v6
-                                .to_ipv4_mapped()
-                                .is_some_and(|v4| v4.is_loopback() || v4.is_private())
-                    }
-                }
-            };
-            let host_allowed = match parsed.host() {
-                Some(url::Host::Ipv4(v4)) => allowed_ip(std::net::IpAddr::V4(v4)),
-                Some(url::Host::Ipv6(v6)) => allowed_ip(std::net::IpAddr::V6(v6)),
-                Some(url::Host::Domain(dom)) => {
-                    if let Ok(ip) = dom.parse::<std::net::IpAddr>() {
-                        allowed_ip(ip)
-                    } else {
-                        let lower = dom.trim_end_matches('.').to_ascii_lowercase();
-                        lower == "localhost"
-                            || lower.ends_with(".localhost")
-                            || lower.ends_with(".local")
-                            || lower.ends_with(".internal")
-                            || lower.ends_with(".svc")
-                    }
-                }
-                None => false,
-            };
-            if !host_allowed {
-                return Err(AppError::new(
-                    ErrorCode::InvalidInput,
-                    "etcd target_path_or_db must target a loopback or private cluster host (public/IMDS hosts are forbidden)",
-                ));
-            }
-        }
-    }
-    Ok(trimmed.to_owned())
-}
-
-fn is_forbidden_system_dir(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    let bytes = trimmed.as_bytes();
-    let without_drive = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        &trimmed[2..]
-    } else {
-        trimmed
-    };
-    let mut segs = without_drive
-        .split(['/', '\\'])
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != ".");
-    let Some(first) = segs.next() else {
-        return true;
-    };
-    let lower = first.to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "etc"
-            | "usr"
-            | "bin"
-            | "sbin"
-            | "boot"
-            | "root"
-            | "proc"
-            | "sys"
-            | "dev"
-            | "lib"
-            | "lib64"
-            | "run"
-            | "windows"
-    ) {
-        return true;
-    }
-    lower == "var"
-        && segs
-            .next()
-            .is_some_and(|second| second.eq_ignore_ascii_case("run"))
-}
-
-pub fn validate_dest_uri(dest_kind: BackupDestKind, raw: &str) -> Result<String, AppError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 512
-        || trimmed.contains('\0')
-        || trimmed.chars().any(char::is_control)
-    {
-        return Err(AppError::new(
-            ErrorCode::InvalidInput,
-            "dest_uri must be a non-empty destination URI or path",
-        ));
-    }
-    if trimmed.split(['/', '\\']).any(|seg| seg == "..") {
-        return Err(AppError::new(
-            ErrorCode::InvalidInput,
-            "dest_uri must not contain '..' segments",
-        ));
-    }
-    match dest_kind {
-        BackupDestKind::S3Worm | BackupDestKind::S3Standard => {
-            let rest = trimmed.strip_prefix("s3://").ok_or_else(|| {
-                AppError::new(ErrorCode::InvalidInput, "s3 dest_uri must start with s3://")
-            })?;
-            let (bucket, _) = rest.split_once('/').unwrap_or((rest, ""));
-            if bucket.len() < 3
-                || bucket.len() > 63
-                || !bucket
-                    .chars()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.')
-            {
-                return Err(AppError::new(
-                    ErrorCode::InvalidInput,
-                    "s3 dest_uri bucket name is invalid",
-                ));
-            }
-        }
-        BackupDestKind::LocalNfs => {
-            if trimmed.contains("://") {
-                return Err(AppError::new(
-                    ErrorCode::InvalidInput,
-                    "local_nfs dest_uri must be a filesystem directory path, not a URL",
-                ));
-            }
-            if is_forbidden_system_dir(trimmed) {
-                return Err(AppError::new(
-                    ErrorCode::InvalidInput,
-                    "local_nfs dest_uri must not target root or protected system directories",
-                ));
-            }
-        }
-    }
-    Ok(trimmed.to_owned())
-}
-
-/// Validates a recipient `X25519` public key (rejects PEM private keys) and returns canonical hex.
-pub fn validate_x25519_public_key(raw: &str) -> Result<String, AppError> {
-    let bytes = parse_x25519_key_b32(raw, "x25519_public_key")?;
-    Ok(hex::encode(*bytes))
-}
-
-/// Decodes a 32-byte `X25519` key from 64-char hex or base64 into `Zeroizing<[u8; 32]>`.
-pub fn parse_x25519_key_b32(raw: &str, field_name: &str) -> Result<Zeroizing<[u8; 32]>, AppError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.contains("BEGIN")
-        || trimmed.contains("PRIVATE KEY")
-        || trimmed.chars().any(char::is_control)
-    {
-        return Err(AppError::new(
-            ErrorCode::InvalidInput,
-            format!("{field_name} must be a raw 32-byte hex or base64 X25519 key"),
-        ));
-    }
-
-    let decoded = Zeroizing::new(
-        if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-            hex::decode(trimmed).map_err(|_| {
-                AppError::new(ErrorCode::InvalidInput, format!("invalid hex {field_name}"))
-            })?
-        } else if let Ok(bytes) = B64_STD.decode(trimmed) {
-            bytes
-        } else {
-            B64_URL.decode(trimmed).map_err(|_| {
-                AppError::new(
-                    ErrorCode::InvalidInput,
-                    format!("{field_name} must be 32-byte hex or base64"),
-                )
-            })?
-        },
-    );
-
-    if decoded.len() != 32 {
-        return Err(AppError::new(
-            ErrorCode::InvalidInput,
-            format!("{field_name} must decode to exactly 32 bytes"),
-        ));
-    }
-
-    let mut out = Zeroizing::new([0u8; 32]);
-    out.copy_from_slice(&decoded);
-    let zeros = [0u8; 32];
-    if bool::from(out.ct_eq(&zeros)) {
-        return Err(AppError::new(
-            ErrorCode::InvalidInput,
-            format!("{field_name} must not be all-zero"),
-        ));
-    }
-    Ok(out)
 }
 
 #[cfg(test)]
@@ -1428,8 +1376,8 @@ mod tests {
             "https://[::1]:2379",
             "https://localhost:2379",
             "https://10.24.0.15:2379",
+            "https://172.16.0.4:2379",
             "https://192.168.10.5:2379",
-            "https://etcd.kube-system.svc.cluster.local:2379",
         ] {
             assert!(
                 validate_target_path_or_db(BackupDriver::Etcd, ok).is_ok(),
@@ -1442,7 +1390,12 @@ mod tests {
             "https://[fd00:ec2::254]:2379",
             "https://8.8.8.8:2379",
             "https://etcd.example.com:2379",
+            "https://metadata.google.internal:2379",
+            "https://instance-data.ec2.internal:2379",
+            "https://etcd.kube-system.svc.cluster.local:2379",
             "https://0.0.0.0:2379",
+            "https://127.0.0.1:0",
+            "https://user@127.0.0.1:2379",
             "https://127.0.0.1:2379?foo=bar",
         ] {
             assert!(

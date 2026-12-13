@@ -5,6 +5,7 @@ pub mod cron_schedule;
 pub mod gfs_retention;
 pub mod net_guard;
 pub mod policies;
+pub mod policy_validation;
 pub mod progress;
 pub mod restore;
 pub mod rollback;
@@ -32,9 +33,10 @@ use crate::error::AppError;
 
 pub use cron_schedule::{CronSchedule, next_cron_after, validate_cron_expr};
 pub use policies::{
-    CreateBackupPolicyRequest, UpdateBackupPolicyRequest, parse_x25519_key_b32,
-    validate_create_policy_request, validate_dest_uri, validate_policy_name,
-    validate_target_path_or_db, validate_x25519_public_key,
+    CreateBackupPolicyHttpRequest, CreateBackupPolicyRequest, UpdateBackupPolicyRequest,
+    parse_x25519_key_b32, validate_create_policy_request, validate_dest_uri,
+    validate_docker_volume_name, validate_policy_name, validate_target_path_or_db,
+    validate_x25519_public_key,
 };
 pub use progress::BackupJobRuntime;
 pub use runs::dispatch_backup_policy;
@@ -184,6 +186,8 @@ pub struct BackupPolicyDto {
     pub auto_verify: bool,
     pub retention_policy: RetentionPolicySpec,
     pub driver_options: BackupDriverOptions,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docker_volume_name: Option<String>,
     pub created_at: DateTime<Utc>,
 }
 

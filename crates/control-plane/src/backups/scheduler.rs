@@ -17,11 +17,14 @@ use crate::alerts::notifiers::NotifierClient;
 use crate::backups::backup_alerts::{
     dispatch_prepared_failure_incident, upsert_failure_incident_in_tx,
 };
-use crate::backups::gfs_retention::apply_gfs_retention_for_policy;
+use crate::backups::gfs_retention::{
+    apply_gfs_retention_for_policy, apply_gfs_retention_for_policy_with_s3_auditor,
+};
 use crate::backups::policies::{POLICY_COLUMNS, row_to_policy_dto};
 use crate::backups::runs::{
     execute_dispatched_backup_run, policy_rpc_timeout, release_idle_policy_lock_in_tx,
 };
+use crate::backups::verify::build_s3_auditor_from_config;
 use crate::backups::{BackupPolicyDto, BackupRunStatus, BackupTriggerKind, next_cron_after};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
@@ -131,12 +134,25 @@ pub async fn scheduler_cycle_once(state: &AppState, now: DateTime<Utc>) -> Resul
                 );
             }
 
-            if let Err(err) = apply_gfs_retention_for_policy(
+            let s3_auditor = match build_s3_auditor_from_config(&state_run) {
+                Ok(auditor) => auditor,
+                Err(err) => {
+                    tracing::warn!(
+                        workspace_id = %claimed.workspace_id,
+                        policy_id = %claimed.policy.id,
+                        error = ?err,
+                        "building S3 auditor client failed; skipping S3 retention pruning"
+                    );
+                    None
+                }
+            };
+            if let Err(err) = apply_gfs_retention_for_policy_with_s3_auditor(
                 &state_run.pool,
                 claimed.workspace_id,
                 claimed.policy.id,
                 claimed.policy.retention_count,
                 &claimed.policy.retention_policy,
+                s3_auditor.as_ref(),
             )
             .await
             {

@@ -1,4 +1,4 @@
-//! Dedicated Read-Only S3 Auditor (`HEAD`, bounded range `GET 0-255`, streaming `GET` SHA-256) with DNS pinning and pure-Rust SigV4 (`common::s3`).
+//! S3 SigV4 Client (`HEAD`, bounded range `GET 0-255`, streaming `GET` SHA-256, and `S3Standard`-only `DELETE`) with DNS pinning and pure-Rust SigV4 (`common::s3`).
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -65,7 +65,7 @@ pub struct VerifiedArtifactReport {
     pub object_lock_retain_until: Option<String>,
 }
 
-/// Read-Only S3 SigV4 HTTP client (`HeadObject` + `GetObject` + pre-sign `GET` only; zero write/delete methods).
+/// S3 SigV4 HTTP client (`HeadObject`, `GetObject`, pre-sign `GET`, and `S3Standard`-only retention `DeleteObject`).
 #[derive(Clone)]
 pub struct S3AuditorClient {
     http: reqwest::Client,
@@ -352,6 +352,24 @@ impl S3AuditorClient {
             out.extend_from_slice(&chunk);
         }
         Ok(out)
+    }
+
+    /// Issues an AWS SigV4-signed HTTP `DELETE` (`EMPTY_SHA256`) strictly for `BackupDestKind::S3Standard`
+    /// retention pruning. Enforces strict S3 URI + SSRF/DNS-pinning and treats `200`/`204`/`404` as idempotent `Ok(())`.
+    pub async fn delete_object_standard(&self, artifact_uri: &str) -> Result<(), AppError> {
+        let (bucket, key) = parse_strict_s3_uri(artifact_uri, true)?;
+        let url = self.build_object_url(&bucket, &key)?;
+        let pinned_http = self.resolve_pinned_client(&url).await?;
+        let resp = self
+            .send_signed_with(&pinned_http, reqwest::Method::DELETE, &url, None)
+            .await?;
+        if resp.status().is_success() || resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(());
+        }
+        Err(AppError::new(
+            ErrorCode::Conflict,
+            format!("S3 DELETE failed with status {}", resp.status()),
+        ))
     }
 }
 

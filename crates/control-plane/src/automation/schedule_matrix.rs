@@ -1,15 +1,16 @@
-//! Stage 8 M8.4 Centralized Fleet Schedule Matrix (`GET /api/v1/automation/schedules/matrix`).
+//! Stage 8 M8.4 & Stage 9 M9.5 Centralized Fleet Schedule Matrix (`GET /api/v1/automation/schedules/matrix`).
 //!
 //! Queries ONLY caller-authorized schedule categories (`backup_policy`, `cron_playbook`,
-//! `uptime_probe`, `host_cron`) inside 1 workspace RLS transaction (`LIMIT 100`/source, zero N+1,
-//! zero edge-agent fan-out).
+//! `uptime_probe`, `host_cron`, `scheduled_script`) inside 1 workspace RLS transaction
+//! (`LIMIT 100`/source, zero N+1, zero edge-agent fan-out).
 
 use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
 
 use axum::extract::State;
 use axum::response::IntoResponse;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use common::{Capability, ClusterId, InStreamRedactor, NodeId};
+use common::{Capability, ClusterId, ErrorCode, InStreamRedactor, NodeId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::Row;
@@ -33,9 +34,11 @@ const SOURCE_FETCH_LIMIT: i64 = (MAX_SCHEDULE_ITEMS_PER_SOURCE as i64) + 1;
 #[serde(rename_all = "snake_case")]
 pub enum ScheduleSourceKind {
     BackupPolicy,
+    #[serde(alias = "playbook")]
     CronPlaybook,
     UptimeProbe,
     HostCron,
+    ScheduledScript,
 }
 
 impl ScheduleSourceKind {
@@ -45,6 +48,21 @@ impl ScheduleSourceKind {
             Self::CronPlaybook => "cron_playbook",
             Self::UptimeProbe => "uptime_probe",
             Self::HostCron => "host_cron",
+            Self::ScheduledScript => "scheduled_script",
+        }
+    }
+
+    pub fn parse_path_str(raw: &str) -> Result<Self, AppError> {
+        match raw.trim() {
+            "backup_policy" => Ok(Self::BackupPolicy),
+            "cron_playbook" | "playbook" => Ok(Self::CronPlaybook),
+            "uptime_probe" => Ok(Self::UptimeProbe),
+            "host_cron" => Ok(Self::HostCron),
+            "scheduled_script" => Ok(Self::ScheduledScript),
+            other => Err(AppError::new(
+                ErrorCode::InvalidInput,
+                format!("invalid schedule source_kind '{other}'"),
+            )),
         }
     }
 }
@@ -73,6 +91,8 @@ pub struct FleetScheduleCountsDto {
     pub cron_playbook: usize,
     pub uptime_probe: usize,
     pub host_cron: usize,
+    #[serde(default)]
+    pub scheduled_script: usize,
 }
 
 /// Aggregated response for `GET /api/v1/automation/schedules/matrix`.
@@ -98,12 +118,14 @@ pub async fn get_schedule_matrix(
         (Capability::BackupsRead, WorkspaceRole::Viewer),
         (Capability::AlertsRead, WorkspaceRole::Viewer),
         (Capability::SysopsRead, WorkspaceRole::Viewer),
+        (Capability::ScriptsRun, WorkspaceRole::Operator),
     ])?;
 
     let can_backups = policy.allows_any_scope(Capability::BackupsRead, WorkspaceRole::Viewer);
     let can_playbooks = policy.allows_any_scope(Capability::AutomationRead, WorkspaceRole::Viewer);
     let can_uptime = policy.allows_any_scope(Capability::AlertsRead, WorkspaceRole::Viewer);
     let can_host_cron = policy.allows_any_scope(Capability::SysopsRead, WorkspaceRole::Viewer);
+    let can_scripts = policy.allows_any_scope(Capability::ScriptsRun, WorkspaceRole::Operator);
 
     // Resolve authorized node sets BEFORE opening the main matrix TX so SQL pushes down
     // node-level IAM filtering strictly before `LIMIT 101` (preventing unauthorized row starvation
@@ -142,8 +164,26 @@ pub async fn get_schedule_matrix(
     } else {
         None
     };
+    let allowed_script_uuids: Option<Vec<Uuid>> = if can_scripts {
+        policy
+            .resolve_allowed_nodes(
+                &state,
+                Capability::ScriptsRun,
+                WorkspaceRole::Operator,
+                None,
+            )
+            .await?
+            .map(|set| set.iter().map(NodeId::as_uuid).collect())
+    } else {
+        None
+    };
+    let allow_workspace_scripts = policy.allows(
+        Capability::ScriptsRun,
+        PolicyResource::Workspace,
+        WorkspaceRole::Operator,
+    );
 
-    let mut visible_kinds = Vec::with_capacity(4);
+    let mut visible_kinds = Vec::with_capacity(5);
     let mut items = Vec::new();
     let mut counts = FleetScheduleCountsDto::default();
     let mut truncated = false;
@@ -234,18 +274,30 @@ pub async fn get_schedule_matrix(
                 "SELECT \
                      p.id, p.name, p.trigger_filter, p.compiled_command, p.enabled, \
                      p.next_run_at, p.last_triggered_at, \
+                     bp.node_id AS backup_node_id, \
                      n.id AS target_node_id, n.cluster_id, n.hostname \
                  FROM automation_playbooks p \
+                 LEFT JOIN backup_policies bp \
+                     ON bp.workspace_id = p.workspace_id \
+                    AND (p.compiled_command->>'kind') = 'run_backup' \
+                    AND bp.id::text = (p.compiled_command->>'policy_id') \
                  LEFT JOIN nodes n \
                      ON n.workspace_id = p.workspace_id \
-                    AND n.id::text = (p.compiled_command->>'node_id') \
+                    AND n.id::text = COALESCE(p.compiled_command->>'node_id', bp.node_id::text) \
                  WHERE p.workspace_id = $1 \
                    AND p.trigger_kind = 'cron' \
                    AND ( \
-                       ((p.compiled_command->>'node_id') IS NULL AND $4::bool) \
+                       ( \
+                           (p.compiled_command->>'kind') != 'run_backup' \
+                           AND (p.compiled_command->>'node_id') IS NULL \
+                           AND $4::bool \
+                       ) \
                        OR ( \
-                           (p.compiled_command->>'node_id') IS NOT NULL \
-                           AND ($3::text[] IS NULL OR (p.compiled_command->>'node_id') = ANY($3::text[])) \
+                           COALESCE(p.compiled_command->>'node_id', bp.node_id::text) IS NOT NULL \
+                           AND ( \
+                               $3::text[] IS NULL \
+                               OR COALESCE(p.compiled_command->>'node_id', bp.node_id::text) = ANY($3::text[]) \
+                           ) \
                        ) \
                    ) \
                  ORDER BY p.next_run_at ASC NULLS LAST, p.name ASC \
@@ -267,17 +319,21 @@ pub async fn get_schedule_matrix(
             let joined_node_id = row
                 .try_get::<Option<Uuid>, _>("target_node_id")?
                 .map(NodeId::from_uuid);
-            // Fall back to parsing compiled_command.node_id if the target node row was deleted
-            // so explicit `Deny(AutomationRead, Node, <deleted_id>)` still applies fail-closed.
+            let bp_node_id = row
+                .try_get::<Option<Uuid>, _>("backup_node_id")?
+                .map(NodeId::from_uuid);
+            // Fall back to parsing compiled_command.node_id or backup_policies.node_id so explicit
+            // `Deny(AutomationRead, Node, <id>)` still applies fail-closed.
             let cmd_node_id = cmd
                 .0
                 .get("node_id")
                 .and_then(Value::as_str)
                 .and_then(|raw| raw.parse::<NodeId>().ok());
-            let target_node_id = joined_node_id.or(cmd_node_id);
+            let target_node_id = joined_node_id.or(cmd_node_id).or(bp_node_id);
             let cluster_id = row
                 .try_get::<Option<Uuid>, _>("cluster_id")?
                 .map(ClusterId::from_uuid);
+            let is_run_backup = cmd.0.get("kind").and_then(Value::as_str) == Some("run_backup");
             let allowed = match target_node_id {
                 Some(nid) => policy.allows(
                     Capability::AutomationRead,
@@ -287,7 +343,8 @@ pub async fn get_schedule_matrix(
                     },
                     WorkspaceRole::Viewer,
                 ),
-                None => allow_workspace_playbooks,
+                // Fail closed for RunBackup if the backing policy is missing (never fall back to Workspace).
+                None => !is_run_backup && allow_workspace_playbooks,
             };
             if !allowed {
                 continue;
@@ -479,6 +536,128 @@ pub async fn get_schedule_matrix(
                 last_status: Some(if enabled { "active" } else { "disabled" }.to_owned()),
             });
             counts.host_cron += 1;
+        }
+    }
+
+    if can_scripts {
+        visible_kinds.push(ScheduleSourceKind::ScheduledScript);
+        let no_script_targets =
+            !allow_workspace_scripts && allowed_script_uuids.as_ref().is_some_and(Vec::is_empty);
+        let rows = if no_script_targets {
+            Vec::new()
+        } else {
+            sqlx::query(
+                "SELECT \
+                     st.id, st.name, st.shell, st.cron_expr, st.cron_enabled, \
+                     st.cron_target_node_ids, st.last_scheduled_run_at, st.next_run_at, \
+                     lr.status AS last_status, lr.started_at AS last_run_started_at \
+                 FROM script_templates st \
+                 LEFT JOIN LATERAL ( \
+                     SELECT status, started_at \
+                     FROM script_runs sr \
+                     WHERE sr.workspace_id = st.workspace_id AND sr.template_id = st.id \
+                     ORDER BY sr.started_at DESC \
+                     LIMIT 1 \
+                 ) lr ON true \
+                 WHERE st.workspace_id = $1 \
+                   AND (st.cron_enabled = TRUE OR st.cron_expr IS NOT NULL) \
+                   AND ( \
+                       $3::uuid[] IS NULL \
+                       OR (cardinality(st.cron_target_node_ids) > 0 AND st.cron_target_node_ids <@ $3::uuid[]) \
+                       OR (cardinality(st.cron_target_node_ids) = 0 AND $4::bool) \
+                   ) \
+                 ORDER BY st.next_run_at ASC NULLS LAST, st.name ASC \
+                 LIMIT $2",
+            )
+            .bind(ws.workspace_id.as_uuid())
+            .bind(SOURCE_FETCH_LIMIT)
+            .bind(allowed_script_uuids.as_deref())
+            .bind(allow_workspace_scripts)
+            .fetch_all(&mut *tx)
+            .await?
+        };
+
+        if rows.len() > MAX_SCHEDULE_ITEMS_PER_SOURCE {
+            truncated = true;
+        }
+        let capped_rows: Vec<_> = rows
+            .into_iter()
+            .take(MAX_SCHEDULE_ITEMS_PER_SOURCE)
+            .collect();
+        let mut all_target_uuids: HashSet<Uuid> = HashSet::new();
+        for row in &capped_rows {
+            let nids: Vec<Uuid> = row.try_get("cron_target_node_ids")?;
+            all_target_uuids.extend(nids);
+        }
+        let mut node_meta: HashMap<Uuid, (String, Option<ClusterId>)> = HashMap::new();
+        if !all_target_uuids.is_empty() {
+            let lookup_ids: Vec<Uuid> = all_target_uuids.into_iter().collect();
+            let node_rows = sqlx::query(
+                "SELECT id, hostname, cluster_id FROM nodes \
+                 WHERE workspace_id = $1 AND id = ANY($2::uuid[])",
+            )
+            .bind(ws.workspace_id.as_uuid())
+            .bind(&lookup_ids)
+            .fetch_all(&mut *tx)
+            .await?;
+            for nrow in node_rows {
+                let nid: Uuid = nrow.try_get("id")?;
+                let hname: String = nrow.try_get("hostname")?;
+                let cid = nrow
+                    .try_get::<Option<Uuid>, _>("cluster_id")?
+                    .map(ClusterId::from_uuid);
+                node_meta.insert(nid, (hname, cid));
+            }
+        }
+
+        for row in capped_rows {
+            let raw_targets: Vec<Uuid> = row.try_get("cron_target_node_ids")?;
+            let allowed = if raw_targets.is_empty() {
+                allow_workspace_scripts
+            } else {
+                raw_targets.iter().all(|uid| {
+                    let cid = node_meta.get(uid).and_then(|(_, c)| *c);
+                    policy.allows(
+                        Capability::ScriptsRun,
+                        PolicyResource::Node {
+                            node_id: NodeId::from_uuid(*uid),
+                            cluster_id: cid,
+                        },
+                        WorkspaceRole::Operator,
+                    )
+                })
+            };
+            if !allowed {
+                continue;
+            }
+            let enabled: bool = row.try_get("cron_enabled")?;
+            let next_run_raw: Option<DateTime<Utc>> = row.try_get("next_run_at")?;
+            let last_sched_at: Option<DateTime<Utc>> = row.try_get("last_scheduled_run_at")?;
+            let last_run_started: Option<DateTime<Utc>> = row.try_get("last_run_started_at")?;
+            let shell: String = row.try_get("shell")?;
+            let single_node_id =
+                (raw_targets.len() == 1).then(|| NodeId::from_uuid(raw_targets[0]));
+            let hostname = match raw_targets.len() {
+                0 => None,
+                1 => node_meta.get(&raw_targets[0]).map(|(h, _)| h.clone()),
+                n => Some(format!("{n} hosts")),
+            };
+            items.push(FleetScheduleItemDto {
+                id: row.try_get::<Uuid, _>("id")?.to_string(),
+                source_kind: ScheduleSourceKind::ScheduledScript,
+                name: row.try_get("name")?,
+                schedule_expr: row
+                    .try_get::<Option<String>, _>("cron_expr")?
+                    .unwrap_or_default(),
+                enabled,
+                node_id: single_node_id,
+                hostname,
+                detail: Some(format!("{shell} ({} targets)", raw_targets.len())),
+                next_run_at: if enabled { next_run_raw } else { None },
+                last_run_at: last_sched_at.or(last_run_started),
+                last_status: row.try_get("last_status")?,
+            });
+            counts.scheduled_script += 1;
         }
     }
 

@@ -11,8 +11,11 @@ pub mod members;
 pub mod playbooks;
 pub mod runner;
 pub mod schedule_matrix;
+pub mod schedule_matrix_actions;
 pub mod script_runner;
+pub mod script_scheduler;
 pub mod script_stream;
+pub mod script_templates;
 pub mod scripts;
 pub mod settings;
 pub mod settings_channels;
@@ -52,6 +55,8 @@ pub use schedule_matrix::{
     FleetScheduleCountsDto, FleetScheduleItemDto, FleetScheduleMatrixResponse,
     MAX_SCHEDULE_ITEMS_PER_SOURCE, ScheduleSourceKind,
 };
+pub use schedule_matrix_actions::{ScheduleMatrixAction, ScheduleMatrixActionResponse};
+pub use script_scheduler::{run_due_scheduled_scripts_once, spawn_script_scheduler_worker};
 pub use settings::{
     UpdateWorkspaceSettingsRequest, WorkspaceSettingsDto, mask_workspace_settings_with_policy,
     merge_settings_json_with_config,
@@ -177,12 +182,17 @@ pub fn stream_router() -> Router<AppState> {
     )
 }
 
-/// Long-running (`300s`-timeout) Group 9 manual playbook trigger route.
+/// Long-running (`300s`-timeout) Group 9 manual playbook & interactive fleet schedule action routes.
 pub fn long_ops_router() -> Router<AppState> {
-    Router::new().route(
-        "/api/v1/automation/playbooks/{id}/trigger",
-        post(playbooks::trigger_playbook),
-    )
+    Router::new()
+        .route(
+            "/api/v1/automation/playbooks/{id}/trigger",
+            post(playbooks::trigger_playbook),
+        )
+        .route(
+            "/api/v1/automation/schedules/{source_kind}/{id}/{action}",
+            post(schedule_matrix_actions::execute_schedule_matrix_action),
+        )
 }
 
 /// Spawns the `SystemEvent` subscriber and `FOR UPDATE SKIP LOCKED` cron runner bound to `state.shutdown`.

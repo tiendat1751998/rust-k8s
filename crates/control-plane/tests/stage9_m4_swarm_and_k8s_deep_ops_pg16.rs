@@ -2047,24 +2047,36 @@ async fn c2_rbac_namespace_custom_policy_tampered_approvals_and_input_validation
             .await;
             assert_eq!(st, StatusCode::BAD_REQUEST, "invalid RFC-1123 name must be 400");
 
-            // 6. Regressions: inline Swarm `tls_verify: false`, non-Base64 `tls.key`, stray non-cert PEM in `tls.crt` -> 400!
+            // 6. Regressions: inline Swarm `!tls_verify` / cleartext `http://`, non-Base64 `tls.key`, stray non-cert PEM in `tls.crt` -> 400!
             let inline_reg_sec = synth_secret_val("inline_reg");
-            let (st, _, reg_err_body) = send_json(
-                &client,
-                Method::POST,
-                &format!("{base}/api/v1/workloads/swarm/services/web_api/update"),
-                &op_jwt,
-                ws,
-                (None, None),
-                Some(json!({
-                    "node_id": swarm_mgr_id,
-                    "image": "registry.internal.local:5000/app:1.0",
-                    "registry": { "server": "registry.internal.local:5000", "username": "bot", "secret": inline_reg_sec, "tls_verify": false }
-                })),
-            )
-            .await;
-            assert_eq!(st, StatusCode::BAD_REQUEST, "inline tls_verify=false must be 400: {reg_err_body}");
-            assert!(!reg_err_body.to_string().contains(&inline_reg_sec));
+            for (label, server_address, tls_verify) in [
+                ("tls_verify=false", "registry.internal.local:5000", false),
+                ("http://", "http://registry.internal.local:5000", true),
+            ] {
+                let (st, _, reg_err_body) = send_json(
+                    &client,
+                    Method::POST,
+                    &format!("{base}/api/v1/workloads/swarm/services/web_api/update"),
+                    &op_jwt,
+                    ws,
+                    (None, None),
+                    Some(json!({
+                        "node_id": swarm_mgr_id,
+                        "image": "registry.internal.local:5000/app:1.0",
+                        "registry": { "server_address": server_address, "username": "bot", "secret": inline_reg_sec, "tls_verify": tls_verify }
+                    })),
+                )
+                .await;
+                let msg = reg_err_body["error"]["message"].as_str().unwrap_or("");
+                assert_eq!(st, StatusCode::BAD_REQUEST, "inline {label} must be 400: {reg_err_body}");
+                assert_eq!(reg_err_body["error"]["code"], "INVALID_INPUT");
+                assert!(
+                    msg.contains("tls_verify=true") && msg.contains("HTTPS"),
+                    "inline {label} must reach validate_inline_swarm_registry: {reg_err_body}"
+                );
+                assert!(!reg_err_body.to_string().contains(&inline_reg_sec));
+            }
+            assert!(trace.lock().unwrap().commands.is_empty());
 
             let ca_bad = common::pki::generate_ca_cert("bad-tls.example.test", 7).unwrap();
             let bad_key_pem = format!(

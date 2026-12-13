@@ -2,8 +2,11 @@
 
 pub mod cert_radar;
 pub mod channels;
+pub(crate) mod eval_targets;
 pub mod evaluator;
 pub mod incidents;
+pub mod maintenance_windows;
+pub mod notification_cards;
 pub mod notifiers;
 pub mod presets;
 pub mod rca;
@@ -11,6 +14,7 @@ pub mod rules;
 pub mod slo;
 pub mod smtp;
 pub mod uptime_probes;
+pub(crate) mod uptime_runner;
 
 use core::fmt;
 use core::str::FromStr;
@@ -30,8 +34,16 @@ pub use evaluator::{
     spawn_evaluator_worker,
 };
 pub use incidents::{IncidentDto, IncidentStatus};
+pub use maintenance_windows::{
+    ActiveMaintenanceWindow, CreateMaintenanceWindowRequest, MaintenanceScopeKind,
+    MaintenanceSourceKind, MaintenanceWindowDto, UpdateMaintenanceWindowRequest,
+    begin_auto_maintenance_window, begin_auto_maintenance_window_in_tx,
+    cancel_active_auto_windows_for_target, end_auto_maintenance_window,
+    is_suppressed_by_maintenance,
+};
 pub use notifiers::{
-    NotifierClient, NotifierConfig, NotifierError, PendingNotification, is_disallowed_ip,
+    NotifierClient, NotifierConfig, NotifierError, PagerDutyEventAction, PendingNotification,
+    is_disallowed_ip,
 };
 pub use rules::{AlertRuleDto, CreateAlertRuleRequest, UpdateAlertRuleRequest};
 pub use slo::{SloSummary, compute_slo_summary};
@@ -199,6 +211,16 @@ pub fn router() -> Router<AppState> {
                 .delete(rules::delete_rule),
         )
         .route("/api/v1/alerts/rules/{id}/mute", post(rules::mute_rule))
+        .route(
+            "/api/v1/alerts/maintenance-windows",
+            get(maintenance_windows::list_maintenance_windows)
+                .post(maintenance_windows::create_maintenance_window),
+        )
+        .route(
+            "/api/v1/alerts/maintenance-windows/{id}",
+            axum::routing::put(maintenance_windows::update_maintenance_window)
+                .delete(maintenance_windows::delete_maintenance_window),
+        )
         .route(
             "/api/v1/alerts/uptime-probes",
             get(uptime_probes::list_uptime_probes).post(uptime_probes::create_uptime_probe),

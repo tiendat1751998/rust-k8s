@@ -11,8 +11,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
 use crate::alerts::channels::{
-    mask_channel_secret, validate_discord_webhook_url_str, validate_slack_webhook_url_str,
-    validate_smtp_password_str, validate_smtp_username_str, validate_to_emails_list,
+    mask_channel_secret, validate_discord_webhook_url_str, validate_pagerduty_routing_key_str,
+    validate_slack_webhook_url_str, validate_smtp_password_str, validate_smtp_username_str,
+    validate_to_emails_list,
 };
 use crate::alerts::smtp::{
     SmtpTlsMode, validate_email_addr, validate_smtp_host, validate_smtp_port,
@@ -50,6 +51,7 @@ pub struct MaskedExtendedChannels {
     pub smtp_password_masked: Option<String>,
     pub smtp_from_email: Option<String>,
     pub smtp_to_emails: Vec<String>,
+    pub pagerduty_routing_key_masked: Option<String>,
 }
 
 /// Incoming optional Slack/Discord/SMTP fields borrowed from `UpdateWorkspaceSettingsRequest`.
@@ -65,6 +67,11 @@ pub struct ExtendedChannelInputs<'a> {
     pub smtp_to_emails: Option<Option<&'a [String]>>,
 }
 
+/// Projects `workspaces.settings.pagerduty_routing_key` into a masked placeholder without exposing raw secrets.
+pub fn mask_pagerduty_routing_key(settings: &Value) -> Option<String> {
+    non_empty_str(settings.get("pagerduty_routing_key")).map(|s| mask_channel_secret(&s))
+}
+
 /// Projects raw/decrypted `workspaces.settings` JSONB into masked extended channel fields.
 pub fn mask_extended_channels(settings: &Value) -> MaskedExtendedChannels {
     let slack_webhook_url_masked =
@@ -73,6 +80,7 @@ pub fn mask_extended_channels(settings: &Value) -> MaskedExtendedChannels {
         non_empty_str(settings.get("discord_webhook_url")).map(|s| mask_channel_secret(&s));
     let smtp_password_masked =
         non_empty_str(settings.get("smtp_password")).map(|s| mask_channel_secret(&s));
+    let pagerduty_routing_key_masked = mask_pagerduty_routing_key(settings);
     let smtp_port = settings
         .get("smtp_port")
         .and_then(Value::as_u64)
@@ -98,7 +106,26 @@ pub fn mask_extended_channels(settings: &Value) -> MaskedExtendedChannels {
         smtp_password_masked,
         smtp_from_email: non_empty_str(settings.get("smtp_from_email")),
         smtp_to_emails,
+        pagerduty_routing_key_masked,
     }
+}
+
+/// Validates and merges `pagerduty_routing_key` into `workspaces.settings` with masked-secret preservation.
+pub fn merge_pagerduty_channel(
+    map: &mut Map<String, Value>,
+    pagerduty_routing_key: Option<Option<&SecretString>>,
+) -> Result<(), AppError> {
+    let prev_pd = non_empty_str(map.get("pagerduty_routing_key"));
+    let next_pd = resolve_masked_secret(
+        prev_pd.as_deref(),
+        pagerduty_routing_key,
+        prev_pd.is_some(),
+        false,
+        "pagerduty_routing_key",
+        validate_pagerduty_routing_key_str,
+    )?;
+    set_opt_str(map, "pagerduty_routing_key", next_pd);
+    Ok(())
 }
 
 fn set_opt_str(map: &mut Map<String, Value>, key: &str, val: Option<String>) {
@@ -234,4 +261,39 @@ pub fn merge_extended_channels(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pagerduty_settings_channel_masks_preserves_and_clears() {
+        let synth_key = format!("{}{}", concat!("pd_ws_", "routing_"), "a1b2c3d4e5f60718");
+        let mut map = Map::new();
+        let secret = SecretString::from(synth_key.clone());
+
+        merge_pagerduty_channel(&mut map, Some(Some(&secret))).unwrap();
+        assert_eq!(
+            map.get("pagerduty_routing_key").and_then(Value::as_str),
+            Some(synth_key.as_str())
+        );
+
+        let masked = mask_extended_channels(&Value::Object(map.clone()));
+        assert_eq!(
+            masked.pagerduty_routing_key_masked.as_deref(),
+            Some("[CONFIGURED]")
+        );
+
+        let placeholder = SecretString::from("[CONFIGURED]".to_owned());
+        merge_pagerduty_channel(&mut map, Some(Some(&placeholder))).unwrap();
+        assert_eq!(
+            map.get("pagerduty_routing_key").and_then(Value::as_str),
+            Some(synth_key.as_str())
+        );
+
+        merge_pagerduty_channel(&mut map, Some(None)).unwrap();
+        assert!(map.get("pagerduty_routing_key").is_none());
+    }
 }

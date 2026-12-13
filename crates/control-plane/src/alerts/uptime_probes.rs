@@ -5,8 +5,8 @@
 
 #![forbid(unsafe_code)]
 
-use std::net::{IpAddr, SocketAddr};
-use std::time::{Duration, Instant};
+use core::fmt;
+use std::collections::{BTreeMap, HashSet};
 
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
@@ -16,17 +16,26 @@ use axum::response::IntoResponse;
 use chrono::{DateTime, Utc};
 use common::ssrf::{IpCidr, is_blocked_domain, validate_http_or_https_url_with_allowed_private};
 use common::{Capability, ErrorCode, WorkspaceId};
-use reqwest::{Client, Method, Url, redirect};
-use serde::{Deserialize, Serialize};
+use reqwest::header::{HeaderName, HeaderValue};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
 use sqlx::Row;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::AppState;
-use crate::alerts::channels::{is_disallowed_ip, strip_ipv6_brackets};
 use crate::alerts::rules::map_json_rejection;
+use crate::alerts::uptime_runner::execute_http_probe_deep_inner;
+pub use crate::alerts::uptime_runner::{
+    compute_tls_expiry_days_from_der, execute_http_probe, execute_http_probe_deep,
+};
+#[cfg(any(test, feature = "test-support"))]
+pub use crate::alerts::uptime_runner::{
+    execute_http_probe_allowing_loopback_for_test,
+    execute_http_probe_deep_allowing_loopback_for_test,
+};
 use crate::auth::policy::PolicyEngine;
 use crate::auth::profile::ClientIp;
 use crate::auth::{AuthUser, WorkspaceContext, WorkspaceRole};
@@ -44,9 +53,54 @@ const MIN_INTERVAL_SECS: i32 = 10;
 const MAX_INTERVAL_SECS: i32 = 3_600;
 const MIN_TIMEOUT_MS: i32 = 500;
 const MAX_TIMEOUT_MS: i32 = 30_000;
-const MAX_LAST_ERROR_LEN: usize = 2048;
 const PROBE_BATCH_LIMIT: i64 = 32;
 const PROBE_BATCH_CONCURRENCY: usize = 8;
+pub const MAX_UPTIME_BODY_SCAN_BYTES: usize = 64 * 1024;
+pub const MAX_UPTIME_BODY_CONTAINS_LEN: usize = 1024;
+pub const MIN_TLS_WARN_DAYS: i32 = 1;
+pub const MAX_TLS_WARN_DAYS: i32 = 365;
+pub const DEFAULT_TLS_WARN_DAYS: i32 = 14;
+pub const MAX_UPTIME_RECENT_SAMPLES: i64 = 30;
+const MAX_UPTIME_REQUEST_HEADERS: usize = 16;
+const MAX_UPTIME_HEADER_NAME_LEN: usize = 128;
+const MAX_UPTIME_HEADER_VALUE_LEN: usize = 2048;
+const FORBIDDEN_PROBE_HEADERS: &[&str] = &[
+    "host",
+    "transfer-encoding",
+    "content-length",
+    "connection",
+    "proxy-authorization",
+    "proxy-connection",
+    "keep-alive",
+    "te",
+    "trailer",
+    "upgrade",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UptimeFailureKind {
+    InvalidUrl,
+    SsrfBlocked,
+    DnsError,
+    Timeout,
+    ConnectError,
+    TlsError,
+    TlsExpiry,
+    StatusMismatch,
+    BodyMismatch,
+    BodyReadError,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UptimeSampleDto {
+    pub ts: DateTime<Utc>,
+    pub ok: bool,
+    pub status_code: Option<i32>,
+    pub latency_ms: i32,
+    pub tls_expiry_days: Option<i32>,
+    pub failure_kind: Option<UptimeFailureKind>,
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
@@ -88,8 +142,29 @@ const fn default_timeout_ms() -> i32 {
 const fn default_enabled() -> bool {
     true
 }
+const fn default_tls_warn_days() -> i32 {
+    DEFAULT_TLS_WARN_DAYS
+}
 
-#[derive(Debug, Deserialize)]
+fn deserialize_double_option_str<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
+fn deserialize_double_option_headers<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<BTreeMap<String, String>>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<BTreeMap<String, String>>::deserialize(deserializer).map(Some)
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateUptimeProbeRequest {
     pub name: String,
@@ -104,9 +179,35 @@ pub struct CreateUptimeProbeRequest {
     pub timeout_ms: i32,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
+    #[serde(default)]
+    pub expected_body_contains: Option<String>,
+    #[serde(default)]
+    pub request_headers: Option<BTreeMap<String, String>>,
+    #[serde(default = "default_tls_warn_days")]
+    pub tls_warn_days: i32,
 }
 
-#[derive(Debug, Default, Deserialize)]
+impl fmt::Debug for CreateUptimeProbeRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let header_names: Option<Vec<&str>> = self
+            .request_headers
+            .as_ref()
+            .map(|m| m.keys().map(String::as_str).collect());
+        f.debug_struct("CreateUptimeProbeRequest")
+            .field("name", &self.name)
+            .field("method", &self.method)
+            .field("expected_status", &self.expected_status)
+            .field("interval_secs", &self.interval_secs)
+            .field("timeout_ms", &self.timeout_ms)
+            .field("enabled", &self.enabled)
+            .field("has_expected_body", &self.expected_body_contains.is_some())
+            .field("request_header_names", &header_names)
+            .field("tls_warn_days", &self.tls_warn_days)
+            .finish()
+    }
+}
+
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateUptimeProbeRequest {
     #[serde(default)]
@@ -123,6 +224,35 @@ pub struct UpdateUptimeProbeRequest {
     pub timeout_ms: Option<i32>,
     #[serde(default)]
     pub enabled: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_double_option_str")]
+    pub expected_body_contains: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option_headers")]
+    pub request_headers: Option<Option<BTreeMap<String, String>>>,
+    #[serde(default)]
+    pub tls_warn_days: Option<i32>,
+}
+
+impl fmt::Debug for UpdateUptimeProbeRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let header_names: Option<Option<Vec<&str>>> = self
+            .request_headers
+            .as_ref()
+            .map(|opt| opt.as_ref().map(|m| m.keys().map(String::as_str).collect()));
+        f.debug_struct("UpdateUptimeProbeRequest")
+            .field("name", &self.name)
+            .field("method", &self.method)
+            .field("expected_status", &self.expected_status)
+            .field("interval_secs", &self.interval_secs)
+            .field("timeout_ms", &self.timeout_ms)
+            .field("enabled", &self.enabled)
+            .field(
+                "has_expected_body_update",
+                &self.expected_body_contains.is_some(),
+            )
+            .field("request_header_names", &header_names)
+            .field("tls_warn_days", &self.tls_warn_days)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -136,6 +266,11 @@ pub struct HttpUptimeProbeDto {
     pub interval_secs: i32,
     pub timeout_ms: i32,
     pub enabled: bool,
+    pub expected_body_contains: Option<String>,
+    pub request_header_names: Vec<String>,
+    pub tls_expiry_days: Option<i32>,
+    pub tls_warn_days: i32,
+    pub recent_samples: Vec<UptimeSampleDto>,
     pub last_status_code: Option<i32>,
     pub last_latency_ms: Option<i32>,
     pub last_ok: Option<bool>,
@@ -152,13 +287,52 @@ pub struct ProbeOutcome {
     pub status_code: Option<i32>,
     pub latency_ms: i32,
     pub error: Option<String>,
+    pub tls_expiry_days: Option<i32>,
+    pub failure_kind: Option<UptimeFailureKind>,
+}
+
+/// Optional deep probe parameters (secret custom headers are redacted in `Debug`).
+#[derive(Clone)]
+pub struct UptimeProbeOptions {
+    pub expected_body_contains: Option<String>,
+    pub request_headers: BTreeMap<String, String>,
+    pub tls_warn_days: i32,
+    #[cfg(any(test, feature = "test-support"))]
+    pub custom_test_root_der: Option<Vec<u8>>,
+}
+
+impl Default for UptimeProbeOptions {
+    fn default() -> Self {
+        Self {
+            expected_body_contains: None,
+            request_headers: BTreeMap::new(),
+            tls_warn_days: DEFAULT_TLS_WARN_DAYS,
+            #[cfg(any(test, feature = "test-support"))]
+            custom_test_root_der: None,
+        }
+    }
+}
+
+impl fmt::Debug for UptimeProbeOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names: Vec<&str> = self.request_headers.keys().map(String::as_str).collect();
+        f.debug_struct("UptimeProbeOptions")
+            .field("has_expected_body", &self.expected_body_contains.is_some())
+            .field("request_header_names", &names)
+            .field("tls_warn_days", &self.tls_warn_days)
+            .finish()
+    }
 }
 
 const PROBE_COLUMNS: &str = "id, workspace_id, name, url, method, expected_status, interval_secs, \
-    timeout_ms, enabled, last_status_code, last_latency_ms, last_ok, last_error, \
+    timeout_ms, enabled, expected_body_contains, request_header_names, tls_expiry_days, \
+    tls_warn_days, recent_samples_json, last_status_code, last_latency_ms, last_ok, last_error, \
     consecutive_failures, last_checked_at, created_at, updated_at";
 
 fn map_probe_row(row: &sqlx::postgres::PgRow) -> Result<HttpUptimeProbeDto, AppError> {
+    let raw_samples: sqlx::types::Json<serde_json::Value> = row.try_get("recent_samples_json")?;
+    let recent_samples: Vec<UptimeSampleDto> =
+        serde_json::from_value(raw_samples.0).unwrap_or_default();
     Ok(HttpUptimeProbeDto {
         id: row.try_get("id")?,
         workspace_id: WorkspaceId::from_uuid(row.try_get("workspace_id")?),
@@ -169,6 +343,11 @@ fn map_probe_row(row: &sqlx::postgres::PgRow) -> Result<HttpUptimeProbeDto, AppE
         interval_secs: row.try_get("interval_secs")?,
         timeout_ms: row.try_get("timeout_ms")?,
         enabled: row.try_get("enabled")?,
+        expected_body_contains: row.try_get("expected_body_contains")?,
+        request_header_names: row.try_get("request_header_names")?,
+        tls_expiry_days: row.try_get("tls_expiry_days")?,
+        tls_warn_days: row.try_get("tls_warn_days")?,
+        recent_samples,
         last_status_code: row.try_get("last_status_code")?,
         last_latency_ms: row.try_get("last_latency_ms")?,
         last_ok: row.try_get("last_ok")?,
@@ -178,6 +357,180 @@ fn map_probe_row(row: &sqlx::postgres::PgRow) -> Result<HttpUptimeProbeDto, AppE
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
     })
+}
+
+fn uptime_headers_purpose(probe_id: Uuid) -> String {
+    format!("{probe_id}:uptime_headers")
+}
+
+/// Validates custom probe request headers, blocking hop-by-hop & request-smuggling headers.
+pub fn validate_uptime_request_headers(
+    headers: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>, AppError> {
+    if headers.len() > MAX_UPTIME_REQUEST_HEADERS {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            format!("request_headers supports at most {MAX_UPTIME_REQUEST_HEADERS} headers"),
+        ));
+    }
+    let mut out = BTreeMap::new();
+    let mut seen_lower = HashSet::with_capacity(headers.len());
+    for (raw_name, raw_val) in headers {
+        let name = raw_name.trim();
+        if name.is_empty() || name.len() > MAX_UPTIME_HEADER_NAME_LEN {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "request header name must be 1..=128 bytes",
+            ));
+        }
+        if HeaderName::from_bytes(name.as_bytes()).is_err() {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                format!("invalid HTTP header name '{name}'"),
+            ));
+        }
+        let lower = name.to_ascii_lowercase();
+        if FORBIDDEN_PROBE_HEADERS.contains(&lower.as_str()) {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                format!("header '{name}' is forbidden on uptime probes"),
+            ));
+        }
+        if !seen_lower.insert(lower) {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                format!("duplicate header name '{name}'"),
+            ));
+        }
+        let val_trimmed = raw_val.trim();
+        if val_trimmed == "[CONFIGURED]" || val_trimmed == "[REDACTED]" {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                format!(
+                    "header '{name}' cannot use a masked placeholder; omit request_headers to preserve existing values"
+                ),
+            ));
+        }
+        if raw_val.len() > MAX_UPTIME_HEADER_VALUE_LEN
+            || raw_val.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+            || HeaderValue::from_str(raw_val).is_err()
+        {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                format!("invalid header value for '{name}'"),
+            ));
+        }
+        out.insert(name.to_owned(), raw_val.clone());
+    }
+    Ok(out)
+}
+
+/// Validates `expected_body_contains` (`<= 1024` chars, non-HEAD method only).
+pub fn validate_expected_body_contains(
+    raw: Option<&str>,
+    method: HttpProbeMethod,
+) -> Result<Option<String>, AppError> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    if s.is_empty() {
+        return Ok(None);
+    }
+    if method == HttpProbeMethod::Head {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "expected_body_contains is only supported for GET probes",
+        ));
+    }
+    if s.contains('\0') || s.chars().count() > MAX_UPTIME_BODY_CONTAINS_LEN {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            format!(
+                "expected_body_contains must be <= {MAX_UPTIME_BODY_CONTAINS_LEN} non-NUL characters"
+            ),
+        ));
+    }
+    Ok(Some(s.to_owned()))
+}
+
+/// Validates `tls_warn_days` (`1..=365`).
+pub fn validate_tls_warn_days(days: i32) -> Result<i32, AppError> {
+    if !(MIN_TLS_WARN_DAYS..=MAX_TLS_WARN_DAYS).contains(&days) {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            format!("tls_warn_days must be between {MIN_TLS_WARN_DAYS} and {MAX_TLS_WARN_DAYS}"),
+        ));
+    }
+    Ok(days)
+}
+
+/// Checks whether `needle` appears within the first `64 KiB` (`MAX_UPTIME_BODY_SCAN_BYTES`) of `body`.
+pub fn body_contains_within_cap(body: &[u8], needle: &str) -> bool {
+    let capped = &body[..body.len().min(MAX_UPTIME_BODY_SCAN_BYTES)];
+    String::from_utf8_lossy(capped).contains(needle)
+}
+
+async fn encrypt_probe_headers(
+    state: &AppState,
+    workspace_id: WorkspaceId,
+    probe_id: Uuid,
+    headers: &BTreeMap<String, String>,
+) -> Result<(Option<Vec<u8>>, Option<i16>, Vec<String>), AppError> {
+    if headers.is_empty() {
+        return Ok((None, None, Vec::new()));
+    }
+    let names: Vec<String> = headers.keys().cloned().collect();
+    let payload = Zeroizing::new(serde_json::to_vec(headers).map_err(|err| {
+        AppError::new(
+            ErrorCode::InternalError,
+            format!("failed serializing probe headers: {err}"),
+        )
+    })?);
+    let sealed = state
+        .crypto
+        .encrypt(workspace_id, &uptime_headers_purpose(probe_id), &payload)
+        .await?;
+    Ok((Some(sealed.ciphertext), Some(sealed.key_version), names))
+}
+
+async fn decrypt_probe_headers(
+    state: &AppState,
+    workspace_id: WorkspaceId,
+    probe_id: Uuid,
+    ciphertext: Option<&[u8]>,
+) -> Result<BTreeMap<String, String>, AppError> {
+    let Some(ct) = ciphertext else {
+        return Ok(BTreeMap::new());
+    };
+    let plain = state
+        .crypto
+        .decrypt(workspace_id, &uptime_headers_purpose(probe_id), ct)
+        .await
+        .map_err(|err| {
+            tracing::error!(
+                workspace_id = %workspace_id,
+                probe_id = %probe_id,
+                error = ?err,
+                "failed decrypting uptime probe request_headers; failing closed"
+            );
+            AppError::new(
+                ErrorCode::InternalError,
+                "failed decrypting uptime probe request_headers",
+            )
+        })?;
+    let parsed = serde_json::from_slice::<BTreeMap<String, String>>(&plain).map_err(|err| {
+        tracing::error!(
+            workspace_id = %workspace_id,
+            probe_id = %probe_id,
+            error = %err,
+            "corrupt decrypted uptime probe request_headers JSON; failing closed"
+        );
+        AppError::new(
+            ErrorCode::InternalError,
+            "corrupt decrypted uptime probe request_headers",
+        )
+    })?;
+    validate_uptime_request_headers(&parsed)
 }
 
 pub fn validate_probe_url(raw_url: &str, allowed_private: &[IpCidr]) -> Result<String, AppError> {
@@ -243,221 +596,26 @@ fn validate_probe_fields(
     Ok((clean_name.to_owned(), clean_url))
 }
 
-fn truncate_error(msg: &str) -> String {
-    let clean = common::InStreamRedactor::redact_str(msg).replace('\0', "");
-    clean.chars().take(MAX_LAST_ERROR_LEN).collect()
-}
-
-/// Executes one SSRF-hardened HTTP uptime probe outside any DB transaction (loopback unconditionally blocked).
-pub async fn execute_http_probe(
-    raw_url: &str,
-    method: HttpProbeMethod,
-    expected_status: i32,
-    timeout_ms: i32,
-    allowed_private: &[IpCidr],
-) -> ProbeOutcome {
-    execute_http_probe_inner(
-        raw_url,
-        method,
-        expected_status,
-        timeout_ms,
-        allowed_private,
-        false,
-    )
-    .await
-}
-
-/// Test-only HTTP uptime probe helper allowing loopback targets while keeping IMDS/ULA/CGNAT blocks intact.
-#[cfg(any(test, feature = "test-support"))]
-pub async fn execute_http_probe_allowing_loopback_for_test(
-    raw_url: &str,
-    method: HttpProbeMethod,
-    expected_status: i32,
-    timeout_ms: i32,
-    allowed_private: &[IpCidr],
-) -> ProbeOutcome {
-    execute_http_probe_inner(
-        raw_url,
-        method,
-        expected_status,
-        timeout_ms,
-        allowed_private,
-        true,
-    )
-    .await
-}
-
-async fn execute_http_probe_inner(
-    raw_url: &str,
-    method: HttpProbeMethod,
-    expected_status: i32,
-    timeout_ms: i32,
-    allowed_private: &[IpCidr],
-    allow_loopback: bool,
-) -> ProbeOutcome {
-    let started = Instant::now();
-    let timeout =
-        Duration::from_millis(u64::try_from(timeout_ms.max(MIN_TIMEOUT_MS)).unwrap_or(5_000));
-    let elapsed_ms = || i32::try_from(started.elapsed().as_millis()).unwrap_or(i32::MAX);
-
-    let parsed = match Url::parse(raw_url.trim()) {
-        Ok(u)
-            if matches!(u.scheme(), "http" | "https")
-                && u.username().is_empty()
-                && u.password().is_none() =>
-        {
-            u
-        }
-        _ => {
-            return ProbeOutcome {
-                ok: false,
-                status_code: None,
-                latency_ms: elapsed_ms(),
-                error: Some("invalid probe URL".to_owned()),
-            };
-        }
-    };
-    let Some(host_raw) = parsed.host_str() else {
-        return ProbeOutcome {
-            ok: false,
-            status_code: None,
-            latency_ms: elapsed_ms(),
-            error: Some("probe URL missing host".to_owned()),
-        };
-    };
-    let Some(port) = parsed.port_or_known_default() else {
-        return ProbeOutcome {
-            ok: false,
-            status_code: None,
-            latency_ms: elapsed_ms(),
-            error: Some("probe URL missing port".to_owned()),
-        };
-    };
-    let host = strip_ipv6_brackets(host_raw).to_owned();
-    let addrs: Vec<SocketAddr> = if let Ok(ip) = host.parse::<IpAddr>() {
-        if is_disallowed_ip(ip, allow_loopback, allowed_private) {
-            return ProbeOutcome {
-                ok: false,
-                status_code: None,
-                latency_ms: elapsed_ms(),
-                error: Some(format!("SSRF blocked target IP {ip}")),
-            };
-        }
-        vec![SocketAddr::new(ip, port)]
-    } else {
-        if !allow_loopback && is_blocked_domain(&host) {
-            return ProbeOutcome {
-                ok: false,
-                status_code: None,
-                latency_ms: elapsed_ms(),
-                error: Some(format!("SSRF blocked target host {host}")),
-            };
-        }
-        match tokio::time::timeout(timeout, tokio::net::lookup_host((host.as_str(), port))).await {
-            Ok(Ok(iter)) => {
-                let resolved: Vec<SocketAddr> = iter.collect();
-                if resolved.is_empty() {
-                    return ProbeOutcome {
-                        ok: false,
-                        status_code: None,
-                        latency_ms: elapsed_ms(),
-                        error: Some("DNS returned zero addresses".to_owned()),
-                    };
-                }
-                for a in &resolved {
-                    if is_disallowed_ip(a.ip(), allow_loopback, allowed_private) {
-                        return ProbeOutcome {
-                            ok: false,
-                            status_code: None,
-                            latency_ms: elapsed_ms(),
-                            error: Some(format!("SSRF blocked resolved IP {}", a.ip())),
-                        };
-                    }
-                }
-                resolved
-            }
-            Ok(Err(err)) => {
-                return ProbeOutcome {
-                    ok: false,
-                    status_code: None,
-                    latency_ms: elapsed_ms(),
-                    error: Some(truncate_error(&format!("DNS lookup failed: {err}"))),
-                };
-            }
-            Err(_) => {
-                return ProbeOutcome {
-                    ok: false,
-                    status_code: None,
-                    latency_ms: elapsed_ms(),
-                    error: Some("DNS lookup timed out".to_owned()),
-                };
-            }
-        }
-    };
-
-    let mut builder = Client::builder()
-        .redirect(redirect::Policy::none())
-        .no_proxy()
-        .connect_timeout(timeout)
-        .timeout(timeout);
-    if host.parse::<IpAddr>().is_err() {
-        builder = builder.resolve_to_addrs(&host, &addrs);
-    }
-    let client = match builder.build() {
-        Ok(c) => c,
-        Err(err) => {
-            return ProbeOutcome {
-                ok: false,
-                status_code: None,
-                latency_ms: elapsed_ms(),
-                error: Some(truncate_error(&err.without_url().to_string())),
-            };
-        }
-    };
-
-    let req_method = match method {
-        HttpProbeMethod::Get => Method::GET,
-        HttpProbeMethod::Head => Method::HEAD,
-    };
-    match tokio::time::timeout(timeout, client.request(req_method, parsed).send()).await {
-        Ok(Ok(resp)) => {
-            let status = i32::from(resp.status().as_u16());
-            let ok = status == expected_status;
-            let error = if ok {
-                None
-            } else {
-                Some(format!(
-                    "unexpected HTTP status {status} (expected {expected_status})"
-                ))
-            };
-            ProbeOutcome {
-                ok,
-                status_code: Some(status),
-                latency_ms: elapsed_ms(),
-                error,
-            }
-        }
-        Ok(Err(err)) => ProbeOutcome {
-            ok: false,
-            status_code: None,
-            latency_ms: elapsed_ms(),
-            error: Some(truncate_error(&err.without_url().to_string())),
-        },
-        Err(_) => ProbeOutcome {
-            ok: false,
-            status_code: None,
-            latency_ms: elapsed_ms(),
-            error: Some(format!("probe timed out after {timeout_ms}ms")),
-        },
-    }
-}
-
 async fn persist_probe_outcome(
     state: &AppState,
     workspace_id: WorkspaceId,
     probe_id: Uuid,
     outcome: &ProbeOutcome,
 ) -> Result<Option<HttpUptimeProbeDto>, AppError> {
+    let sample = UptimeSampleDto {
+        ts: Utc::now(),
+        ok: outcome.ok,
+        status_code: outcome.status_code,
+        latency_ms: outcome.latency_ms,
+        tls_expiry_days: outcome.tls_expiry_days,
+        failure_kind: outcome.failure_kind,
+    };
+    let sample_json = serde_json::to_value(&sample).map_err(|err| {
+        AppError::new(
+            ErrorCode::InternalError,
+            format!("failed serializing uptime sample: {err}"),
+        )
+    })?;
     let mut tx = begin_workspace_tx(&state.pool, workspace_id).await?;
     let row = sqlx::query(&format!(
         "UPDATE http_uptime_probes \
@@ -466,6 +624,17 @@ async fn persist_probe_outcome(
              last_ok = $5, \
              last_error = $6, \
              consecutive_failures = CASE WHEN $5 THEN 0 ELSE consecutive_failures + 1 END, \
+             tls_expiry_days = $7, \
+             recent_samples_json = ( \
+                 SELECT COALESCE(jsonb_agg(elem ORDER BY ord), '[]'::jsonb) \
+                 FROM ( \
+                     SELECT elem, ord \
+                     FROM jsonb_array_elements(recent_samples_json || jsonb_build_array($8::jsonb)) \
+                          WITH ORDINALITY AS t(elem, ord) \
+                     ORDER BY ord DESC \
+                     LIMIT $9 \
+                 ) sub \
+             ), \
              last_checked_at = now(), \
              updated_at = now() \
          WHERE id = $1 AND workspace_id = $2 \
@@ -477,6 +646,9 @@ async fn persist_probe_outcome(
     .bind(outcome.latency_ms)
     .bind(outcome.ok)
     .bind(outcome.error.as_deref())
+    .bind(outcome.tls_expiry_days)
+    .bind(sqlx::types::Json(sample_json))
+    .bind(MAX_UPTIME_RECENT_SAMPLES)
     .fetch_optional(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -532,6 +704,16 @@ pub async fn create_uptime_probe(
         req.timeout_ms,
         &state.config.allow_private_webhook_cidrs,
     )?;
+    let expected_body =
+        validate_expected_body_contains(req.expected_body_contains.as_deref(), req.method)?;
+    let tls_warn_days = validate_tls_warn_days(req.tls_warn_days)?;
+    let clean_headers = match req.request_headers.as_ref() {
+        Some(h) => validate_uptime_request_headers(h)?,
+        None => BTreeMap::new(),
+    };
+    let probe_id = Uuid::new_v4();
+    let (headers_ct, headers_kv, header_names) =
+        encrypt_probe_headers(&state, ws.workspace_id, probe_id, &clean_headers).await?;
 
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     let count: i64 =
@@ -549,10 +731,13 @@ pub async fn create_uptime_probe(
 
     let row = sqlx::query(&format!(
         "INSERT INTO http_uptime_probes \
-         (workspace_id, name, url, method, expected_status, interval_secs, timeout_ms, enabled) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+         (id, workspace_id, name, url, method, expected_status, interval_secs, timeout_ms, enabled, \
+          expected_body_contains, request_headers_ciphertext, request_headers_key_version, \
+          request_header_names, tls_warn_days) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
          RETURNING {PROBE_COLUMNS}"
     ))
+    .bind(probe_id)
     .bind(ws.workspace_id.as_uuid())
     .bind(&name)
     .bind(&url)
@@ -561,6 +746,11 @@ pub async fn create_uptime_probe(
     .bind(req.interval_secs)
     .bind(req.timeout_ms)
     .bind(req.enabled)
+    .bind(expected_body.as_deref())
+    .bind(headers_ct.as_deref())
+    .bind(headers_kv)
+    .bind(&header_names)
+    .bind(tls_warn_days)
     .fetch_one(&mut *tx)
     .await?;
 
@@ -581,6 +771,9 @@ pub async fn create_uptime_probe(
                 "method": dto.method.as_str(),
                 "expected_status": dto.expected_status,
                 "interval_secs": dto.interval_secs,
+                "tls_warn_days": dto.tls_warn_days,
+                "has_expected_body": dto.expected_body_contains.is_some(),
+                "request_header_count": dto.request_header_names.len(),
             }),
             ip_addr,
         },
@@ -609,9 +802,20 @@ pub async fn update_uptime_probe(
     policy.require_workspace(Capability::AlertsWrite, WorkspaceRole::Operator)?;
     let req = map_json_rejection(payload)?;
 
+    // Pre-encrypt updated custom headers BEFORE opening the DB write transaction.
+    let encrypted_headers_update = match &req.request_headers {
+        None => None,
+        Some(None) => Some((None, None, Vec::new())),
+        Some(Some(raw_map)) => {
+            let clean = validate_uptime_request_headers(raw_map)?;
+            Some(encrypt_probe_headers(&state, ws.workspace_id, id, &clean).await?)
+        }
+    };
+
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     let Some(existing_row) = sqlx::query(&format!(
-        "SELECT {PROBE_COLUMNS} FROM http_uptime_probes \
+        "SELECT {PROBE_COLUMNS}, request_headers_ciphertext, request_headers_key_version \
+         FROM http_uptime_probes \
          WHERE id = $1 AND workspace_id = $2 FOR UPDATE"
     ))
     .bind(id)
@@ -626,6 +830,8 @@ pub async fn update_uptime_probe(
         ));
     };
     let cur = map_probe_row(&existing_row)?;
+    let cur_ct: Option<Vec<u8>> = existing_row.try_get("request_headers_ciphertext")?;
+    let cur_kv: Option<i16> = existing_row.try_get("request_headers_key_version")?;
 
     let next_name = req.name.as_deref().unwrap_or(&cur.name);
     let next_url = req.url.as_deref().unwrap_or(&cur.url);
@@ -634,6 +840,12 @@ pub async fn update_uptime_probe(
     let next_interval = req.interval_secs.unwrap_or(cur.interval_secs);
     let next_timeout = req.timeout_ms.unwrap_or(cur.timeout_ms);
     let next_enabled = req.enabled.unwrap_or(cur.enabled);
+    let next_tls_warn = validate_tls_warn_days(req.tls_warn_days.unwrap_or(cur.tls_warn_days))?;
+    let raw_next_body = match &req.expected_body_contains {
+        Some(opt) => opt.as_deref(),
+        None => cur.expected_body_contains.as_deref(),
+    };
+    let next_expected_body = validate_expected_body_contains(raw_next_body, next_method)?;
 
     let (clean_name, clean_url) = validate_probe_fields(
         next_name,
@@ -644,10 +856,18 @@ pub async fn update_uptime_probe(
         &state.config.allow_private_webhook_cidrs,
     )?;
 
+    let (next_ct, next_kv, next_names) = match encrypted_headers_update {
+        Some(updated_h) => updated_h,
+        None => (cur_ct, cur_kv, cur.request_header_names),
+    };
+
     let updated = sqlx::query(&format!(
         "UPDATE http_uptime_probes \
          SET name = $3, url = $4, method = $5, expected_status = $6, \
-             interval_secs = $7, timeout_ms = $8, enabled = $9, updated_at = now() \
+             interval_secs = $7, timeout_ms = $8, enabled = $9, \
+             expected_body_contains = $10, request_headers_ciphertext = $11, \
+             request_headers_key_version = $12, request_header_names = $13, \
+             tls_warn_days = $14, updated_at = now() \
          WHERE id = $1 AND workspace_id = $2 \
          RETURNING {PROBE_COLUMNS}"
     ))
@@ -660,6 +880,11 @@ pub async fn update_uptime_probe(
     .bind(next_interval)
     .bind(next_timeout)
     .bind(next_enabled)
+    .bind(next_expected_body.as_deref())
+    .bind(next_ct.as_deref())
+    .bind(next_kv)
+    .bind(&next_names)
+    .bind(next_tls_warn)
     .fetch_one(&mut *tx)
     .await?;
 
@@ -745,7 +970,8 @@ pub async fn run_uptime_probe_now(
     policy.require_workspace(Capability::AlertsWrite, WorkspaceRole::Operator)?;
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     let Some(row) = sqlx::query(&format!(
-        "SELECT {PROBE_COLUMNS} FROM http_uptime_probes WHERE id = $1 AND workspace_id = $2"
+        "SELECT {PROBE_COLUMNS}, request_headers_ciphertext \
+         FROM http_uptime_probes WHERE id = $1 AND workspace_id = $2"
     ))
     .bind(id)
     .bind(ws.workspace_id.as_uuid())
@@ -761,12 +987,23 @@ pub async fn run_uptime_probe_now(
     tx.commit().await?;
 
     let probe = map_probe_row(&row)?;
-    let outcome = execute_http_probe(
+    let headers_ct: Option<Vec<u8>> = row.try_get("request_headers_ciphertext")?;
+    let request_headers =
+        decrypt_probe_headers(&state, ws.workspace_id, probe.id, headers_ct.as_deref()).await?;
+    let opts = UptimeProbeOptions {
+        expected_body_contains: probe.expected_body_contains.clone(),
+        request_headers,
+        tls_warn_days: probe.tls_warn_days,
+        #[cfg(any(test, feature = "test-support"))]
+        custom_test_root_der: state.config.cert_radar.custom_test_root_der.clone(),
+    };
+    let outcome = execute_http_probe_deep(
         &probe.url,
         probe.method,
         probe.expected_status,
         probe.timeout_ms,
         &state.config.allow_private_webhook_cidrs,
+        &opts,
     )
     .await;
     let updated = persist_probe_outcome(&state, ws.workspace_id, probe.id, &outcome)
@@ -816,7 +1053,7 @@ async fn poll_workspace_due_probes_inner(
          SET last_checked_at = now() \
          FROM claimed \
          WHERE p.id = claimed.id \
-         RETURNING {cols}",
+         RETURNING {cols}, p.request_headers_ciphertext",
         cols = PROBE_COLUMNS
             .split(',')
             .map(|c| format!("p.{}", c.trim()))
@@ -831,17 +1068,46 @@ async fn poll_workspace_due_probes_inner(
 
     let mut probes = Vec::with_capacity(due_rows.len());
     for row in &due_rows {
-        probes.push(map_probe_row(row)?);
+        let dto = map_probe_row(row)?;
+        let ct: Option<Vec<u8>> = row.try_get("request_headers_ciphertext")?;
+        probes.push((dto, ct));
     }
 
     let results: Vec<bool> = futures_util::stream::iter(probes)
-        .map(|probe| async move {
-            let outcome = execute_http_probe_inner(
+        .map(|(probe, headers_ct)| async move {
+            let request_headers = match decrypt_probe_headers(
+                state,
+                workspace_id,
+                probe.id,
+                headers_ct.as_deref(),
+            )
+            .await
+            {
+                Ok(h) => h,
+                Err(err) => {
+                    tracing::error!(
+                        workspace_id = %workspace_id,
+                        probe_id = %probe.id,
+                        error = ?err,
+                        "skipping outbound uptime probe execution because request_headers failed decryption"
+                    );
+                    return false;
+                }
+            };
+            let opts = UptimeProbeOptions {
+                expected_body_contains: probe.expected_body_contains.clone(),
+                request_headers,
+                tls_warn_days: probe.tls_warn_days,
+                #[cfg(any(test, feature = "test-support"))]
+                custom_test_root_der: state.config.cert_radar.custom_test_root_der.clone(),
+            };
+            let outcome = execute_http_probe_deep_inner(
                 &probe.url,
                 probe.method,
                 probe.expected_status,
                 probe.timeout_ms,
                 &state.config.allow_private_webhook_cidrs,
+                &opts,
                 allow_loopback,
             )
             .await;
@@ -911,5 +1177,100 @@ mod tests {
         assert!(validate_probe_url("http://127.0.0.1:8080/healthz", &[]).is_err());
         assert!(validate_probe_url("http://localhost:8080/healthz", &[]).is_err());
         assert!(validate_probe_url("http://user:pass@example.com/", &[]).is_err());
+    }
+
+    #[test]
+    fn deep_uptime_probe_validation_blocks_smuggling_headers_and_checks_tls_der_and_body_cap() {
+        use std::collections::BTreeMap;
+
+        for forbidden in [
+            "Host",
+            "host",
+            "Transfer-Encoding",
+            "Content-Length",
+            "Connection",
+            "Proxy-Authorization",
+        ] {
+            let mut h = BTreeMap::new();
+            h.insert(forbidden.to_owned(), "evil".to_owned());
+            assert!(
+                validate_uptime_request_headers(&h).is_err(),
+                "expected forbidden header '{forbidden}' to be rejected"
+            );
+        }
+
+        let mut ok_headers = BTreeMap::new();
+        ok_headers.insert("X-Probe-Token".to_owned(), "tok-val".to_owned());
+        let parsed = validate_uptime_request_headers(&ok_headers).unwrap();
+        assert_eq!(parsed.len(), 1);
+
+        for sentinel in ["[CONFIGURED]", "[REDACTED]"] {
+            let mut s = BTreeMap::new();
+            s.insert("X-Probe-Token".to_owned(), sentinel.to_owned());
+            assert!(
+                validate_uptime_request_headers(&s).is_err(),
+                "expected sentinel header value '{sentinel}' to be rejected"
+            );
+        }
+
+        let secret_marker = format!("{}{}", concat!("hdr_debug_", "secret_"), "998877");
+        let mut dbg_headers = BTreeMap::new();
+        dbg_headers.insert("X-Api-Key".to_owned(), secret_marker.clone());
+        let create_req = CreateUptimeProbeRequest {
+            name: "p".to_owned(),
+            url: "https://example.com".to_owned(),
+            method: HttpProbeMethod::Get,
+            expected_status: 200,
+            interval_secs: 60,
+            timeout_ms: 5_000,
+            enabled: true,
+            expected_body_contains: None,
+            request_headers: Some(dbg_headers.clone()),
+            tls_warn_days: 14,
+        };
+        let create_dbg = format!("{create_req:?}");
+        assert!(create_dbg.contains("X-Api-Key"));
+        assert!(!create_dbg.contains(&secret_marker));
+        let update_req = UpdateUptimeProbeRequest {
+            name: None,
+            url: None,
+            method: None,
+            expected_status: None,
+            interval_secs: None,
+            timeout_ms: None,
+            enabled: None,
+            expected_body_contains: None,
+            request_headers: Some(Some(dbg_headers)),
+            tls_warn_days: None,
+        };
+        let update_dbg = format!("{update_req:?}");
+        assert!(update_dbg.contains("X-Api-Key"));
+        assert!(!update_dbg.contains(&secret_marker));
+
+        assert!(validate_expected_body_contains(Some("healthy"), HttpProbeMethod::Get).is_ok());
+        assert!(validate_expected_body_contains(Some("healthy"), HttpProbeMethod::Head).is_err());
+        assert!(
+            validate_expected_body_contains(Some(&"a".repeat(1025)), HttpProbeMethod::Get).is_err()
+        );
+        assert!(validate_tls_warn_days(14).is_ok());
+        assert!(validate_tls_warn_days(0).is_err());
+        assert!(validate_tls_warn_days(366).is_err());
+
+        // Real ephemeral X.509 cert via rcgen -> parsed by x509-parser via common::pki::inspect_cert_der
+        let ca = common::pki::generate_ca_cert("uptime-test.example.com", 10).unwrap();
+        let b64: String = ca
+            .cert_pem
+            .lines()
+            .filter(|ln| !ln.starts_with("-----"))
+            .collect();
+        let der = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64).unwrap();
+        let days = compute_tls_expiry_days_from_der(&der, Utc::now()).unwrap();
+        assert!((8..=10).contains(&days), "expected ~10 days, got {days}");
+
+        // 64 KiB body scan cap
+        let mut oversized = vec![b'x'; MAX_UPTIME_BODY_SCAN_BYTES + 128];
+        oversized.extend_from_slice(b"NEEDLE_PAST_64K");
+        assert!(!body_contains_within_cap(&oversized, "NEEDLE_PAST_64K"));
+        assert!(body_contains_within_cap(b"status: OK_READY", "OK_READY"));
     }
 }

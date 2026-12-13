@@ -5,32 +5,58 @@ use std::net::{IpAddr, SocketAddr};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::{DateTime, Utc};
-use common::{IncidentId, NodeId, RuleId, WorkspaceId};
+use common::{InStreamRedactor, IncidentId, WorkspaceId};
 use futures_util::stream::{self, StreamExt};
 use hmac::{Hmac, Mac};
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Client, Url, redirect};
 use secrecy::{ExposeSecret, SecretString};
+use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
-use crate::AlertSeverity;
 use crate::config::AppConfig;
 #[cfg(any(test, feature = "test-support"))]
-use crate::config::{DEFAULT_TELEGRAM_API_BASE_URL, IpCidr};
+use crate::config::{DEFAULT_PAGERDUTY_EVENTS_API_URL, DEFAULT_TELEGRAM_API_BASE_URL, IpCidr};
 
 pub use super::channels::{
     DEFAULT_NOTIFIER_TIMEOUT, MAX_NOTIFIER_RESPONSE_BYTES, NotifierConfig, NotifierError,
     is_disallowed_ip,
 };
 use super::channels::{strip_ipv6_brackets, validate_url_syntax};
-use super::smtp::{SmtpConfig, SmtpDeliveryPolicy, SmtpTlsMode, send_smtp_email};
+pub use super::notification_cards::{
+    IncidentNotificationKind, IncidentRichMeta, build_discord_rich_payload,
+    build_incident_escalation_notifications, build_incident_resolved_notifications,
+    build_pagerduty_lifecycle_notifications, build_slack_rich_payload,
+};
+pub(crate) use super::notification_cards::{
+    build_incident_notifications, build_incident_notifications_with_meta,
+};
+use super::smtp::{SmtpConfig, SmtpDeliveryPolicy, send_smtp_email};
 
 type HmacSha256 = Hmac<Sha256>;
 
 const MAX_CONCURRENT_DELIVERIES: usize = 4;
 static HEADER_X_SIGNATURE_256: HeaderName = HeaderName::from_static("x-signature-256");
 static HEADER_X_INCIDENT_ID: HeaderName = HeaderName::from_static("x-incident-id");
+
+/// PagerDuty Events API v2 `event_action` discriminator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PagerDutyEventAction {
+    Trigger,
+    Acknowledge,
+    Resolve,
+}
+
+impl PagerDutyEventAction {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Trigger => "trigger",
+            Self::Acknowledge => "acknowledge",
+            Self::Resolve => "resolve",
+        }
+    }
+}
 
 /// Outbound notification queued inside a short DB transaction and executed strictly after commit.
 #[derive(Clone)]
@@ -48,16 +74,22 @@ pub enum PendingNotification {
     },
     Slack {
         webhook_url: SecretString,
-        text: String,
+        payload: serde_json::Value,
     },
     Discord {
         webhook_url: SecretString,
-        content: String,
+        payload: serde_json::Value,
     },
     Email {
         config: SmtpConfig,
         subject: String,
         body: String,
+    },
+    PagerDuty {
+        routing_key: SecretString,
+        action: PagerDutyEventAction,
+        dedup_key: String,
+        payload: Option<serde_json::Value>,
     },
 }
 
@@ -109,6 +141,14 @@ impl fmt::Debug for PendingNotification {
                 )
                 .finish(),
             Self::Email { config, .. } => f.debug_struct("Email").field("config", config).finish(),
+            Self::PagerDuty {
+                action, dedup_key, ..
+            } => f
+                .debug_struct("PagerDuty")
+                .field("routing_key", &"[REDACTED]")
+                .field("action", action)
+                .field("dedup_key", dedup_key)
+                .finish(),
         }
     }
 }
@@ -132,6 +172,7 @@ impl NotifierClient {
             config: NotifierConfig::production(
                 allow_private_cidrs,
                 DEFAULT_TELEGRAM_API_BASE_URL.to_owned(),
+                DEFAULT_PAGERDUTY_EVENTS_API_URL.to_owned(),
             ),
         }
     }
@@ -141,7 +182,33 @@ impl NotifierClient {
             config: NotifierConfig::production(
                 config.allow_private_webhook_cidrs.clone(),
                 config.telegram_api_base_url.clone(),
+                config.pagerduty_events_api_url.clone(),
             ),
+        }
+    }
+
+    /// Builds a notifier for trusted `AppConfig.pagerduty_events_api_url` calls.
+    /// Production builds enforce strict HTTPS + non-loopback SSRF rules identical to `from_config`.
+    /// Under `test-support`, explicit loopback overrides (`http://127.0.0.1` / `localhost` / `[::1]`) are allowed.
+    pub fn from_config_for_trusted_pagerduty(config: &AppConfig) -> Self {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            let mut client = Self::from_config(config);
+            if config.pagerduty_events_api_url != DEFAULT_PAGERDUTY_EVENTS_API_URL
+                && let Ok(parsed) = Url::parse(config.pagerduty_events_api_url.trim())
+                && parsed.scheme() == "http"
+                && let Some(host) = parsed.host_str().map(strip_ipv6_brackets)
+                && (host.eq_ignore_ascii_case("localhost")
+                    || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()))
+            {
+                client.config.allow_http = true;
+                client.config.allow_loopback = true;
+            }
+            client
+        }
+        #[cfg(not(any(test, feature = "test-support")))]
+        {
+            Self::from_config(config)
         }
     }
 
@@ -187,6 +254,12 @@ impl NotifierClient {
     #[cfg(any(test, feature = "test-support"))]
     pub fn with_telegram_api_base(mut self, base: impl Into<String>) -> Self {
         self.config.telegram_api_base = base.into();
+        self
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_pagerduty_events_api_url(mut self, url: impl Into<String>) -> Self {
+        self.config.pagerduty_events_api_url = url.into();
         self
     }
 
@@ -369,12 +442,22 @@ impl NotifierClient {
         webhook_url: &SecretString,
         text: &str,
     ) -> Result<(), NotifierError> {
+        let scrubbed = InStreamRedactor::redact_str(text);
+        self.send_slack_payload(webhook_url, &serde_json::json!({ "text": scrubbed }))
+            .await
+    }
+
+    pub async fn send_slack_payload(
+        &self,
+        webhook_url: &SecretString,
+        payload: &serde_json::Value,
+    ) -> Result<(), NotifierError> {
         let raw_url = webhook_url.expose_secret().trim();
         if !self.config.allows_loopback() {
             super::channels::validate_slack_webhook_url_str(raw_url)
                 .map_err(|e| NotifierError::InvalidUrl(e.message().to_owned()))?;
         }
-        let body = serde_json::to_vec(&serde_json::json!({ "text": text }))
+        let body = serde_json::to_vec(payload)
             .map_err(|err| NotifierError::InvalidPayload(err.to_string()))?;
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
@@ -389,19 +472,78 @@ impl NotifierClient {
         webhook_url: &SecretString,
         content: &str,
     ) -> Result<(), NotifierError> {
+        let scrubbed = InStreamRedactor::redact_str(content);
+        let capped: String = scrubbed.chars().take(1900).collect();
+        self.send_discord_payload(webhook_url, &serde_json::json!({ "content": capped }))
+            .await
+    }
+
+    pub async fn send_discord_payload(
+        &self,
+        webhook_url: &SecretString,
+        payload: &serde_json::Value,
+    ) -> Result<(), NotifierError> {
         let raw_url = webhook_url.expose_secret().trim();
         if !self.config.allows_loopback() {
             super::channels::validate_discord_webhook_url_str(raw_url)
                 .map_err(|e| NotifierError::InvalidUrl(e.message().to_owned()))?;
         }
-        let capped: String = content.chars().take(1900).collect();
-        let body = serde_json::to_vec(&serde_json::json!({ "content": capped }))
+        let body = serde_json::to_vec(payload)
             .map_err(|err| NotifierError::InvalidPayload(err.to_string()))?;
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         let (url, host, addrs) = self.resolve_and_pin_url(raw_url).await?;
         let client = self.build_pinned_client(&host, &addrs)?;
         self.post_and_validate(&client, url, headers, body, Some(raw_url))
+            .await
+    }
+
+    /// Dispatches a PagerDuty Events API v2 event (`trigger` / `acknowledge` / `resolve`)
+    /// to `config.pagerduty_events_api_url` with `dedup_key` and SSRF DNS-pinning.
+    pub async fn send_pagerduty_event(
+        &self,
+        routing_key: &SecretString,
+        action: PagerDutyEventAction,
+        dedup_key: &str,
+        payload: Option<&serde_json::Value>,
+    ) -> Result<(), NotifierError> {
+        let key = routing_key.expose_secret().trim();
+        if key.is_empty() {
+            return Err(NotifierError::InvalidPayload(
+                "pagerduty routing_key must not be empty".to_owned(),
+            ));
+        }
+        let dedup = dedup_key.trim();
+        if dedup.is_empty() {
+            return Err(NotifierError::InvalidPayload(
+                "pagerduty dedup_key must not be empty".to_owned(),
+            ));
+        }
+        let mut body_map = serde_json::Map::new();
+        body_map.insert(
+            "routing_key".to_owned(),
+            serde_json::Value::String(key.to_owned()),
+        );
+        body_map.insert(
+            "event_action".to_owned(),
+            serde_json::Value::String(action.as_str().to_owned()),
+        );
+        body_map.insert(
+            "dedup_key".to_owned(),
+            serde_json::Value::String(dedup.to_owned()),
+        );
+        if let Some(p) = payload {
+            body_map.insert("payload".to_owned(), p.clone());
+        }
+        let body = serde_json::to_vec(&serde_json::Value::Object(body_map))
+            .map_err(|err| NotifierError::InvalidPayload(err.to_string()))?;
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let (url, host, addrs) = self
+            .resolve_and_pin_url(&self.config.pagerduty_events_api_url)
+            .await?;
+        let client = self.build_pinned_client(&host, &addrs)?;
+        self.post_and_validate(&client, url, headers, body, Some(key))
             .await
     }
 
@@ -541,18 +683,28 @@ impl NotifierClient {
                         chat_id,
                         message,
                     } => self.send_telegram_message(bot_token, chat_id, message).await,
-                    PendingNotification::Slack { webhook_url, text } => {
-                        self.send_slack_message(webhook_url, text).await
-                    }
+                    PendingNotification::Slack {
+                        webhook_url,
+                        payload,
+                    } => self.send_slack_payload(webhook_url, payload).await,
                     PendingNotification::Discord {
                         webhook_url,
-                        content,
-                    } => self.send_discord_message(webhook_url, content).await,
+                        payload,
+                    } => self.send_discord_payload(webhook_url, payload).await,
                     PendingNotification::Email {
                         config,
                         subject,
                         body,
                     } => self.send_email(config, subject, body).await,
+                    PendingNotification::PagerDuty {
+                        routing_key,
+                        action,
+                        dedup_key,
+                        payload,
+                    } => {
+                        self.send_pagerduty_event(routing_key, *action, dedup_key, payload.as_ref())
+                            .await
+                    }
                 };
                 if let Err(ref err) = res {
                     tracing::warn!(target = ?item, error = %err, "alert notification delivery failed");
@@ -573,287 +725,6 @@ impl NotifierClient {
         }
         report
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn build_incident_notifications(
-    ws_id: WorkspaceId,
-    incident_id: IncidentId,
-    rule_id: Option<RuleId>,
-    node_id: Option<NodeId>,
-    fingerprint: &str,
-    severity: AlertSeverity,
-    title: &str,
-    summary: &str,
-    notify_channels: &serde_json::Value,
-    ws_settings: &serde_json::Value,
-    opened_at: DateTime<Utc>,
-) -> Vec<PendingNotification> {
-    let Some(channels) = notify_channels.as_array() else {
-        return Vec::new();
-    };
-    let payload = serde_json::json!({
-        "event": "incident.fired",
-        "workspace_id": ws_id,
-        "incident_id": incident_id,
-        "rule_id": rule_id,
-        "node_id": node_id,
-        "fingerprint": fingerprint,
-        "severity": severity,
-        "title": title,
-        "summary": summary,
-        "opened_at": opened_at,
-    });
-    let formatted_msg = format!("[{severity}] {title}: {summary}");
-    let sanitized_title: String = title
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    let email_subject = format!("[{severity}] {}", sanitized_title.trim());
-    let email_body = format!(
-        "Alert: {title}\nSeverity: {severity}\nSummary: {summary}\nOpened At: {opened_at}\nIncident ID: {incident_id}\n"
-    );
-    expand_channels_to_notifications(
-        channels,
-        ws_settings,
-        incident_id,
-        payload,
-        &formatted_msg,
-        &email_subject,
-        &email_body,
-    )
-}
-
-/// Expands Stage-2 escalation channels into outbound notifications (`event = "incident.escalated"`,
-/// `escalation_stage = 2`, `[ESCALATED +{mins}m] [{severity}]`).
-#[allow(clippy::too_many_arguments)]
-pub fn build_incident_escalation_notifications(
-    ws_id: WorkspaceId,
-    incident_id: IncidentId,
-    rule_id: Option<RuleId>,
-    node_id: Option<NodeId>,
-    fingerprint: &str,
-    severity: AlertSeverity,
-    title: &str,
-    summary: &str,
-    escalation_channels: &serde_json::Value,
-    ws_settings: &serde_json::Value,
-    opened_at: DateTime<Utc>,
-    escalated_at: DateTime<Utc>,
-    escalation_after_mins: i32,
-) -> Vec<PendingNotification> {
-    let Some(channels) = escalation_channels.as_array() else {
-        return Vec::new();
-    };
-    let payload = serde_json::json!({
-        "event": "incident.escalated",
-        "escalation_stage": 2,
-        "escalation_after_mins": escalation_after_mins,
-        "workspace_id": ws_id,
-        "incident_id": incident_id,
-        "rule_id": rule_id,
-        "node_id": node_id,
-        "fingerprint": fingerprint,
-        "severity": severity,
-        "title": title,
-        "summary": summary,
-        "opened_at": opened_at,
-        "escalated_at": escalated_at,
-    });
-    let formatted_msg =
-        format!("[ESCALATED +{escalation_after_mins}m] [{severity}] {title}: {summary}");
-    let sanitized_title: String = title
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    let email_subject = format!(
-        "[ESCALATED +{escalation_after_mins}m] [{severity}] {}",
-        sanitized_title.trim()
-    );
-    let email_body = format!(
-        "Alert Escalated (Stage 2, +{escalation_after_mins}m): {title}\nSeverity: {severity}\nSummary: {summary}\nOpened At: {opened_at}\nEscalated At: {escalated_at}\nIncident ID: {incident_id}\n"
-    );
-    expand_channels_to_notifications(
-        channels,
-        ws_settings,
-        incident_id,
-        payload,
-        &formatted_msg,
-        &email_subject,
-        &email_body,
-    )
-}
-
-fn expand_channels_to_notifications(
-    channels: &[serde_json::Value],
-    ws_settings: &serde_json::Value,
-    incident_id: IncidentId,
-    payload: serde_json::Value,
-    formatted_msg: &str,
-    email_subject: &str,
-    email_body: &str,
-) -> Vec<PendingNotification> {
-    let non_empty = |v: Option<&serde_json::Value>| -> Option<String> {
-        v.and_then(|s| s.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-    };
-
-    let parse_smtp_from_obj = |obj: &serde_json::Map<String, serde_json::Value>,
-                               from_key: &str,
-                               to_key: &str|
-     -> Option<SmtpConfig> {
-        let host = non_empty(obj.get("smtp_host"))?;
-        let port = obj
-            .get("smtp_port")
-            .and_then(|v| v.as_u64())
-            .and_then(|p| u16::try_from(p).ok())?;
-        let tls_mode = obj
-            .get("smtp_tls_mode")
-            .and_then(|v| v.as_str())
-            .and_then(|s| SmtpTlsMode::parse(s).ok())
-            .unwrap_or(SmtpTlsMode::Starttls);
-        let from_email = non_empty(obj.get(from_key))?;
-        let to_emails: Vec<String> = obj
-            .get(to_key)
-            .and_then(|v| v.as_array())?
-            .iter()
-            .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
-            .map(str::to_owned)
-            .collect();
-        if to_emails.is_empty() {
-            return None;
-        }
-        Some(SmtpConfig {
-            host,
-            port,
-            tls_mode,
-            username: non_empty(obj.get("smtp_username")),
-            password: non_empty(obj.get("smtp_password")).map(SecretString::from),
-            from_email,
-            to_emails,
-        })
-    };
-
-    let mut out = Vec::new();
-    for ch in channels {
-        match ch {
-            serde_json::Value::String(raw_kind) => match raw_kind.trim() {
-                "webhook" => {
-                    if let Some(url) = non_empty(ws_settings.get("webhook_url")) {
-                        out.push(PendingNotification::Webhook {
-                            url,
-                            secret: non_empty(ws_settings.get("webhook_secret"))
-                                .map(SecretString::from),
-                            incident_id,
-                            payload: payload.clone(),
-                        });
-                    }
-                }
-                "telegram" => {
-                    if let (Some(tok), Some(chat)) = (
-                        non_empty(ws_settings.get("telegram_bot_token")),
-                        non_empty(ws_settings.get("telegram_chat_id")),
-                    ) {
-                        out.push(PendingNotification::Telegram {
-                            bot_token: SecretString::from(tok),
-                            chat_id: chat,
-                            message: formatted_msg.to_owned(),
-                        });
-                    }
-                }
-                "slack" => {
-                    if let Some(url) = non_empty(ws_settings.get("slack_webhook_url")) {
-                        out.push(PendingNotification::Slack {
-                            webhook_url: SecretString::from(url),
-                            text: formatted_msg.to_owned(),
-                        });
-                    }
-                }
-                "discord" => {
-                    if let Some(url) = non_empty(ws_settings.get("discord_webhook_url")) {
-                        out.push(PendingNotification::Discord {
-                            webhook_url: SecretString::from(url),
-                            content: formatted_msg.to_owned(),
-                        });
-                    }
-                }
-                "email" => {
-                    if let Some(ws_obj) = ws_settings.as_object()
-                        && let Some(cfg) =
-                            parse_smtp_from_obj(ws_obj, "smtp_from_email", "smtp_to_emails")
-                    {
-                        out.push(PendingNotification::Email {
-                            config: cfg,
-                            subject: email_subject.to_owned(),
-                            body: email_body.to_owned(),
-                        });
-                    }
-                }
-                _ => {}
-            },
-            serde_json::Value::Object(obj) => {
-                let ch_kind = obj.get("kind").and_then(|v| v.as_str()).unwrap_or("");
-                match ch_kind {
-                    "webhook" => {
-                        if let Some(url) = non_empty(obj.get("url")) {
-                            out.push(PendingNotification::Webhook {
-                                url,
-                                secret: non_empty(obj.get("secret")).map(SecretString::from),
-                                incident_id,
-                                payload: payload.clone(),
-                            });
-                        }
-                    }
-                    "telegram" => {
-                        if let (Some(tok), Some(chat)) = (
-                            non_empty(obj.get("bot_token")),
-                            non_empty(obj.get("chat_id")),
-                        ) {
-                            out.push(PendingNotification::Telegram {
-                                bot_token: SecretString::from(tok),
-                                chat_id: chat,
-                                message: formatted_msg.to_owned(),
-                            });
-                        }
-                    }
-                    "slack" => {
-                        if let Some(url) =
-                            non_empty(obj.get("webhook_url").or_else(|| obj.get("url")))
-                        {
-                            out.push(PendingNotification::Slack {
-                                webhook_url: SecretString::from(url),
-                                text: formatted_msg.to_owned(),
-                            });
-                        }
-                    }
-                    "discord" => {
-                        if let Some(url) =
-                            non_empty(obj.get("webhook_url").or_else(|| obj.get("url")))
-                        {
-                            out.push(PendingNotification::Discord {
-                                webhook_url: SecretString::from(url),
-                                content: formatted_msg.to_owned(),
-                            });
-                        }
-                    }
-                    "email" => {
-                        if let Some(cfg) = parse_smtp_from_obj(obj, "from_email", "to_emails") {
-                            out.push(PendingNotification::Email {
-                                config: cfg,
-                                subject: email_subject.to_owned(),
-                                body: email_body.to_owned(),
-                            });
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            _ => {}
-        }
-    }
-    out
 }
 
 /// Loads decrypted per-workspace Telegram `(bot_token, chat_id)` strictly from a short read TX.
@@ -971,7 +842,10 @@ fn sanitize_reqwest_error(err: reqwest::Error, redact_secret: Option<&str>) -> S
 
 #[cfg(test)]
 mod tests {
+    use chrono::Utc;
+
     use super::*;
+    use crate::AlertSeverity;
 
     #[test]
     fn telegram_callback_data_fits_within_64_byte_bot_api_limit() {
@@ -985,5 +859,61 @@ mod tests {
         assert_eq!(reject.len(), 47);
         assert!(approve.len() <= 64);
         assert!(reject.len() <= 64);
+    }
+
+    #[test]
+    fn pagerduty_and_rich_slack_discord_payloads_scrub_secrets_and_set_dedup_key() {
+        let synth_bearer = format!("{} {}", concat!("Bear", "er"), "tok_super_secret_99999999");
+        let synth_pd = format!("{}{}", concat!("pd_key_", "unit_"), "0123456789abcdef");
+        let inc_id = IncidentId::new_v4();
+        let now = Utc::now();
+
+        let slack = build_slack_rich_payload(
+            AlertSeverity::Critical,
+            IncidentNotificationKind::Resolved {
+                auto_resolved: true,
+                duration_secs: Some(125),
+                resolved_value: Some(22.5),
+            },
+            "High CPU",
+            &format!("Recovered after token {synth_bearer}"),
+            Some("node-01"),
+            Some("cpu_pct"),
+            Some(22.5),
+            inc_id,
+        );
+        let slack_str = slack.to_string();
+        assert!(!slack_str.contains("tok_super_secret_99999999"));
+        assert!(slack["attachments"][0]["color"].is_string());
+        assert!(slack["attachments"][0]["blocks"].is_array());
+        assert!(slack_str.contains("2m 5s") || slack_str.contains("125"));
+
+        let discord = build_discord_rich_payload(
+            AlertSeverity::Warning,
+            IncidentNotificationKind::Fired,
+            "Disk High",
+            &format!("Leak guard {synth_bearer}"),
+            Some("node-02"),
+            Some("disk_pct"),
+            Some(91.2),
+            now,
+        );
+        let discord_str = discord.to_string();
+        assert!(!discord_str.contains("tok_super_secret_99999999"));
+        assert!(discord["embeds"][0]["color"].is_u64());
+        assert!(discord["embeds"][0]["fields"].is_array());
+
+        let pd_notif = PendingNotification::PagerDuty {
+            routing_key: SecretString::from(synth_pd.clone()),
+            action: PagerDutyEventAction::Trigger,
+            dedup_key: "fp-dedup-123".to_owned(),
+            payload: Some(serde_json::json!({ "summary": "High CPU" })),
+        };
+        let dbg = format!("{pd_notif:?}");
+        assert!(!dbg.contains(&synth_pd));
+        assert!(dbg.contains("[REDACTED]"));
+        assert_eq!(PagerDutyEventAction::Trigger.as_str(), "trigger");
+        assert_eq!(PagerDutyEventAction::Acknowledge.as_str(), "acknowledge");
+        assert_eq!(PagerDutyEventAction::Resolve.as_str(), "resolve");
     }
 }

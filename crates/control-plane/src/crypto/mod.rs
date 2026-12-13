@@ -26,19 +26,21 @@ const V2_HEADER_LEN: usize = 5;
 /// Prefix identifying encrypted `v2` envelope secrets stored inside JSONB string fields.
 pub const JSON_SECRET_PREFIX: &str = "enc:";
 
-const SETTINGS_SECRET_FIELDS: [(&str, &str); 5] = [
+const SETTINGS_SECRET_FIELDS: [(&str, &str); 6] = [
     ("webhook_secret", "ws_settings.webhook_secret"),
     ("telegram_bot_token", "ws_settings.telegram_bot_token"),
     ("slack_webhook_url", "ws_settings.slack_webhook_url"),
     ("discord_webhook_url", "ws_settings.discord_webhook_url"),
     ("smtp_password", "ws_settings.smtp_password"),
+    ("pagerduty_routing_key", "ws_settings.pagerduty_routing_key"),
 ];
 
-const CHANNEL_SECRET_FIELDS: [(&str, &str); 4] = [
+const CHANNEL_SECRET_FIELDS: [(&str, &str); 5] = [
     ("secret", "alert_channel.secret"),
     ("bot_token", "alert_channel.bot_token"),
     ("webhook_url", "alert_channel.webhook_url"),
     ("smtp_password", "alert_channel.smtp_password"),
+    ("routing_key", "alert_channel.routing_key"),
 ];
 
 /// Encrypted envelope payload paired with the active key version used to seal it.
@@ -599,4 +601,68 @@ pub async fn decrypt_notify_channels_secrets(
         }
     }
     Ok(cloned)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pagerduty_routing_key_encrypts_and_decrypts_in_settings_and_channels() {
+        let cipher = EnvelopeCipher::from_master_key([0x5a; 32]);
+        let ws = WorkspaceId::new_v4();
+        let other_ws = WorkspaceId::new_v4();
+        let synth_key = format!(
+            "{}{}",
+            concat!("pd_rout", "ing_"),
+            "0123456789abcdef01234567"
+        );
+
+        let mut settings = serde_json::json!({
+            "pagerduty_routing_key": synth_key,
+        });
+        encrypt_settings_secrets(&cipher, ws, &mut settings)
+            .await
+            .unwrap();
+        let enc_setting = settings["pagerduty_routing_key"].as_str().unwrap();
+        assert!(
+            is_encrypted_json_secret(enc_setting),
+            "expected enc: prefix for settings pagerduty_routing_key, got {enc_setting}"
+        );
+        assert_ne!(enc_setting, synth_key);
+
+        let dec_settings = decrypt_settings_secrets(&cipher, ws, &settings)
+            .await
+            .unwrap();
+        assert_eq!(
+            dec_settings["pagerduty_routing_key"].as_str(),
+            Some(synth_key.as_str())
+        );
+        assert!(
+            decrypt_settings_secrets(&cipher, other_ws, &settings)
+                .await
+                .is_err(),
+            "cross-workspace AAD mismatch must fail decryption"
+        );
+
+        let mut channels = serde_json::json!([
+            { "kind": "pagerduty", "routing_key": synth_key }
+        ]);
+        encrypt_notify_channels_secrets(&cipher, ws, &mut channels)
+            .await
+            .unwrap();
+        let enc_ch = channels[0]["routing_key"].as_str().unwrap();
+        assert!(
+            is_encrypted_json_secret(enc_ch),
+            "expected enc: prefix for channel routing_key, got {enc_ch}"
+        );
+        let dec_channels = decrypt_notify_channels_secrets(&cipher, ws, &channels)
+            .await
+            .unwrap();
+        assert_eq!(
+            dec_channels[0]["routing_key"].as_str(),
+            Some(synth_key.as_str())
+        );
+    }
 }

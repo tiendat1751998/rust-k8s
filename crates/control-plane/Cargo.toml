@@ -66,6 +66,7 @@ webpki-roots = "0.26"
 
 [dev-dependencies]
 k8s-agent = { path = "../k8s-agent", features = ["test-support"] }
+rcgen = { workspace = true }
 tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "handshake"] }
 x25519-dalek = { workspace = true }
 

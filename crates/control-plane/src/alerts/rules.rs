@@ -47,6 +47,8 @@ fn map_rule_row(row: &sqlx::postgres::PgRow) -> Result<AlertRuleDto, AppError> {
         notify_channels: redact_notify_channels(&notify_channels.0),
         escalation_after_mins: row.try_get("escalation_after_mins")?,
         escalation_channels: redact_notify_channels(&escalation_channels.0),
+        resolve_consecutive_cycles: row.try_get("resolve_consecutive_cycles")?,
+        notify_on_resolve: row.try_get("notify_on_resolve")?,
         silenced_until: row.try_get("silenced_until")?,
         enabled: row.try_get("enabled")?,
         created_at: row.try_get("created_at")?,
@@ -93,7 +95,8 @@ pub async fn list_rules(
     let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(
         "SELECT id, workspace_id, name, metric_name, operator, threshold, window_secs, \
                 severity, target_scope, notify_channels, escalation_after_mins, \
-                escalation_channels, silenced_until, enabled, created_at, updated_at \
+                escalation_channels, resolve_consecutive_cycles, notify_on_resolve, \
+                silenced_until, enabled, created_at, updated_at \
          FROM alert_rules WHERE workspace_id = ",
     );
     qb.push_bind(ws.workspace_id.as_uuid());
@@ -170,7 +173,8 @@ pub async fn get_rule(
     let row = sqlx::query(
         "SELECT id, workspace_id, name, metric_name, operator, threshold, window_secs, \
                 severity, target_scope, notify_channels, escalation_after_mins, \
-                escalation_channels, silenced_until, enabled, created_at, updated_at \
+                escalation_channels, resolve_consecutive_cycles, notify_on_resolve, \
+                silenced_until, enabled, created_at, updated_at \
          FROM alert_rules WHERE id = $1 AND workspace_id = $2",
     )
     .bind(rule_id.as_uuid())
@@ -198,7 +202,7 @@ pub async fn create_rule(
 ) -> Result<impl IntoResponse, AppError> {
     policy.require_workspace(Capability::AlertsWrite, WorkspaceRole::Operator)?;
     let req = map_json_rejection(payload)?;
-    let mut v = validate_rule_input_with_escalation(
+    let mut v = validate_rule_input_full(
         &req.name,
         &req.metric_name,
         &req.operator,
@@ -212,6 +216,8 @@ pub async fn create_rule(
             .unwrap_or_else(|| serde_json::json!([])),
         req.silenced_until,
         req.enabled,
+        req.resolve_consecutive_cycles,
+        req.notify_on_resolve,
     )?;
     crate::crypto::encrypt_notify_channels_secrets(
         &state.crypto,
@@ -231,11 +237,13 @@ pub async fn create_rule(
         "INSERT INTO alert_rules \
          (workspace_id, name, metric_name, operator, threshold, window_secs, \
           severity, target_scope, notify_channels, escalation_after_mins, \
-          escalation_channels, silenced_until, enabled) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) \
+          escalation_channels, resolve_consecutive_cycles, notify_on_resolve, \
+          silenced_until, enabled) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) \
          RETURNING id, workspace_id, name, metric_name, operator, threshold, window_secs, \
                    severity, target_scope, notify_channels, escalation_after_mins, \
-                   escalation_channels, silenced_until, enabled, created_at, updated_at",
+                   escalation_channels, resolve_consecutive_cycles, notify_on_resolve, \
+                   silenced_until, enabled, created_at, updated_at",
     )
     .bind(ws.workspace_id.as_uuid())
     .bind(&v.name)
@@ -248,6 +256,8 @@ pub async fn create_rule(
     .bind(sqlx::types::Json(&v.notify_channels))
     .bind(v.escalation_after_mins)
     .bind(sqlx::types::Json(&v.escalation_channels))
+    .bind(v.resolve_consecutive_cycles)
+    .bind(v.notify_on_resolve)
     .bind(v.silenced_until)
     .bind(v.enabled)
     .fetch_one(&mut *tx)
@@ -304,7 +314,8 @@ pub async fn update_rule(
     let existing = sqlx::query(
         "SELECT id, workspace_id, name, metric_name, operator, threshold, window_secs, \
                 severity, target_scope, notify_channels, escalation_after_mins, \
-                escalation_channels, silenced_until, enabled, created_at, updated_at \
+                escalation_channels, resolve_consecutive_cycles, notify_on_resolve, \
+                silenced_until, enabled, created_at, updated_at \
          FROM alert_rules WHERE id = $1 AND workspace_id = $2 FOR UPDATE",
     )
     .bind(rule_id.as_uuid())
@@ -347,7 +358,7 @@ pub async fn update_rule(
         None => plain_existing_escalation,
     };
 
-    let mut v = validate_rule_input_with_escalation(
+    let mut v = validate_rule_input_full(
         req.name.as_deref().unwrap_or(&cur.name),
         req.metric_name
             .as_deref()
@@ -363,6 +374,9 @@ pub async fn update_rule(
         merged_escalation_channels,
         req.silenced_until.unwrap_or(cur.silenced_until),
         req.enabled.unwrap_or(cur.enabled),
+        req.resolve_consecutive_cycles
+            .unwrap_or(cur.resolve_consecutive_cycles),
+        req.notify_on_resolve.unwrap_or(cur.notify_on_resolve),
     )?;
     crate::crypto::encrypt_notify_channels_secrets(
         &state.crypto,
@@ -383,11 +397,13 @@ pub async fn update_rule(
          SET name = $3, metric_name = $4, operator = $5, threshold = $6, window_secs = $7, \
              severity = $8, target_scope = $9, notify_channels = $10, \
              escalation_after_mins = $11, escalation_channels = $12, \
-             silenced_until = $13, enabled = $14, updated_at = now() \
-         WHERE id = $1 AND workspace_id = $2 AND updated_at = $15 \
+             resolve_consecutive_cycles = $13, notify_on_resolve = $14, \
+             silenced_until = $15, enabled = $16, updated_at = now() \
+         WHERE id = $1 AND workspace_id = $2 AND updated_at = $17 \
          RETURNING id, workspace_id, name, metric_name, operator, threshold, window_secs, \
                    severity, target_scope, notify_channels, escalation_after_mins, \
-                   escalation_channels, silenced_until, enabled, created_at, updated_at",
+                   escalation_channels, resolve_consecutive_cycles, notify_on_resolve, \
+                   silenced_until, enabled, created_at, updated_at",
     )
     .bind(rule_id.as_uuid())
     .bind(ws.workspace_id.as_uuid())
@@ -401,6 +417,8 @@ pub async fn update_rule(
     .bind(sqlx::types::Json(&v.notify_channels))
     .bind(v.escalation_after_mins)
     .bind(sqlx::types::Json(&v.escalation_channels))
+    .bind(v.resolve_consecutive_cycles)
+    .bind(v.notify_on_resolve)
     .bind(v.silenced_until)
     .bind(v.enabled)
     .bind(prev_updated_at)
@@ -539,7 +557,8 @@ pub async fn mute_rule(
          WHERE id = $1 AND workspace_id = $2 \
          RETURNING id, workspace_id, name, metric_name, operator, threshold, window_secs, \
                    severity, target_scope, notify_channels, escalation_after_mins, \
-                   escalation_channels, silenced_until, enabled, created_at, updated_at",
+                   escalation_channels, resolve_consecutive_cycles, notify_on_resolve, \
+                   silenced_until, enabled, created_at, updated_at",
     )
     .bind(rule_id.as_uuid())
     .bind(ws.workspace_id.as_uuid())
@@ -593,7 +612,7 @@ pub async fn dry_run_rule(
 ) -> Result<impl IntoResponse, AppError> {
     policy.require_workspace(Capability::AlertsWrite, WorkspaceRole::Operator)?;
     let req = map_json_rejection(payload)?;
-    let v = validate_rule_input_with_escalation(
+    let v = validate_rule_input_full(
         &req.name,
         &req.metric_name,
         &req.operator,
@@ -607,6 +626,8 @@ pub async fn dry_run_rule(
             .unwrap_or_else(|| serde_json::json!([])),
         req.silenced_until,
         req.enabled,
+        req.resolve_consecutive_cycles,
+        req.notify_on_resolve,
     )?;
 
     let eval_rule = RuleEvalRecord {
@@ -629,6 +650,9 @@ pub const MIN_WINDOW_SECS: i32 = 15;
 pub const MAX_WINDOW_SECS: i32 = 86_400;
 pub const MIN_ESCALATION_AFTER_MINS: i32 = 1;
 pub const MAX_ESCALATION_AFTER_MINS: i32 = 1_440;
+pub const MIN_RESOLVE_CONSECUTIVE_CYCLES: i32 = 1;
+pub const MAX_RESOLVE_CONSECUTIVE_CYCLES: i32 = 20;
+pub const DEFAULT_RESOLVE_CONSECUTIVE_CYCLES: i32 = 2;
 const MAX_RULE_NAME_LEN: usize = 128;
 const MAX_SCOPE_NODE_IDS: usize = 200;
 
@@ -637,6 +661,14 @@ const fn default_window_secs() -> i32 {
 }
 
 const fn default_enabled() -> bool {
+    true
+}
+
+const fn default_resolve_consecutive_cycles() -> i32 {
+    DEFAULT_RESOLVE_CONSECUTIVE_CYCLES
+}
+
+const fn default_notify_on_resolve() -> bool {
     true
 }
 
@@ -678,6 +710,10 @@ pub struct CreateAlertRuleRequest {
     pub silenced_until: Option<DateTime<Utc>>,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
+    #[serde(default = "default_resolve_consecutive_cycles")]
+    pub resolve_consecutive_cycles: i32,
+    #[serde(default = "default_notify_on_resolve")]
+    pub notify_on_resolve: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -707,6 +743,10 @@ pub struct UpdateAlertRuleRequest {
     pub silenced_until: Option<Option<DateTime<Utc>>>,
     #[serde(default)]
     pub enabled: Option<bool>,
+    #[serde(default)]
+    pub resolve_consecutive_cycles: Option<i32>,
+    #[serde(default)]
+    pub notify_on_resolve: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -737,6 +777,8 @@ pub struct AlertRuleDto {
     pub notify_channels: serde_json::Value,
     pub escalation_after_mins: Option<i32>,
     pub escalation_channels: serde_json::Value,
+    pub resolve_consecutive_cycles: i32,
+    pub notify_on_resolve: bool,
     pub silenced_until: Option<DateTime<Utc>>,
     pub enabled: bool,
     pub created_at: DateTime<Utc>,
@@ -754,6 +796,8 @@ pub struct ValidatedRuleInput {
     pub notify_channels: serde_json::Value,
     pub escalation_after_mins: Option<i32>,
     pub escalation_channels: serde_json::Value,
+    pub resolve_consecutive_cycles: i32,
+    pub notify_on_resolve: bool,
     pub silenced_until: Option<DateTime<Utc>>,
     pub enabled: bool,
 }
@@ -802,6 +846,41 @@ pub fn validate_rule_input_with_escalation(
     silenced_until: Option<DateTime<Utc>>,
     enabled: bool,
 ) -> Result<ValidatedRuleInput, AppError> {
+    validate_rule_input_full(
+        raw_name,
+        raw_metric,
+        raw_op,
+        threshold,
+        window_secs,
+        raw_severity,
+        target_scope,
+        notify_channels,
+        escalation_after_mins,
+        escalation_channels,
+        silenced_until,
+        enabled,
+        DEFAULT_RESOLVE_CONSECUTIVE_CYCLES,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn validate_rule_input_full(
+    raw_name: &str,
+    raw_metric: &str,
+    raw_op: &str,
+    threshold: f64,
+    window_secs: i32,
+    raw_severity: &str,
+    target_scope: serde_json::Value,
+    notify_channels: serde_json::Value,
+    escalation_after_mins: Option<i32>,
+    escalation_channels: serde_json::Value,
+    silenced_until: Option<DateTime<Utc>>,
+    enabled: bool,
+    resolve_consecutive_cycles: i32,
+    notify_on_resolve: bool,
+) -> Result<ValidatedRuleInput, AppError> {
     if raw_name.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return Err(AppError::new(
             ErrorCode::InvalidInput,
@@ -829,6 +908,16 @@ pub fn validate_rule_input_with_escalation(
             format!("window_secs must be between {MIN_WINDOW_SECS} and {MAX_WINDOW_SECS}"),
         ));
     }
+    if !(MIN_RESOLVE_CONSECUTIVE_CYCLES..=MAX_RESOLVE_CONSECUTIVE_CYCLES)
+        .contains(&resolve_consecutive_cycles)
+    {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            format!(
+                "resolve_consecutive_cycles must be between {MIN_RESOLVE_CONSECUTIVE_CYCLES} and {MAX_RESOLVE_CONSECUTIVE_CYCLES}"
+            ),
+        ));
+    }
     let severity: AlertSeverity = raw_severity.parse()?;
     validate_target_scope(&target_scope)?;
     validate_notify_channels(&notify_channels)?;
@@ -845,6 +934,8 @@ pub fn validate_rule_input_with_escalation(
         notify_channels,
         escalation_after_mins,
         escalation_channels,
+        resolve_consecutive_cycles,
+        notify_on_resolve,
         silenced_until,
         enabled,
     })
@@ -946,6 +1037,22 @@ fn validate_target_scope(scope: &serde_json::Value) -> Result<(), AppError> {
             let _: NodeId = raw.parse()?;
         }
     }
+    if let Some(app_val) = obj.get("deploy_app_id")
+        && !app_val.is_null()
+    {
+        let raw = app_val.as_str().ok_or_else(|| {
+            AppError::new(
+                ErrorCode::InvalidInput,
+                "target_scope.deploy_app_id must be a UUID string",
+            )
+        })?;
+        uuid::Uuid::parse_str(raw).map_err(|_| {
+            AppError::new(
+                ErrorCode::InvalidInput,
+                "target_scope.deploy_app_id must be a valid UUID",
+            )
+        })?;
+    }
     Ok(())
 }
 
@@ -958,5 +1065,57 @@ pub(crate) fn map_json_rejection<T>(
             ErrorCode::InvalidInput,
             format!("invalid request payload: {}", rej.body_text()),
         )),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_consecutive_cycles_enforces_bounds_and_defaults() {
+        let ok = validate_rule_input_full(
+            "CPU Auto-Resolve",
+            "cpu_pct",
+            "gt",
+            85.0,
+            60,
+            "warning",
+            serde_json::json!({}),
+            serde_json::json!([]),
+            None,
+            serde_json::json!([]),
+            None,
+            true,
+            3,
+            false,
+        )
+        .unwrap();
+        assert_eq!(ok.resolve_consecutive_cycles, 3);
+        assert!(!ok.notify_on_resolve);
+
+        for bad_cycles in [0, -1, 21] {
+            assert!(
+                validate_rule_input_full(
+                    "Bad Cycles",
+                    "cpu_pct",
+                    "gt",
+                    85.0,
+                    60,
+                    "warning",
+                    serde_json::json!({}),
+                    serde_json::json!([]),
+                    None,
+                    serde_json::json!([]),
+                    None,
+                    true,
+                    bad_cycles,
+                    true,
+                )
+                .is_err(),
+                "expected resolve_consecutive_cycles={bad_cycles} to fail"
+            );
+        }
     }
 }

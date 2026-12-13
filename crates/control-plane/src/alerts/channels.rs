@@ -12,7 +12,7 @@ use crate::alerts::smtp::{
     ensure_no_crlf_or_ctl, validate_email_addr, validate_smtp_host, validate_smtp_port,
 };
 #[cfg(any(test, feature = "test-support"))]
-use crate::config::DEFAULT_TELEGRAM_API_BASE_URL;
+use crate::config::{DEFAULT_PAGERDUTY_EVENTS_API_URL, DEFAULT_TELEGRAM_API_BASE_URL};
 use crate::config::{
     DISCORD_LEGACY_WEBHOOK_URL_PREFIX, DISCORD_WEBHOOK_URL_PREFIX, IpCidr, SLACK_WEBHOOK_URL_PREFIX,
 };
@@ -23,6 +23,8 @@ const MAX_CHANNEL_URL_BYTES: usize = 2048;
 const MAX_CHANNEL_SECRET_LEN: usize = 512;
 const MAX_TELEGRAM_CHAT_ID_LEN: usize = 128;
 const MAX_TELEGRAM_TOKEN_LEN: usize = 256;
+const MIN_PAGERDUTY_ROUTING_KEY_LEN: usize = 8;
+const MAX_PAGERDUTY_ROUTING_KEY_LEN: usize = 128;
 
 pub const DEFAULT_NOTIFIER_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MAX_NOTIFIER_RESPONSE_BYTES: usize = 16 * 1024;
@@ -37,7 +39,7 @@ pub(crate) fn is_masked_secret_placeholder(raw: &str) -> bool {
     trimmed == "[CONFIGURED]" || trimmed == "[REDACTED]" || trimmed.starts_with("****")
 }
 
-/// Redacts inline channel credentials (`secret`, `bot_token`, `webhook_url`, `smtp_password`, and Slack/Discord `url`) before exposing alert rules via HTTP DTOs.
+/// Redacts inline channel credentials (`secret`, `bot_token`, `webhook_url`, `smtp_password`, `routing_key`, and Slack/Discord `url`) before exposing alert rules via HTTP DTOs.
 pub fn redact_notify_channels(channels: &serde_json::Value) -> serde_json::Value {
     let Some(arr) = channels.as_array() else {
         return channels.clone();
@@ -51,7 +53,13 @@ pub fn redact_notify_channels(channels: &serde_json::Value) -> serde_json::Value
                     masked.get("kind").and_then(|v| v.as_str()).map(str::trim),
                     Some("slack" | "discord")
                 );
-                for key in ["secret", "bot_token", "webhook_url", "smtp_password"] {
+                for key in [
+                    "secret",
+                    "bot_token",
+                    "webhook_url",
+                    "smtp_password",
+                    "routing_key",
+                ] {
                     if let Some(val) = masked.get_mut(key)
                         && !val.is_null()
                     {
@@ -123,6 +131,7 @@ pub fn merge_preserved_channel_secrets(
                 "smtp_host",
                 map.get("smtp_host").and_then(|v| v.as_str()).map(str::trim),
             ),
+            "pagerduty" => ("routing_key", "kind", Some(kind)),
             _ => continue,
         };
 
@@ -579,6 +588,47 @@ fn validate_telegram_channel_obj(
     Ok(())
 }
 
+/// Validates a PagerDuty Events API v2 `routing_key` (8..=128 ASCII alphanumeric/`-`/`_` chars).
+pub fn validate_pagerduty_routing_key_str(raw_key: &str) -> Result<String, AppError> {
+    let trimmed = raw_key.trim();
+    if is_masked_secret_placeholder(trimmed) {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "pagerduty routing_key must not use a redacted placeholder",
+        ));
+    }
+    let len = trimmed.len();
+    if !(MIN_PAGERDUTY_ROUTING_KEY_LEN..=MAX_PAGERDUTY_ROUTING_KEY_LEN).contains(&len)
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            format!(
+                "pagerduty routing_key must be {MIN_PAGERDUTY_ROUTING_KEY_LEN}..={MAX_PAGERDUTY_ROUTING_KEY_LEN} ASCII alphanumeric, '-', or '_' characters"
+            ),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn validate_pagerduty_channel_obj(
+    map: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), AppError> {
+    let raw_key = map
+        .get("routing_key")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| {
+            AppError::new(
+                ErrorCode::InvalidInput,
+                "pagerduty channel object must include string field 'routing_key'",
+            )
+        })?;
+    validate_pagerduty_routing_key_str(raw_key)?;
+    Ok(())
+}
+
 pub(crate) fn validate_notify_channels(channels: &serde_json::Value) -> Result<(), AppError> {
     let Some(arr) = channels.as_array() else {
         return Err(AppError::new(
@@ -597,7 +647,7 @@ pub(crate) fn validate_notify_channels(channels: &serde_json::Value) -> Result<(
             serde_json::Value::String(kind) => {
                 if !matches!(
                     kind.trim(),
-                    "webhook" | "telegram" | "slack" | "discord" | "email"
+                    "webhook" | "telegram" | "slack" | "discord" | "email" | "pagerduty"
                 ) {
                     return Err(AppError::new(
                         ErrorCode::InvalidInput,
@@ -613,10 +663,11 @@ pub(crate) fn validate_notify_channels(channels: &serde_json::Value) -> Result<(
                     "slack" => validate_slack_channel_obj(map)?,
                     "discord" => validate_discord_channel_obj(map)?,
                     "email" => validate_email_channel_obj(map)?,
+                    "pagerduty" => validate_pagerduty_channel_obj(map)?,
                     _ => {
                         return Err(AppError::new(
                             ErrorCode::InvalidInput,
-                            "channel object kind must be 'webhook', 'telegram', 'slack', 'discord', or 'email'",
+                            "channel object kind must be 'webhook', 'telegram', 'slack', 'discord', 'email', or 'pagerduty'",
                         ));
                     }
                 }
@@ -663,10 +714,15 @@ pub struct NotifierConfig {
     pub request_timeout: Duration,
     pub max_response_bytes: usize,
     pub telegram_api_base: String,
+    pub pagerduty_events_api_url: String,
 }
 
 impl NotifierConfig {
-    pub fn production(allow_private_cidrs: Vec<IpCidr>, telegram_api_base: String) -> Self {
+    pub fn production(
+        allow_private_cidrs: Vec<IpCidr>,
+        telegram_api_base: String,
+        pagerduty_events_api_url: String,
+    ) -> Self {
         Self {
             allow_http: false,
             #[cfg(any(test, feature = "test-support"))]
@@ -675,6 +731,7 @@ impl NotifierConfig {
             request_timeout: DEFAULT_NOTIFIER_TIMEOUT,
             max_response_bytes: MAX_NOTIFIER_RESPONSE_BYTES,
             telegram_api_base,
+            pagerduty_events_api_url,
         }
     }
 
@@ -698,6 +755,7 @@ impl NotifierConfig {
             request_timeout: DEFAULT_NOTIFIER_TIMEOUT,
             max_response_bytes: MAX_NOTIFIER_RESPONSE_BYTES,
             telegram_api_base: DEFAULT_TELEGRAM_API_BASE_URL.to_owned(),
+            pagerduty_events_api_url: DEFAULT_PAGERDUTY_EVENTS_API_URL.to_owned(),
         }
     }
 }
@@ -776,4 +834,38 @@ pub fn is_disallowed_ip(ip: IpAddr, _allow_loopback: bool, allow_private_cidrs: 
         );
     }
     common::ssrf::is_ssrf_blocked_ip(ip, allow_private_cidrs)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pagerduty_channel_validation_masking_and_secret_preservation() {
+        let synth_key = format!("{}{}", concat!("pd_key_", "alpha_"), "0123456789abcdef");
+
+        assert!(validate_notify_channels(&serde_json::json!(["pagerduty"])).is_ok());
+        let ch = serde_json::json!([{ "kind": "pagerduty", "routing_key": synth_key }]);
+        assert!(validate_notify_channels(&ch).is_ok());
+
+        for bad in [
+            serde_json::json!([{ "kind": "pagerduty" }]),
+            serde_json::json!([{ "kind": "pagerduty", "routing_key": "" }]),
+            serde_json::json!([{ "kind": "pagerduty", "routing_key": "[CONFIGURED]" }]),
+            serde_json::json!([{ "kind": "pagerduty", "routing_key": "bad key\r\n" }]),
+            serde_json::json!([{ "kind": "pagerduty", "routing_key": "short" }]),
+        ] {
+            assert!(
+                validate_notify_channels(&bad).is_err(),
+                "expected rejection for {bad}"
+            );
+        }
+
+        let redacted = redact_notify_channels(&ch);
+        assert_eq!(redacted[0]["routing_key"], "[CONFIGURED]");
+
+        let preserved = merge_preserved_channel_secrets(&ch, redacted).unwrap();
+        assert_eq!(preserved[0]["routing_key"], synth_key);
+    }
 }

@@ -14,6 +14,10 @@ use serde::{Deserialize, Serialize};
 use sqlx::{Postgres, QueryBuilder, Row};
 use uuid::Uuid;
 
+use crate::alerts::notifiers::{
+    IncidentRichMeta, NotifierClient, PagerDutyEventAction, PendingNotification,
+    build_incident_resolved_notifications, build_pagerduty_lifecycle_notifications,
+};
 use crate::auth::policy::PolicyEngine;
 use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{AuthUser, WorkspaceContext, WorkspaceRole};
@@ -95,7 +99,15 @@ pub struct IncidentDto {
     pub opened_at: DateTime<Utc>,
     pub escalated_at: Option<DateTime<Utc>>,
     pub resolved_at: Option<DateTime<Utc>>,
+    pub recovery_streak: i32,
+    pub auto_resolved: bool,
+    pub resolved_value: Option<f64>,
+    pub duration_secs: Option<i64>,
 }
+
+const INCIDENT_COLUMNS: &str = "id, workspace_id, rule_id, node_id, fingerprint, severity, status, \
+    title, summary, acknowledged_by, opened_at, escalated_at, resolved_at, \
+    recovery_streak, auto_resolved, resolved_value, duration_secs";
 
 fn map_incident_row(row: &sqlx::postgres::PgRow) -> Result<IncidentDto, AppError> {
     Ok(IncidentDto {
@@ -118,7 +130,258 @@ fn map_incident_row(row: &sqlx::postgres::PgRow) -> Result<IncidentDto, AppError
         opened_at: row.try_get("opened_at")?,
         escalated_at: row.try_get("escalated_at")?,
         resolved_at: row.try_get("resolved_at")?,
+        recovery_streak: row.try_get("recovery_streak")?,
+        auto_resolved: row.try_get("auto_resolved")?,
+        resolved_value: row.try_get("resolved_value")?,
+        duration_secs: row.try_get("duration_secs")?,
     })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ManualIncidentAction {
+    Acknowledged,
+    Resolved,
+}
+
+async fn dispatch_manual_incident_notifications(
+    state: &AppState,
+    dto: &IncidentDto,
+    action: ManualIncidentAction,
+) {
+    let Some(rule_id) = dto.rule_id else {
+        return;
+    };
+
+    let (rule_row, ws_settings_opt, target_hostname) =
+        match begin_workspace_tx(&state.pool, dto.workspace_id).await {
+            Ok(mut tx) => {
+                let rule_res = sqlx::query(
+                    "SELECT metric_name, notify_channels, escalation_channels, notify_on_resolve \
+                     FROM alert_rules WHERE id = $1 AND workspace_id = $2",
+                )
+                .bind(rule_id.as_uuid())
+                .bind(dto.workspace_id.as_uuid())
+                .fetch_optional(&mut *tx)
+                .await;
+                let ws_res: Result<Option<sqlx::types::Json<serde_json::Value>>, _> =
+                    sqlx::query_scalar("SELECT settings FROM workspaces WHERE id = $1")
+                        .bind(dto.workspace_id.as_uuid())
+                        .fetch_optional(&mut *tx)
+                        .await;
+                let host_res: Result<Option<String>, _> = match dto.node_id {
+                    Some(nid) => {
+                        sqlx::query_scalar(
+                            "SELECT hostname FROM nodes WHERE id = $1 AND workspace_id = $2",
+                        )
+                        .bind(nid.as_uuid())
+                        .bind(dto.workspace_id.as_uuid())
+                        .fetch_optional(&mut *tx)
+                        .await
+                    }
+                    None => Ok(None),
+                };
+                if let Err(err) = tx.commit().await {
+                    tracing::warn!(
+                        workspace_id = %dto.workspace_id,
+                        incident_id = %dto.id,
+                        error = ?err,
+                        "failed committing read tx for manual incident notification"
+                    );
+                    return;
+                }
+                match (rule_res, ws_res, host_res) {
+                    (Ok(Some(r)), Ok(ws_s), Ok(h)) => (r, ws_s, h),
+                    (Ok(None), _, _) => return,
+                    (Err(err), _, _) | (_, Err(err), _) | (_, _, Err(err)) => {
+                        tracing::warn!(
+                            workspace_id = %dto.workspace_id,
+                            incident_id = %dto.id,
+                            error = ?err,
+                            "failed loading rule channels for manual incident notification"
+                        );
+                        return;
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    workspace_id = %dto.workspace_id,
+                    incident_id = %dto.id,
+                    error = ?err,
+                    "failed opening read tx for manual incident notification"
+                );
+                return;
+            }
+        };
+
+    let metric_name: String = rule_row.try_get("metric_name").unwrap_or_default();
+    let notify_on_resolve: bool = rule_row.try_get("notify_on_resolve").unwrap_or(true);
+    let raw_primary = rule_row
+        .try_get::<sqlx::types::Json<serde_json::Value>, _>("notify_channels")
+        .map_or_else(|_| serde_json::json!([]), |j| j.0);
+    let raw_esc = rule_row
+        .try_get::<sqlx::types::Json<serde_json::Value>, _>("escalation_channels")
+        .map_or_else(|_| serde_json::json!([]), |j| j.0);
+    let ws_settings_raw = ws_settings_opt.map_or_else(|| serde_json::json!({}), |j| j.0);
+
+    let ws_settings = match crate::crypto::decrypt_settings_secrets(
+        &state.crypto,
+        dto.workspace_id,
+        &ws_settings_raw,
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(err) => {
+            tracing::error!(
+                workspace_id = %dto.workspace_id,
+                incident_id = %dto.id,
+                error = ?err,
+                "failed decrypting workspace settings for manual incident notification"
+            );
+            return;
+        }
+    };
+    let primary_channels = match crate::crypto::decrypt_notify_channels_secrets(
+        &state.crypto,
+        dto.workspace_id,
+        &raw_primary,
+    )
+    .await
+    {
+        Ok(c) => c,
+        Err(err) => {
+            tracing::error!(
+                workspace_id = %dto.workspace_id,
+                incident_id = %dto.id,
+                error = ?err,
+                "failed decrypting primary notify_channels for manual incident notification"
+            );
+            return;
+        }
+    };
+    let esc_channels = if dto.escalated_at.is_some() {
+        match crate::crypto::decrypt_notify_channels_secrets(
+            &state.crypto,
+            dto.workspace_id,
+            &raw_esc,
+        )
+        .await
+        {
+            Ok(c) => Some(c),
+            Err(err) => {
+                tracing::error!(
+                    workspace_id = %dto.workspace_id,
+                    incident_id = %dto.id,
+                    error = ?err,
+                    "failed decrypting escalation_channels for manual incident notification"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    match action {
+        ManualIncidentAction::Acknowledged => {
+            let pd_notifs = build_pagerduty_lifecycle_notifications(
+                PagerDutyEventAction::Acknowledge,
+                &dto.fingerprint,
+                &primary_channels,
+                esc_channels.as_ref(),
+                &ws_settings,
+            );
+            if !pd_notifs.is_empty() {
+                let pd_notifier = NotifierClient::from_config_for_trusted_pagerduty(&state.config);
+                let report = pd_notifier.dispatch_pending(pd_notifs).await;
+                if report.failed > 0 {
+                    tracing::warn!(
+                        workspace_id = %dto.workspace_id,
+                        incident_id = %dto.id,
+                        failed = report.failed,
+                        "some PagerDuty acknowledge notifications failed"
+                    );
+                }
+            }
+        }
+        ManualIncidentAction::Resolved => {
+            if notify_on_resolve {
+                let all = build_incident_resolved_notifications(
+                    dto.workspace_id,
+                    dto.id,
+                    dto.rule_id,
+                    dto.node_id,
+                    &dto.fingerprint,
+                    dto.severity,
+                    &dto.title,
+                    &dto.summary,
+                    &primary_channels,
+                    esc_channels.as_ref(),
+                    &ws_settings,
+                    dto.opened_at,
+                    dto.resolved_at.unwrap_or_else(Utc::now),
+                    false,
+                    dto.resolved_value,
+                    dto.duration_secs,
+                    IncidentRichMeta {
+                        target: target_hostname.as_deref(),
+                        metric: (!metric_name.is_empty()).then_some(metric_name.as_str()),
+                        observed_value: dto.resolved_value,
+                    },
+                );
+                let (pd_notifs, other_notifs): (Vec<_>, Vec<_>) = all
+                    .into_iter()
+                    .partition(|n| matches!(n, PendingNotification::PagerDuty { .. }));
+                if !pd_notifs.is_empty() {
+                    let pd_notifier =
+                        NotifierClient::from_config_for_trusted_pagerduty(&state.config);
+                    let report = pd_notifier.dispatch_pending(pd_notifs).await;
+                    if report.failed > 0 {
+                        tracing::warn!(
+                            workspace_id = %dto.workspace_id,
+                            incident_id = %dto.id,
+                            failed = report.failed,
+                            "some PagerDuty resolve notifications failed"
+                        );
+                    }
+                }
+                if !other_notifs.is_empty() {
+                    let notifier = NotifierClient::from_config(&state.config);
+                    let report = notifier.dispatch_pending(other_notifs).await;
+                    if report.failed > 0 {
+                        tracing::warn!(
+                            workspace_id = %dto.workspace_id,
+                            incident_id = %dto.id,
+                            failed = report.failed,
+                            "some manual resolve notifications failed"
+                        );
+                    }
+                }
+            } else {
+                let pd_notifs = build_pagerduty_lifecycle_notifications(
+                    PagerDutyEventAction::Resolve,
+                    &dto.fingerprint,
+                    &primary_channels,
+                    esc_channels.as_ref(),
+                    &ws_settings,
+                );
+                if !pd_notifs.is_empty() {
+                    let pd_notifier =
+                        NotifierClient::from_config_for_trusted_pagerduty(&state.config);
+                    let report = pd_notifier.dispatch_pending(pd_notifs).await;
+                    if report.failed > 0 {
+                        tracing::warn!(
+                            workspace_id = %dto.workspace_id,
+                            incident_id = %dto.id,
+                            failed = report.failed,
+                            "some PagerDuty resolve notifications failed"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// `GET /api/v1/incidents` (`viewer+`) — Cursor-paginated feed (`limit <= 100`) filtered by status & severity.
@@ -167,11 +430,9 @@ pub async fn list_incidents(
         .filter(|s| !s.is_empty())
         .map(escape_ilike_pattern);
 
-    let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(
-        "SELECT id, workspace_id, rule_id, node_id, fingerprint, severity, status, \
-                title, summary, acknowledged_by, opened_at, escalated_at, resolved_at \
-         FROM incidents WHERE workspace_id = ",
-    );
+    let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(format!(
+        "SELECT {INCIDENT_COLUMNS} FROM incidents WHERE workspace_id = "
+    ));
     qb.push_bind(ws.workspace_id.as_uuid());
 
     if let Some(st) = status {
@@ -248,11 +509,9 @@ pub async fn get_incident(
     let incident_id: IncidentId = raw_id.parse()?;
 
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
-    let row = sqlx::query(
-        "SELECT id, workspace_id, rule_id, node_id, fingerprint, severity, status, \
-                title, summary, acknowledged_by, opened_at, escalated_at, resolved_at \
-         FROM incidents WHERE id = $1 AND workspace_id = $2",
-    )
+    let row = sqlx::query(&format!(
+        "SELECT {INCIDENT_COLUMNS} FROM incidents WHERE id = $1 AND workspace_id = $2"
+    ))
     .bind(incident_id.as_uuid())
     .bind(ws.workspace_id.as_uuid())
     .fetch_optional(&mut *tx)
@@ -301,12 +560,11 @@ pub async fn ack_incident(
         ));
     }
 
-    let updated = sqlx::query(
+    let updated = sqlx::query(&format!(
         "UPDATE incidents SET status = 'acknowledged', acknowledged_by = $3 \
          WHERE id = $1 AND workspace_id = $2 \
-         RETURNING id, workspace_id, rule_id, node_id, fingerprint, severity, status, \
-                   title, summary, acknowledged_by, opened_at, escalated_at, resolved_at",
-    )
+         RETURNING {INCIDENT_COLUMNS}"
+    ))
     .bind(incident_id.as_uuid())
     .bind(ws.workspace_id.as_uuid())
     .bind(auth.user_id.as_uuid())
@@ -335,6 +593,8 @@ pub async fn ack_incident(
     )
     .await?;
     tx.commit().await?;
+
+    dispatch_manual_incident_notifications(&state, &dto, ManualIncidentAction::Acknowledged).await;
 
     Ok(ok_json(&req_id, dto))
 }
@@ -375,12 +635,15 @@ pub async fn resolve_incident(
         ));
     }
 
-    let updated = sqlx::query(
-        "UPDATE incidents SET status = 'resolved', resolved_at = now() \
+    let updated = sqlx::query(&format!(
+        "UPDATE incidents \
+         SET status = 'resolved', \
+             auto_resolved = FALSE, \
+             resolved_at = now(), \
+             duration_secs = GREATEST(0, EXTRACT(EPOCH FROM (now() - opened_at))::bigint) \
          WHERE id = $1 AND workspace_id = $2 \
-         RETURNING id, workspace_id, rule_id, node_id, fingerprint, severity, status, \
-                   title, summary, acknowledged_by, opened_at, escalated_at, resolved_at",
-    )
+         RETURNING {INCIDENT_COLUMNS}"
+    ))
     .bind(incident_id.as_uuid())
     .bind(ws.workspace_id.as_uuid())
     .fetch_one(&mut *tx)
@@ -401,6 +664,8 @@ pub async fn resolve_incident(
             metadata: serde_json::json!({
                 "previous_status": prev_status.as_str(),
                 "new_status": "resolved",
+                "auto_resolved": false,
+                "duration_secs": dto.duration_secs,
                 "fingerprint": dto.fingerprint,
             }),
             ip_addr,
@@ -421,6 +686,8 @@ pub async fn resolve_incident(
         },
     )
     .await;
+
+    dispatch_manual_incident_notifications(&state, &dto, ManualIncidentAction::Resolved).await;
 
     Ok(ok_json(&req_id, dto))
 }

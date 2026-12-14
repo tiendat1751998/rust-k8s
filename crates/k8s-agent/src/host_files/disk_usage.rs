@@ -354,10 +354,8 @@ fn walk_unix(
                                 arena[frame.owner_idx].record_top_file(display, size, top_n);
                             }
                         }
-                        FileType::Directory => {
-                            if frame.actual_depth < MAX_DU_WALK_DEPTH {
-                                frame.pending_subdirs.push(name_os.to_os_string());
-                            }
+                        FileType::Directory if frame.actual_depth < MAX_DU_WALK_DEPTH => {
+                            frame.pending_subdirs.push(name_os.to_os_string());
                         }
                         _ => {}
                     }

@@ -274,9 +274,9 @@ fn validate_scratch_dir_path(path: PathBuf) -> anyhow::Result<PathBuf> {
         segments.join("/")
     };
     let lower = norm.to_ascii_lowercase();
+    let is_drive_root = lower.len() == 2 && lower.ends_with(':');
     ensure!(
-        !FORBIDDEN_SCRATCH_EXACT.contains(&lower.as_str())
-            && !(lower.len() == 2 && lower.ends_with(':')),
+        !(FORBIDDEN_SCRATCH_EXACT.contains(&lower.as_str()) || is_drive_root),
         "AGENT_ETCD_SNAPSHOT_SCRATCH_DIR `{}` is a forbidden system or live etcd directory",
         path.display()
     );
@@ -363,6 +363,31 @@ mod tests {
             assert!(
                 parse_etcd_backup_config(&mut map).is_err(),
                 "expected etcdctl path `{bad_bin}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_forbidden_scratch_dirs_and_accepts_dedicated_dir() {
+        for forbidden in [
+            "/",
+            "/tmp",
+            "/var/lib/etcd",
+            "/var/lib/etcd/member",
+            "/etc/etcd",
+            "C:\\",
+            "d:/",
+        ] {
+            assert!(
+                validate_scratch_dir_path(PathBuf::from(forbidden)).is_err(),
+                "expected scratch dir `{forbidden}` to be rejected"
+            );
+        }
+
+        for allowed in ["/var/lib/k8s-agent/etcd-scratch", "/opt/etcd-scratch"] {
+            assert!(
+                validate_scratch_dir_path(PathBuf::from(allowed)).is_ok(),
+                "expected scratch dir `{allowed}` to be accepted"
             );
         }
     }

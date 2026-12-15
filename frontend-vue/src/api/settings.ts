@@ -347,6 +347,8 @@ export interface AddWorkspaceMemberRequest {
   email?: string;
   user_id?: string;
   role: WorkspaceRole;
+  display_name?: string;
+  password?: string;
 }
 
 export interface InviteWorkspaceMemberRequest {
@@ -662,11 +664,25 @@ export async function updateWorkspaceMemberRole(
   );
 }
 
+export interface RemoveWorkspaceMemberOptions {
+  purgeOrphanUser?: boolean;
+}
+
+export interface RemoveWorkspaceMemberResponse {
+  user_id: string;
+  removed: boolean;
+  revoked_sessions: number;
+  user_purged?: boolean;
+  user_deactivated?: boolean;
+}
+
 export async function removeWorkspaceMember(
   userId: string,
-): Promise<ApiEnvelope<{ user_id: string; removed: boolean; revoked_sessions: number }>> {
-  return apiClient.request<{ user_id: string; removed: boolean; revoked_sessions: number }>(
-    `/api/v1/workspaces/members/${encodeURIComponent(userId)}`,
+  opts?: RemoveWorkspaceMemberOptions,
+): Promise<ApiEnvelope<RemoveWorkspaceMemberResponse>> {
+  const qs = opts?.purgeOrphanUser === true ? '?purge_orphan_user=true' : '';
+  return apiClient.request<RemoveWorkspaceMemberResponse>(
+    `/api/v1/workspaces/members/${encodeURIComponent(userId)}${qs}`,
     { method: 'DELETE' },
   );
 }

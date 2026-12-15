@@ -264,10 +264,8 @@ pub fn parse_proc_net_listening<R: BufRead>(
             continue;
         };
         match port {
-            PORT_DOCKER_TCP => {
-                if !local_ip.is_loopback() {
-                    snap.docker_2375_non_loopback = true;
-                }
+            PORT_DOCKER_TCP if !local_ip.is_loopback() => {
+                snap.docker_2375_non_loopback = true;
             }
             PORT_SWARM_MGMT => {
                 snap.swarm_mgmt_2377 = true;

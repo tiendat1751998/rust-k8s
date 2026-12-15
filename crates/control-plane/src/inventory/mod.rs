@@ -3,14 +3,18 @@
 pub mod cluster_discovery;
 pub mod cluster_doctor;
 pub mod cluster_eks;
+pub mod cluster_probe;
 pub mod clusters;
 pub mod diagnostics;
+pub mod discoveries;
 pub mod drift;
+pub mod hardening;
 pub mod host_files;
 pub mod host_files_ext;
 pub mod host_inspector;
 pub mod hosts;
 pub mod k8s_rescue;
+pub mod leases;
 mod mtls_auth;
 pub mod node_state;
 pub mod pg_ha;
@@ -25,6 +29,7 @@ pub mod token_rotation;
 pub mod tokens;
 pub mod tunnel_fleet;
 pub mod tunnel_hub;
+pub mod tunnel_rpc_auth;
 pub mod tunnel_session;
 pub mod tunnel_stream;
 
@@ -139,12 +144,32 @@ pub fn rest_router() -> Router<AppState> {
         .route("/api/v1/agents/tokens", post(tokens::issue_agent_token))
         .route("/api/v1/agents/enroll", post(pki::enroll_agent))
         .route("/api/v1/agents/renew", post(pki::renew_agent))
+        .route(
+            "/api/v1/agents/command-verify-key",
+            get(pki::get_command_verify_key),
+        )
         .route("/api/v1/agents", get(hosts::list_connected_agents))
         .route("/api/v1/hosts", get(hosts::list_hosts))
+        .route(
+            "/api/v1/hosts/discoveries",
+            get(discoveries::list_host_discoveries),
+        )
         .route("/api/v1/hosts/enroll-tokens", post(pki::issue_enroll_token))
         .route(
             "/api/v1/hosts/{id}",
             get(hosts::get_host).delete(hosts::delete_host),
+        )
+        .route(
+            "/api/v1/hosts/{id}/onboard-discovered",
+            post(discoveries::onboard_discovered_host),
+        )
+        .route(
+            "/api/v1/hosts/{id}/capability-leases",
+            get(leases::list_node_capability_leases).put(leases::grant_node_capability_lease),
+        )
+        .route(
+            "/api/v1/hosts/{id}/capability-leases/{lease_id}",
+            delete(leases::revoke_node_capability_lease),
         )
         .route(
             "/api/v1/hosts/{id}/journal",
@@ -334,6 +359,10 @@ pub fn long_ops_router() -> Router<AppState> {
         .route(
             "/api/v1/hosts/{id}/k8s-rescue/remediate",
             post(k8s_rescue::remediate_k8s_node),
+        )
+        .route(
+            "/api/v1/hosts/{id}/security-hardening",
+            post(hardening::apply_host_security_hardening),
         )
         .route(
             "/api/v1/hosts/pg-ha/{id}/inspect",

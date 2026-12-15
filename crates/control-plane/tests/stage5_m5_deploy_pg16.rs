@@ -503,7 +503,7 @@ async fn spawn_cp_server(state: AppState) -> (SocketAddr, CancellationToken, Joi
 
 #[allow(clippy::too_many_arguments)]
 fn spawn_live_deploy_agent(
-    cp_addr: SocketAddr,
+    cp: (SocketAddr, &str),
     docker_addr: SocketAddr,
     agent_token: String,
     hostname: &str,
@@ -513,6 +513,7 @@ fn spawn_live_deploy_agent(
     docker_shim: &Path,
     stop: CancellationToken,
 ) -> JoinHandle<()> {
+    let (cp_addr, verify_pubkey_hex) = cp;
     let cfg = Arc::new(
         AgentConfig::from_vars([
             (
@@ -521,6 +522,10 @@ fn spawn_live_deploy_agent(
             ),
             ("AGENT_AUTH_TOKEN".to_owned(), agent_token),
             ("AGENT_HOSTNAME".to_owned(), hostname.to_owned()),
+            (
+                "AGENT_COMMAND_VERIFY_PUBKEY".to_owned(),
+                verify_pubkey_hex.to_owned(),
+            ),
             ("AGENT_OS_PAGE_SIZE".to_owned(), "4096".to_owned()),
             (
                 "AGENT_PROC_ROOT".to_owned(),
@@ -855,8 +860,9 @@ async fn stage5_m5_deploy_pillar_a_3class_real_boundary_pg16() {
             seed_mock_k8s_cluster(&app_pool, &state, ws_a, cluster_id, "m5-eks", k8s_addr, "m5-k8s-bearer").await;
 
             let agent_stop = CancellationToken::new();
+            let cp_pk = state.command_verify_pubkey_hex();
             let agent_handle = spawn_live_deploy_agent(
-                cp_addr,
+                (cp_addr, &cp_pk),
                 docker_addr,
                 agent_token,
                 &format!("edge-m5-{}", &tag[..8]),

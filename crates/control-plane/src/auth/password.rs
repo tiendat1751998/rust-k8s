@@ -181,9 +181,15 @@ pub async fn verify_password(password: &str, stored_phc: &str) -> Result<bool, A
     if password.is_empty() || password.len() > MAX_PASSWORD_BYTES {
         return Ok(false);
     }
+    let is_empty_hash = stored_phc.trim().is_empty();
+    let effective_phc = if is_empty_hash {
+        DUMMY_PHC_HASH
+    } else {
+        stored_phc
+    };
 
     let pw = Zeroizing::new(password.to_owned());
-    let phc = Zeroizing::new(stored_phc.to_owned());
+    let phc = Zeroizing::new(effective_phc.to_owned());
     let permit = Arc::clone(argon2_semaphore())
         .acquire_owned()
         .await
@@ -194,7 +200,7 @@ pub async fn verify_password(password: &str, stored_phc: &str) -> Result<bool, A
             )
         })?;
 
-    tokio::task::spawn_blocking(move || {
+    let matched = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let parsed = PasswordHash::new(phc.as_str()).map_err(|err| {
             tracing::error!(error = %err, "stored password hash has invalid PHC format");
@@ -217,7 +223,8 @@ pub async fn verify_password(password: &str, stored_phc: &str) -> Result<bool, A
     .map_err(|err| {
         tracing::error!(error = %err, "argon2id blocking task failed");
         AppError::new(ErrorCode::InternalError, "authentication service error")
-    })?
+    })??;
+    Ok(!is_empty_hash && matched)
 }
 
 /// Runs `verify_password` when an active hash exists, or executes a dummy `Argon2id` verify

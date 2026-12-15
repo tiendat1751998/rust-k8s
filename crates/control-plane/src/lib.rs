@@ -24,6 +24,7 @@ pub mod observability;
 pub mod spa;
 pub mod telemetry;
 pub mod terminal_relay;
+pub mod vault;
 pub mod workloads;
 pub mod ws_registry;
 
@@ -183,6 +184,7 @@ pub struct AppState {
     pub aws_provider: Arc<AwsCredentialProvider>,
     pub jwt_keys: Arc<JwtKeys>,
     pub audit_chain_key: Arc<AuditChainKey>,
+    pub command_signing_key: Arc<ed25519_dalek::SigningKey>,
     pub readiness: watch::Receiver<ReadinessSnapshot>,
     pub tunnel_liveness: Arc<AtomicBool>,
     pub tunnel_hub: Arc<TunnelHub>,
@@ -268,8 +270,14 @@ impl AppState {
         let aws_provider = Arc::new(AwsCredentialProvider::new(config.aws.clone())?);
         let jwt_keys = Arc::new(JwtKeys::from_config(&config)?);
         let audit_chain_key = Arc::new(AuditChainKey::derive_from_config(&config));
+        let command_signing_key = Arc::new(config.derive_command_signing_key()?);
         let (event_tx, _rx) = broadcast::channel(EVENT_BUS_CAPACITY);
         let tunnel_hub = Arc::new(TunnelHub::with_timing(config.heartbeat_timing()));
+        tunnel_hub.enable_rpc_signing(
+            pool.clone(),
+            Arc::clone(&crypto),
+            Arc::clone(&command_signing_key),
+        );
         let replica_id = Uuid::new_v4();
         let draining = Arc::new(AtomicBool::new(false));
         let advisory_leader = if config.ha.is_cluster() {
@@ -311,6 +319,7 @@ impl AppState {
             aws_provider,
             jwt_keys,
             audit_chain_key,
+            command_signing_key,
             readiness,
             tunnel_liveness,
             tunnel_hub,
@@ -337,6 +346,16 @@ impl AppState {
             shared_pg_tails,
             stream_quota,
         })
+    }
+
+    /// Returns the deterministic HA Ed25519 command-verifying public key shared across all replicas.
+    pub fn command_verifying_key(&self) -> ed25519_dalek::VerifyingKey {
+        self.command_signing_key.verifying_key()
+    }
+
+    /// Returns the 64-character lowercase hex Ed25519 public key distributed to edge agents.
+    pub fn command_verify_pubkey_hex(&self) -> String {
+        hex::encode(self.command_signing_key.verifying_key().to_bytes())
     }
 }
 

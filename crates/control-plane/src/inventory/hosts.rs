@@ -1,11 +1,13 @@
 //! Connected agent telemetry & workspace-scoped host inventory CRUD handlers (`/api/v1/agents`, `/api/v1/hosts*`).
 
+use std::collections::HashMap;
+
 use axum::extract::{Path, Query, State};
 use axum::response::IntoResponse;
 use chrono::{DateTime, Utc};
 use common::{
-    Capability, ClusterId, DomainError, ErrorCode, GovernanceMode, NodeId, PageCursor, WorkspaceId,
-    clamp_limit,
+    Capability, ClusterId, DomainError, ErrorCode, GovernanceMode, NodeId, NodeLeaseCapability,
+    NodeLeaseMode, PageCursor, WorkspaceId, clamp_limit,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{Postgres, QueryBuilder, Row};
@@ -19,6 +21,7 @@ use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
 use crate::http::middleware::RequestId;
 use crate::http::{ok_json, paginated_json};
+use crate::inventory::leases::ActiveCapabilityLeaseSummary;
 use crate::inventory::node_state::LiveNodeTelemetry;
 use crate::inventory::{NodeStatus, RuntimeKind};
 use crate::workloads::rbac_scope::RequestAuditCtx;
@@ -59,6 +62,11 @@ pub struct HostSummaryDto {
     pub last_heartbeat_at: Option<DateTime<Utc>>,
     pub checked_at: Option<DateTime<Utc>>,
     pub metadata: serde_json::Value,
+    pub agent_x25519_pubkey_hex: Option<String>,
+    pub vault_ready: bool,
+    pub discovered_capabilities: serde_json::Value,
+    pub mtls_subject_dn: Option<String>,
+    pub active_capability_lease: Option<ActiveCapabilityLeaseSummary>,
     pub tunnel_connected: bool,
     pub tunnel_rtt_ms: Option<u32>,
     pub dropped_logs_total: Option<u64>,
@@ -148,7 +156,8 @@ pub async fn list_hosts(
         "SELECT id, workspace_id, cluster_id, hostname, runtime_kind, status, \
                 agent_version, os_arch, host_shell_enabled, host_shell_approved, \
                 script_runner_enabled, file_manager_enabled, sysops_enabled, last_heartbeat_at, \
-                checked_at, metadata, created_at, updated_at \
+                checked_at, metadata, agent_x25519_pubkey_hex, discovered_capabilities, \
+                mtls_subject_dn, created_at, updated_at \
          FROM nodes WHERE workspace_id = ",
     );
     qb.push_bind(ws.workspace_id.as_uuid());
@@ -187,6 +196,13 @@ pub async fn list_hosts(
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     let governance_mode = load_workspace_governance_mode_in_tx(&mut tx, ws.workspace_id).await?;
     let rows = qb.build().fetch_all(&mut *tx).await?;
+    let page_node_uuids: Vec<Uuid> = rows
+        .iter()
+        .take(usize::from(limit))
+        .filter_map(|r| r.try_get::<Uuid, _>("id").ok())
+        .collect();
+    let active_leases =
+        load_active_leases_map_in_tx(&mut tx, ws.workspace_id, &page_node_uuids).await?;
     tx.commit().await?;
 
     let live_map = state
@@ -200,7 +216,8 @@ pub async fn list_hosts(
     for row in rows.into_iter().take(usize::from(limit)) {
         let node_id = NodeId::from_uuid(row.try_get("id")?);
         let live = live_map.get(&node_id).copied();
-        let host = map_host_row(&row, live, governance_mode)?;
+        let active_lease = active_leases.get(&node_id).cloned();
+        let host = map_host_row(&row, live, governance_mode, active_lease)?;
         last_cursor_row = Some((host.hostname.clone(), host.id.as_uuid()));
         if policy.allows(
             Capability::HostsRead,
@@ -251,13 +268,21 @@ pub async fn get_host(
         "SELECT id, workspace_id, cluster_id, hostname, runtime_kind, status, \
                 agent_version, os_arch, host_shell_enabled, host_shell_approved, \
                 script_runner_enabled, file_manager_enabled, sysops_enabled, last_heartbeat_at, \
-                checked_at, metadata, created_at, updated_at \
+                checked_at, metadata, agent_x25519_pubkey_hex, discovered_capabilities, \
+                mtls_subject_dn, created_at, updated_at \
          FROM nodes WHERE id = $1 AND workspace_id = $2",
     )
     .bind(node_id.as_uuid())
     .bind(ws.workspace_id.as_uuid())
     .fetch_optional(&mut *tx)
     .await?;
+    let active_lease = if row.is_some() {
+        load_active_leases_map_in_tx(&mut tx, ws.workspace_id, &[node_id.as_uuid()])
+            .await?
+            .remove(&node_id)
+    } else {
+        None
+    };
     tx.commit().await?;
 
     let Some(row) = row else {
@@ -268,7 +293,7 @@ pub async fn get_host(
         .tunnel_hub
         .session_telemetry_in_workspace(ws.workspace_id, node_id)
         .await?;
-    let host = map_host_row(&row, live, governance_mode)?;
+    let host = map_host_row(&row, live, governance_mode, active_lease)?;
     policy.require_node(
         Capability::HostsRead,
         host.id,
@@ -383,10 +408,55 @@ pub async fn delete_host(
     ))
 }
 
+async fn load_active_leases_map_in_tx(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    workspace_id: WorkspaceId,
+    node_uuids: &[Uuid],
+) -> Result<HashMap<NodeId, ActiveCapabilityLeaseSummary>, AppError> {
+    if node_uuids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = sqlx::query(
+        "SELECT DISTINCT ON (node_id) id, node_id, lease_mode, capabilities, expires_at, lease_seq \
+         FROM node_capability_leases \
+         WHERE workspace_id = $1 AND node_id = ANY($2) \
+           AND revoked_at IS NULL AND expires_at > now() \
+         ORDER BY node_id, lease_seq DESC",
+    )
+    .bind(workspace_id.as_uuid())
+    .bind(node_uuids)
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut out = HashMap::with_capacity(rows.len());
+    for row in rows {
+        let nid = NodeId::from_uuid(row.try_get("node_id")?);
+        let raw_caps: Vec<String> = row.try_get("capabilities")?;
+        let mut capabilities = Vec::with_capacity(raw_caps.len());
+        for raw in raw_caps {
+            capabilities.push(raw.parse::<NodeLeaseCapability>()?);
+        }
+        let lease_mode: NodeLeaseMode = row.try_get::<String, _>("lease_mode")?.parse()?;
+        let lease_seq_i64: i64 = row.try_get("lease_seq")?;
+        let lease_seq = u64::try_from(lease_seq_i64).unwrap_or(0);
+        out.insert(
+            nid,
+            ActiveCapabilityLeaseSummary {
+                id: row.try_get("id")?,
+                lease_mode,
+                capabilities,
+                expires_at: row.try_get("expires_at")?,
+                lease_seq,
+            },
+        );
+    }
+    Ok(out)
+}
+
 fn map_host_row(
     row: &sqlx::postgres::PgRow,
     live: Option<LiveNodeTelemetry>,
     governance_mode: GovernanceMode,
+    active_capability_lease: Option<ActiveCapabilityLeaseSummary>,
 ) -> Result<HostSummaryDto, AppError> {
     let node_id = NodeId::from_uuid(row.try_get("id")?);
     let cluster_id = row
@@ -395,6 +465,11 @@ fn map_host_row(
     let runtime_kind = row.try_get::<String, _>("runtime_kind")?.parse()?;
     let status = row.try_get::<String, _>("status")?.parse()?;
     let metadata: sqlx::types::Json<serde_json::Value> = row.try_get("metadata")?;
+    let agent_x25519_pubkey_hex: Option<String> = row.try_get("agent_x25519_pubkey_hex")?;
+    let vault_ready = agent_x25519_pubkey_hex.is_some();
+    let discovered_capabilities: sqlx::types::Json<serde_json::Value> =
+        row.try_get("discovered_capabilities")?;
+    let mtls_subject_dn: Option<String> = row.try_get("mtls_subject_dn")?;
 
     let db_enabled: bool = row.try_get("host_shell_enabled")?;
     let approved: bool = row.try_get("host_shell_approved")?;
@@ -421,6 +496,11 @@ fn map_host_row(
         last_heartbeat_at: row.try_get("last_heartbeat_at")?,
         checked_at: row.try_get("checked_at")?,
         metadata: metadata.0,
+        agent_x25519_pubkey_hex,
+        vault_ready,
+        discovered_capabilities: discovered_capabilities.0,
+        mtls_subject_dn,
+        active_capability_lease,
         tunnel_connected: live.is_some_and(|l| l.connected),
         tunnel_rtt_ms: live.and_then(|l| l.rtt_ms),
         dropped_logs_total: live.map(|l| l.dropped_logs_total),

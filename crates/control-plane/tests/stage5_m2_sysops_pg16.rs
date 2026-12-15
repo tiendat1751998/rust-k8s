@@ -488,12 +488,13 @@ async fn spawn_http_router(state: AppState) -> (SocketAddr, CancellationToken, J
 }
 
 fn spawn_live_sysops_agent(
-    cp_addr: SocketAddr,
+    cp: (SocketAddr, &str),
     agent_token: String,
     hostname: &str,
     env: &SysOpsFakeEnv,
     stop: CancellationToken,
 ) -> JoinHandle<()> {
+    let (cp_addr, verify_pubkey_hex) = cp;
     let cfg = AgentConfig::from_vars(vec![
         (
             "CONTROL_PLANE_URL".to_owned(),
@@ -501,6 +502,10 @@ fn spawn_live_sysops_agent(
         ),
         ("AGENT_AUTH_TOKEN".to_owned(), agent_token),
         ("AGENT_HOSTNAME".to_owned(), hostname.to_owned()),
+        (
+            "AGENT_COMMAND_VERIFY_PUBKEY".to_owned(),
+            verify_pubkey_hex.to_owned(),
+        ),
         ("AGENT_OS_PAGE_SIZE".to_owned(), "4096".to_owned()),
         (
             "AGENT_PROC_ROOT".to_owned(),
@@ -657,8 +662,9 @@ async fn class1_migration_0016_nginx_422_rollback_tombstone_cron_firewall_and_so
 
             let (cp_addr, http_stop, http_handle) = spawn_http_router(state.clone()).await;
             let agent_stop = CancellationToken::new();
+            let cp_pk = state.command_verify_pubkey_hex();
             let agent_handle = spawn_live_sysops_agent(
-                cp_addr,
+                (cp_addr, &cp_pk),
                 agent_token,
                 &format!("sysops-c1-{suffix}"),
                 &fake_env,
@@ -1146,8 +1152,9 @@ async fn class2_rls_isolation_rbac_team_governance_api_key_and_tombstone_rejecti
 
             let (cp_addr, http_stop, http_handle) = spawn_http_router(state.clone()).await;
             let agent_stop = CancellationToken::new();
-            let h_a = spawn_live_sysops_agent(cp_addr, tok_a, &format!("na-{suffix}"), &env_a, agent_stop.clone());
-            let h_t = spawn_live_sysops_agent(cp_addr, tok_t, &format!("nt-{suffix}"), &env_t, agent_stop.clone());
+            let cp_pk = state.command_verify_pubkey_hex();
+            let h_a = spawn_live_sysops_agent((cp_addr, &cp_pk), tok_a, &format!("na-{suffix}"), &env_a, agent_stop.clone());
+            let h_t = spawn_live_sysops_agent((cp_addr, &cp_pk), tok_t, &format!("nt-{suffix}"), &env_t, agent_stop.clone());
             let http = HttpHarness {
                 client: reqwest::Client::new(),
                 base_url: format!("http://{cp_addr}"),
@@ -1406,8 +1413,9 @@ async fn class3_concurrent_nginx_and_apt_pg_leases_return_409_and_release_cleanl
 
             let (cp_addr, http_stop, http_handle) = spawn_http_router(state.clone()).await;
             let agent_stop = CancellationToken::new();
+            let cp_pk = state.command_verify_pubkey_hex();
             let agent_handle = spawn_live_sysops_agent(
-                cp_addr,
+                (cp_addr, &cp_pk),
                 agent_token,
                 &format!("sysops-c3-{suffix}"),
                 &fake_env,

@@ -1796,7 +1796,7 @@ async fn stage6_t1_sec_p2_1_mfa_recovery_race_and_challenge_jti_single_use() {
                 &jwt,
                 ws,
                 vec![],
-                None,
+                Some(json!({ "password": pw })),
             )
             .await;
             assert_eq!(st_en, StatusCode::OK, "totp enroll: {b_en}");

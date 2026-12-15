@@ -131,11 +131,8 @@ pub async fn login(
     runtime.rate_limiter.check_login_email_user(user_id).await?;
 
     let now = Utc::now();
-    let max_lockout_secs = state.config.auth.lockout_duration_secs.max(1);
     if locked_until.is_some_and(|until| until > now) {
-        let retry_secs = locked_until
-            .map(|until| (until - now).num_seconds().clamp(1, max_lockout_secs) as u64)
-            .unwrap_or(max_lockout_secs as u64);
+        let _dummy_ok: bool = verify_password_or_dummy(pw, None).await?;
         record_failed_auth_audit(
             &state.pool,
             state.audit_chain_key.as_bytes(),
@@ -151,7 +148,10 @@ pub async fn login(
             }),
         )
         .await?;
-        return Err(AppError::rate_limited(retry_secs));
+        return Err(AppError::new(
+            ErrorCode::Unauthorized,
+            "invalid email or password",
+        ));
     }
 
     if !is_active {
@@ -183,7 +183,7 @@ pub async fn login(
     .await?
     else {
         let cur = sqlx::query(
-            "SELECT is_active, is_superadmin, failed_login_count, locked_until \
+            "SELECT is_active, is_superadmin, failed_login_count \
              FROM users WHERE id = $1",
         )
         .bind(user_id.as_uuid())
@@ -193,21 +193,13 @@ pub async fn login(
             let cur_active: bool = cur_row.try_get("is_active")?;
             let cur_superadmin: bool = cur_row.try_get("is_superadmin")?;
             let cur_count: i32 = cur_row.try_get("failed_login_count")?;
-            let cur_locked: Option<DateTime<Utc>> = cur_row.try_get("locked_until")?;
+            let _dummy_ok: bool = verify_password_or_dummy(pw, None).await?;
             if !cur_active {
-                let _dummy_ok: bool = verify_password_or_dummy(pw, None).await?;
                 return Err(AppError::new(
                     ErrorCode::Unauthorized,
                     "invalid email or password",
                 ));
             }
-            let retry_secs = cur_locked
-                .map(|until| {
-                    (until - Utc::now())
-                        .num_seconds()
-                        .clamp(1, max_lockout_secs) as u64
-                })
-                .unwrap_or(max_lockout_secs as u64);
             record_failed_auth_audit(
                 &state.pool,
                 state.audit_chain_key.as_bytes(),
@@ -223,7 +215,10 @@ pub async fn login(
                 }),
             )
             .await?;
-            return Err(AppError::rate_limited(retry_secs));
+            return Err(AppError::new(
+                ErrorCode::Unauthorized,
+                "invalid email or password",
+            ));
         }
         let _dummy_ok: bool = verify_password_or_dummy(pw, None).await?;
         return Err(AppError::new(

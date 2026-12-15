@@ -899,6 +899,7 @@ async fn pg16_oidc_browser_flow_redirect_mfa_enroll_and_refresh_contract() {
             let ref_resp = client
                 .post(format!("http://{cp_addr}/api/v1/auth/refresh"))
                 .header("cookie", &refresh_cookie)
+                .header("x-csrf-protection", "1")
                 .header("x-forwarded-for", test_ip)
                 .send()
                 .await

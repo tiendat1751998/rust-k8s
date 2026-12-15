@@ -7,7 +7,7 @@ use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use common::k8s_rescue::{
     InspectK8sNodeHealthRequest, K8sNodeHealthSnapshot, K8sNodeRemediationResult,
-    RemediateK8sNodeRequest, is_permanently_denied_systemd_unit,
+    K8sRemediationAction, RemediateK8sNodeRequest, is_permanently_denied_systemd_unit,
 };
 use common::{
     AgentCommand, AgentResponse, Capability, ErrorCode, InStreamRedactor, NodeId, SystemdAction,
@@ -21,7 +21,8 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::alerts::rules::map_json_rejection;
 use crate::approvals::{
-    ACTION_HOST_SYSTEMD_STOP, ACTION_K8S_RESCUE_REMEDIATE, canonical_payload_sha256,
+    ACTION_HOST_K8S_ETCD_RECOVER, ACTION_HOST_SYSTEMD_STOP, ACTION_K8S_RESCUE_REMEDIATE,
+    build_k8s_etcd_recover_approval_payload, canonical_payload_sha256,
     consume_four_eyes_defer_audit_in_tx_with_governance,
     consume_mandatory_four_eyes_defer_audit_in_tx_with_governance,
 };
@@ -820,18 +821,36 @@ pub async fn remediate_k8s_node(
     let cmd = AgentCommand::RemediateK8sNode(req);
     cmd.validate()?;
 
-    let payload_sha256 = canonical_payload_sha256(&json!({
-        "action": &req.action,
-        "node_id": node_id,
-    }));
+    let (action_const, payload_sha256) = match req.action {
+        K8sRemediationAction::RepairEtcdDataDir {
+            allow_clean_rebootstrap_on_unrecoverable,
+        } => {
+            ctx.policy.require_workspace_admin()?;
+            let canonical = build_k8s_etcd_recover_approval_payload(
+                node_id,
+                allow_clean_rebootstrap_on_unrecoverable,
+            );
+            (
+                ACTION_HOST_K8S_ETCD_RECOVER,
+                canonical_payload_sha256(&canonical),
+            )
+        }
+        _ => (
+            ACTION_K8S_RESCUE_REMEDIATE,
+            canonical_payload_sha256(&json!({
+                "action": &req.action,
+                "node_id": node_id,
+            })),
+        ),
+    };
     let four_eyes = if req.action.requires_four_eyes() {
         FourEyesMode::Mandatory {
-            action_const: ACTION_K8S_RESCUE_REMEDIATE,
+            action_const,
             payload_sha256,
         }
     } else {
         FourEyesMode::WorkspacePolicy {
-            action_const: ACTION_K8S_RESCUE_REMEDIATE,
+            action_const,
             payload_sha256,
         }
     };
@@ -840,7 +859,7 @@ pub async fn remediate_k8s_node(
         &state,
         &ctx,
         node_id,
-        ACTION_K8S_RESCUE_REMEDIATE,
+        action_const,
         four_eyes,
         "host.k8s_rescue.started",
         json!({

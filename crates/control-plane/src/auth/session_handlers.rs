@@ -10,6 +10,7 @@ use common::{Capability, ErrorCode, UserId, WorkspaceId};
 use secrecy::ExposeSecret;
 use serde::Serialize;
 use serde_json::json;
+use sqlx::Row;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use uuid::Uuid;
@@ -18,11 +19,12 @@ use crate::auth::jwt::sign_access_token_with_config;
 use crate::auth::policy::PolicyEngine;
 use crate::auth::profile::{AuthUserProfile, ClientIp, load_user_profile, resolve_user_workspace};
 use crate::auth::rbac::{
-    AuthUser, OptionalApiKeyWorkspaceScope, WorkspaceContext, WorkspaceRole, generate_opaque_token,
-    parse_optional_workspace_header, sha256_hex,
+    AuthUser, OptionalApiKeyWorkspaceScope, OptionalAuthUser, WorkspaceContext, WorkspaceRole,
+    generate_opaque_token, parse_optional_workspace_header, sha256_hex,
 };
 use crate::auth::refresh::{
     REMEMBER_SESSION_LABEL, build_refresh_cookie, clear_refresh_cookie, extract_refresh_cookie,
+    require_csrf_protection_header, validate_refresh_csrf_with_config,
 };
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
@@ -96,15 +98,24 @@ pub(crate) async fn create_refresh_session(
     Ok(resp)
 }
 
-/// `POST /api/v1/auth/logout` — Revokes active session/cookie and clears `HttpOnly` refresh cookie.
-#[tracing::instrument(skip(state, headers), fields(user_id = %auth.user_id))]
+/// `POST /api/v1/auth/logout` — Revokes active session/cookie and ALWAYS clears `HttpOnly` refresh cookie.
+/// Succeeds even when the Bearer JWT is missing or expired (fail-closed on `X-CSRF-Protection: 1` + Origin/Sec-Fetch-Site).
+#[tracing::instrument(skip(state, headers))]
 pub async fn logout(
     State(state): State<AppState>,
     req_id: RequestId,
-    auth: AuthUser,
+    OptionalAuthUser(maybe_auth): OptionalAuthUser,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
-    if let Some(sid) = auth.session_id {
+    if maybe_auth.is_none() {
+        require_csrf_protection_header(&headers)?;
+        validate_refresh_csrf_with_config(&state.config, &headers)?;
+    }
+
+    let mut revoked_sessions: Vec<(UserId, Uuid)> = Vec::new();
+    if let Some(ref auth) = maybe_auth
+        && let Some(sid) = auth.session_id
+    {
         sqlx::query(
             "UPDATE auth_sessions SET revoked_at = now() \
              WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL",
@@ -113,22 +124,27 @@ pub async fn logout(
         .bind(auth.user_id.as_uuid())
         .execute(&state.pool)
         .await?;
+        revoked_sessions.push((auth.user_id, sid));
     }
 
-    let cookie_sid: Option<Uuid> = if let Some(cookie_tok) = extract_refresh_cookie(&headers) {
+    if let Some(cookie_tok) = extract_refresh_cookie(&headers) {
         let hash = sha256_hex(&cookie_tok);
-        sqlx::query_scalar(
+        if let Some(row) = sqlx::query(
             "UPDATE auth_sessions SET revoked_at = now() \
-             WHERE token_hash = $1 AND user_id = $2 AND revoked_at IS NULL \
-             RETURNING id",
+             WHERE token_hash = $1 AND token_kind = 'refresh' AND revoked_at IS NULL \
+             RETURNING id, user_id",
         )
         .bind(hash)
-        .bind(auth.user_id.as_uuid())
         .fetch_optional(&state.pool)
         .await?
-    } else {
-        None
-    };
+        {
+            let csid: Uuid = row.try_get("id")?;
+            let cuid = UserId::from_uuid(row.try_get("user_id")?);
+            if !revoked_sessions.contains(&(cuid, csid)) {
+                revoked_sessions.push((cuid, csid));
+            }
+        }
+    }
 
     let mut terminated_streams = 0usize;
     let mesh_secret = state
@@ -138,8 +154,8 @@ pub async fn logout(
         .as_ref()
         .map(|s| s.expose_secret().as_bytes());
     let cluster_mode = state.config.ha.is_cluster();
-    if let Some(sid) = auth.session_id {
-        terminated_streams += state.active_ws.cancel_session(auth.user_id, Some(sid));
+    for (uid, sid) in revoked_sessions {
+        terminated_streams += state.active_ws.cancel_session(uid, Some(sid));
         crate::ha::event_bus::publish_system_event(
             &state.pool,
             &state.event_tx,
@@ -147,25 +163,8 @@ pub async fn logout(
             mesh_secret,
             cluster_mode,
             SystemEvent::AuthSessionRevoked {
-                user_id: auth.user_id,
+                user_id: uid,
                 session_id: Some(sid),
-            },
-        )
-        .await;
-    }
-    if let Some(csid) = cookie_sid
-        && Some(csid) != auth.session_id
-    {
-        terminated_streams += state.active_ws.cancel_session(auth.user_id, Some(csid));
-        crate::ha::event_bus::publish_system_event(
-            &state.pool,
-            &state.event_tx,
-            state.replica_id,
-            mesh_secret,
-            cluster_mode,
-            SystemEvent::AuthSessionRevoked {
-                user_id: auth.user_id,
-                session_id: Some(csid),
             },
         )
         .await;

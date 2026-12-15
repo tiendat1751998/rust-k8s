@@ -246,9 +246,23 @@ pub async fn mark_node_online_pg(
     node_id: NodeId,
     hb: Option<&TunnelHeartbeat>,
 ) -> Result<(), AppError> {
-    mark_node_online_pg_returning_approval(pool, workspace_id, node_id, hb)
+    mark_node_online_pg_returning_approval(pool, workspace_id, node_id, hb, None)
         .await
         .map(|_| ())
+}
+
+fn promoted_runtime_kind_from_discovery(
+    discovered: &common::NodeDiscoveredCapabilities,
+) -> Option<&'static str> {
+    if discovered.k8s_control_plane || discovered.k8s_worker {
+        Some(RuntimeKind::Kubernetes.as_str())
+    } else if discovered.docker_swarm_manager {
+        Some(RuntimeKind::DockerSwarm.as_str())
+    } else if discovered.docker_available {
+        Some(RuntimeKind::Docker.as_str())
+    } else {
+        None
+    }
 }
 
 pub(crate) async fn mark_node_online_pg_returning_approval(
@@ -256,6 +270,7 @@ pub(crate) async fn mark_node_online_pg_returning_approval(
     workspace_id: WorkspaceId,
     node_id: NodeId,
     hb: Option<&TunnelHeartbeat>,
+    mtls_subject_dn: Option<&str>,
 ) -> Result<bool, AppError> {
     let host_shell = hb.map(|h| h.host_shell_enabled);
     let script_runner = hb.map(|h| h.script_runner_enabled);
@@ -263,6 +278,24 @@ pub(crate) async fn mark_node_online_pg_returning_approval(
     let sysops = hb.map(|h| h.sysops_enabled);
     let agent_ver = hb.map(|h| h.agent_version.as_str());
     let os_arch = hb.map(|h| h.os_arch.as_str());
+    let agent_x25519_pubkey_hex: Option<&str> = hb
+        .and_then(|h| h.agent_x25519_pubkey_hex.as_deref())
+        .and_then(|raw| {
+            let trimmed = raw.trim();
+            match common::validate_x25519_pubkey_hex(trimmed) {
+                Ok(()) => Some(trimmed),
+                Err(err) => {
+                    tracing::warn!(%node_id, error = %err, "ignoring malformed agent_x25519_pubkey_hex in heartbeat");
+                    None
+                }
+            }
+        });
+    let discovered_json: Option<serde_json::Value> = hb
+        .and_then(|h| h.discovered_capabilities.as_ref())
+        .and_then(|cap| serde_json::to_value(cap).ok());
+    let promoted_runtime: Option<&'static str> = hb
+        .and_then(|h| h.discovered_capabilities.as_ref())
+        .and_then(promoted_runtime_kind_from_discovery);
     let meta = hb.and_then(|h| {
         let mut obj = serde_json::Map::new();
         if h.docker_available.is_some() || h.swarm_active.is_some() {
@@ -297,6 +330,15 @@ pub(crate) async fn mark_node_online_pg_returning_approval(
              script_runner_enabled = COALESCE($6, script_runner_enabled), \
              file_manager_enabled = COALESCE($7, file_manager_enabled), \
              sysops_enabled = COALESCE($8, sysops_enabled), \
+             agent_x25519_pubkey_hex = COALESCE($9, agent_x25519_pubkey_hex), \
+             discovered_capabilities = COALESCE($10::jsonb, discovered_capabilities), \
+             mtls_subject_dn = COALESCE($11, mtls_subject_dn), \
+             runtime_kind = CASE \
+               WHEN $12 = 'kubernetes' THEN 'kubernetes' \
+               WHEN $12 = 'docker_swarm' AND runtime_kind IN ('bare_metal', 'docker') THEN 'docker_swarm' \
+               WHEN $12 = 'docker' AND runtime_kind = 'bare_metal' THEN 'docker' \
+               ELSE runtime_kind \
+             END, \
              updated_at = now() \
          WHERE id = $1 \
          RETURNING host_shell_approved",
@@ -309,6 +351,10 @@ pub(crate) async fn mark_node_online_pg_returning_approval(
     .bind(script_runner)
     .bind(file_manager)
     .bind(sysops)
+    .bind(agent_x25519_pubkey_hex)
+    .bind(discovered_json.map(sqlx::types::Json))
+    .bind(mtls_subject_dn)
+    .bind(promoted_runtime)
     .fetch_optional(&mut *tx)
     .await?;
     tx.commit().await?;

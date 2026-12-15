@@ -36,13 +36,23 @@ enum WsControlItem {
     Close(Option<CloseFrame>),
 }
 
+async fn persist_online_with_mtls(
+    state: &AppState,
+    ws: WorkspaceId,
+    node_id: NodeId,
+    hb: Option<&TunnelHeartbeat>,
+    mtls_subject_dn: Option<&str>,
+) -> Result<bool, AppError> {
+    mark_node_online_pg_returning_approval(&state.pool, ws, node_id, hb, mtls_subject_dn).await
+}
+
 async fn persist_online(
     state: &AppState,
     ws: WorkspaceId,
     node_id: NodeId,
     hb: Option<&TunnelHeartbeat>,
 ) -> Result<bool, AppError> {
-    mark_node_online_pg_returning_approval(&state.pool, ws, node_id, hb).await
+    persist_online_with_mtls(state, ws, node_id, hb, None).await
 }
 
 async fn persist_degraded(
@@ -125,6 +135,7 @@ pub async fn agent_tunnel_ws(
         node: auth_node,
         host_shell_approved: mtls_approved,
         cert_serial: mtls_serial,
+        mtls_subject_dn,
         bearer_token_digest,
     } = authenticate_tunnel_connection(&state, &peer, &headers).await?;
 
@@ -178,7 +189,14 @@ pub async fn agent_tunnel_ws(
         .max_message_size(MAX_TUNNEL_FRAME_BYTES)
         .max_frame_size(MAX_TUNNEL_FRAME_BYTES)
         .on_upgrade(move |socket| {
-            run_tunnel_session(socket, state, reserved, mtls_serial, bearer_token_digest)
+            run_tunnel_session(
+                socket,
+                state,
+                reserved,
+                mtls_serial,
+                mtls_subject_dn,
+                bearer_token_digest,
+            )
         });
     if let Ok(val) = header::HeaderValue::from_str(&node_id_hdr) {
         resp.headers_mut()
@@ -196,6 +214,7 @@ async fn run_tunnel_session(
     state: AppState,
     reserved: ReservedSession,
     mtls_serial: Option<String>,
+    mtls_subject_dn: Option<String>,
     bearer_token_digest: Option<String>,
 ) {
     let ReservedSession {
@@ -249,7 +268,15 @@ async fn run_tunnel_session(
         return;
     }
 
-    if let Err(err) = persist_online(&state, workspace_id, node_id, None).await {
+    if let Err(err) = persist_online_with_mtls(
+        &state,
+        workspace_id,
+        node_id,
+        None,
+        mtls_subject_dn.as_deref(),
+    )
+    .await
+    {
         tracing::warn!(node_id = %node_id, error = ?err, "failed to persist initial online status");
     }
     emit_system_event(

@@ -7,8 +7,8 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use chrono::{DateTime, Utc};
 use common::pki::{
-    AgentEnrollRequest, AgentRenewRequest, ENROLL_TOKEN_PREFIX, parse_enroll_spiffe_uri,
-    parse_enroll_token, parse_node_spiffe_uri, verify_agent_csr,
+    AgentEnrollRequest, AgentEnrollResponse, AgentRenewRequest, ENROLL_TOKEN_PREFIX,
+    parse_enroll_spiffe_uri, parse_enroll_token, parse_node_spiffe_uri, verify_agent_csr,
 };
 use common::{Capability, ErrorCode, NodeId, WorkspaceId};
 use rand::RngCore;
@@ -20,7 +20,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::auth::profile::ClientIp;
-use crate::auth::rbac::{StepUpVerified, WorkspaceRole};
+use crate::auth::rbac::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
 use crate::automation::load_effective_workspace_policy_in_tx;
 use crate::db::begin_workspace_tx;
 use crate::error::AppError;
@@ -52,6 +52,36 @@ pub struct IssueEnrollTokenResponse {
 pub struct RevokeHostCertResponse {
     pub node_id: NodeId,
     pub revoked_count: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct AgentEnrollWireResponse {
+    #[serde(flatten)]
+    enroll: AgentEnrollResponse,
+    command_verify_pubkey_hex: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CommandVerifyKeyResponse {
+    pub command_verify_pubkey_hex: String,
+}
+
+/// `GET /api/v1/agents/command-verify-key` (authenticated workspace member) — Returns the deterministic
+/// 64-char hex Ed25519 control-plane command-verifying public key for agent TOFU / env pinning.
+#[tracing::instrument(skip(state), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id))]
+pub async fn get_command_verify_key(
+    State(state): State<AppState>,
+    req_id: RequestId,
+    auth: AuthUser,
+    ws: WorkspaceContext,
+) -> Result<impl IntoResponse, AppError> {
+    let _ = (auth, ws);
+    Ok(ok_json(
+        &req_id,
+        CommandVerifyKeyResponse {
+            command_verify_pubkey_hex: state.command_verify_pubkey_hex(),
+        },
+    ))
 }
 
 /// `POST /api/v1/hosts/enroll-tokens` (`hosts:write` / `admin` + bound Step-Up `host.enroll_token`) — Mints 15m single-use `k8se_` token.
@@ -254,7 +284,11 @@ pub async fn enroll_agent(
     .await?;
     tx.commit().await?;
 
-    Ok((StatusCode::CREATED, ok_json(&req_id, resp)))
+    let wire = AgentEnrollWireResponse {
+        enroll: resp,
+        command_verify_pubkey_hex: state.command_verify_pubkey_hex(),
+    };
+    Ok((StatusCode::CREATED, ok_json(&req_id, wire)))
 }
 
 /// `POST /api/v1/agents/renew` — Authenticates non-revoked agent mTLS peer cert and signs a rotated leaf cert.
@@ -343,7 +377,11 @@ pub async fn renew_agent(
     .await?;
     tx.commit().await?;
 
-    Ok((StatusCode::OK, ok_json(&req_id, resp)))
+    let wire = AgentEnrollWireResponse {
+        enroll: resp,
+        command_verify_pubkey_hex: state.command_verify_pubkey_hex(),
+    };
+    Ok((StatusCode::OK, ok_json(&req_id, wire)))
 }
 
 /// `POST /api/v1/hosts/{id}/revoke-cert` (`hosts:write` / `admin` + bound Step-Up `host.revoke_cert`) — Revokes active certs & cuts tunnel.

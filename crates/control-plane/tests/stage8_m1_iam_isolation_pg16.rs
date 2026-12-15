@@ -410,7 +410,7 @@ async fn seed_db_connection(
         "INSERT INTO db_connections \
          (id, workspace_id, node_id, name, db_engine, access_mode, container_name, host, port, \
           database_name, tls_mode, read_only_only, created_by) \
-         VALUES ($1, $2, $3, $4, $5, 'docker_container', $6, '127.0.0.1', $7, $8, 'disable', true, $9)",
+         VALUES ($1, $2, $3, $4, $5, 'docker_container', $6, '127.0.0.1', $7, $8, 'disable', false, $9)",
     )
     .bind(id)
     .bind(ws.as_uuid())
@@ -513,12 +513,18 @@ async fn stage8_m1_class1_role_policy_crud_permissions_and_fencing_pg16() {
                     rls_tables.insert(name);
                 }
             }
-            assert_eq!(rows.len(), 48);
-            assert_eq!(rls_tables.len(), 39);
-            for iam_tbl in ["iam_roles", "iam_member_roles", "iam_resource_grants"] {
+            assert_eq!(rows.len(), 51);
+            assert_eq!(rls_tables.len(), 42);
+            for iam_tbl in [
+                "iam_roles",
+                "iam_member_roles",
+                "iam_resource_grants",
+                "node_capability_leases",
+                "vault_secrets",
+            ] {
                 assert!(
                     rls_tables.contains(iam_tbl),
-                    "missing FORCE-RLS IAM table {iam_tbl}"
+                    "missing FORCE-RLS table {iam_tbl}"
                 );
             }
 

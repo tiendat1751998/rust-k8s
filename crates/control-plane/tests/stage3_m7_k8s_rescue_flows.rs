@@ -16,14 +16,10 @@ use common::{
     TunnelFrame, UserId, ValidatedUnitName, WorkspaceId,
 };
 use control_plane::AppState;
-use control_plane::EphemeralTokenPayload;
 use control_plane::approvals::{
     ACTION_HOST_SYSTEMD_STOP, ACTION_K8S_RESCUE_REMEDIATE, X_APPROVAL_REQUEST_ID_HEADER,
 };
-use control_plane::auth::rbac::{
-    X_STEP_UP_TOKEN_HEADER, X_WORKSPACE_ID_HEADER, generate_opaque_token,
-};
-use control_plane::auth::step_up_handlers::step_up_binding_sha256;
+use control_plane::auth::rbac::{X_STEP_UP_TOKEN_HEADER, X_WORKSPACE_ID_HEADER};
 use control_plane::automation::playbooks::{
     CreatePlaybookRequest, PlaybookCommand, validate_create_playbook_request,
 };
@@ -139,18 +135,7 @@ async fn mint_bound_step_up(
     action: &str,
     target_id: &str,
 ) -> String {
-    let tok = generate_opaque_token("sup_");
-    let binding = step_up_binding_sha256(action, target_id);
-    state
-        .ephemeral_tokens
-        .insert_async(
-            &tok,
-            EphemeralTokenPayload::step_up_with_binding(user_id, ws, Uuid::new_v4(), Some(binding)),
-            Duration::from_secs(30),
-        )
-        .await
-        .unwrap();
-    tok
+    pg_test_helpers::mint_bound_step_up_token(state, user_id, ws, action, target_id).await
 }
 
 async fn spawn_http_router(state: AppState) -> (SocketAddr, CancellationToken, JoinHandle<()>) {

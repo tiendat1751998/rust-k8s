@@ -33,7 +33,7 @@ use crate::alerts::rules::map_json_rejection;
 use crate::approvals::{ACTION_DB_CONN_DUMP, canonical_payload_sha256};
 use crate::auth::{StepUpVerified, WorkspaceRole};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
-use crate::db_ops::pg_inspector::resolve_host_db_target_and_creds;
+use crate::db_ops::pg_inspector::{DbConnWritePolicy, resolve_host_db_target_and_creds};
 use crate::db_ops::{consume_db_mandatory_gov_in_tx, db_dump_lease_key};
 use crate::ephemeral::{release_lease_async, try_acquire_lease_async};
 use crate::error::AppError;
@@ -169,6 +169,7 @@ pub async fn stream_pg_dump(
         DbEngine::Postgres,
         Capability::PostgresWrite,
         WorkspaceRole::Admin,
+        DbConnWritePolicy::ReadOnlyAllowed,
         req.connection_id,
         req.target,
         req.credentials,

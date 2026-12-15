@@ -13,7 +13,9 @@ use control_plane::auth::password::hash_password;
 use control_plane::aws::{AwsClientError, AwsCredentialProvider};
 use control_plane::config::aws::AwsEnvConfig;
 use control_plane::config::{AppConfig, RetentionConfig};
-use control_plane::db::{ensure_upcoming_partitions, prune_expired_ephemeral_and_rate_limits};
+use control_plane::db::{
+    begin_workspace_tx, ensure_upcoming_partitions, prune_expired_ephemeral_and_rate_limits,
+};
 use control_plane::http::probes::ReadinessSnapshot;
 use control_plane::{AppState, build_router};
 use futures_util::future::join_all;
@@ -104,12 +106,10 @@ async fn pg16_concurrent_login_lockout_serializes_at_five_attempts_and_resets_af
                 .iter()
                 .filter(|&&s| s == StatusCode::UNAUTHORIZED)
                 .count();
-            let locked_cnt = statuses
-                .iter()
-                .filter(|&&s| s == StatusCode::TOO_MANY_REQUESTS)
-                .count();
-            assert_eq!(unauth_cnt, 5, "statuses={statuses:?}");
-            assert_eq!(locked_cnt, 7, "statuses={statuses:?}");
+            // Account-level lockout normalizes to 401 UNAUTHORIZED (zero 429 email enumeration oracle!)
+            // while PG atomic slot reservation caps `failed_login_count` strictly at 5 and emits
+            // 7 `reason = "account_locked"` audit entries.
+            assert_eq!(unauth_cnt, 12, "statuses={statuses:?}");
 
             let row = sqlx::query("SELECT failed_login_count, locked_until FROM users WHERE id = $1")
                 .bind(uid.as_uuid())
@@ -120,6 +120,20 @@ async fn pg16_concurrent_login_lockout_serializes_at_five_attempts_and_resets_af
             let db_locked: Option<DateTime<Utc>> = row.try_get("locked_until").unwrap();
             assert_eq!(db_count, 5);
             assert!(db_locked.is_some_and(|t| t > Utc::now()));
+            let mut tx_aud = begin_workspace_tx(&app_pool, ws).await.unwrap();
+            let locked_audit_cnt: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM audit_events \
+                 WHERE workspace_id = $1 AND actor_user_id = $2 \
+                   AND action = 'auth.login.failed' \
+                   AND metadata->>'reason' = 'account_locked'",
+            )
+            .bind(ws.as_uuid())
+            .bind(uid.as_uuid())
+            .fetch_one(&mut *tx_aud)
+            .await
+            .unwrap();
+            tx_aud.commit().await.unwrap();
+            assert_eq!(locked_audit_cnt, 7, "expected 7 account_locked audit rows");
 
             // 2. After lockout expires, first bad password resets count cleanly to 1 and clears locked_until.
             sqlx::query(

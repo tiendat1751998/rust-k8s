@@ -29,7 +29,9 @@ use crate::approvals::{ACTION_REDIS_MUTATE, canonical_payload_sha256};
 use crate::auth::WorkspaceRole;
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::db_ops::consume_db_mandatory_gov_in_tx;
-use crate::db_ops::pg_inspector::{map_host_db_agent_err, resolve_host_db_target_and_creds};
+use crate::db_ops::pg_inspector::{
+    DbConnWritePolicy, map_host_db_agent_err, resolve_host_db_target_and_creds,
+};
 use crate::error::AppError;
 use crate::http::ok_json;
 use crate::workloads::docker_exec::unexpected_resp_err;
@@ -320,6 +322,7 @@ pub async fn browse_redis_keys(
         DbEngine::Redis,
         Capability::RedisRead,
         WorkspaceRole::Viewer,
+        DbConnWritePolicy::ReadOnlyAllowed,
         req.connection_id,
         req.target,
         req.credentials,
@@ -372,6 +375,7 @@ pub async fn get_redis_key(
         DbEngine::Redis,
         Capability::RedisRead,
         WorkspaceRole::Viewer,
+        DbConnWritePolicy::ReadOnlyAllowed,
         req.connection_id,
         req.target,
         req.credentials,
@@ -430,6 +434,7 @@ pub async fn mutate_redis_key(
         DbEngine::Redis,
         Capability::RedisWrite,
         WorkspaceRole::Admin,
+        DbConnWritePolicy::RequireReadWrite,
         req.connection_id,
         req.target,
         req.credentials,
@@ -596,6 +601,7 @@ pub async fn inspect_redis_diagnostics(
         DbEngine::Redis,
         Capability::RedisRead,
         WorkspaceRole::Viewer,
+        DbConnWritePolicy::ReadOnlyAllowed,
         req.connection_id,
         req.target,
         req.credentials,

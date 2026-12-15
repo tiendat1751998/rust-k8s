@@ -1,30 +1,21 @@
 //! Direct LAN / EKS Kubernetes HTTP/WS client enforcing SSRF pinning, TLS policy, pooled connections, and `5s` RPC deadlines.
 
 use core::fmt;
-use std::io::{Cursor, Read as _};
 use std::net::{IpAddr, SocketAddr};
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
 use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use bytes::Bytes;
 use common::ssrf::{IpCidr, is_blocked_domain, is_in_cluster_k8s_host};
-use common::{
-    AgentCommand, AgentResponse, ErrorCode, K8sApiProxyRequest, MAX_K8S_PROXY_REQUEST_BODY_BYTES,
-    NodeId, WorkspaceId,
-};
-use flate2::read::GzDecoder;
+use common::{ErrorCode, NodeId, WorkspaceId};
 use http::{HeaderName, HeaderValue, Method, Request, StatusCode};
 use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::TcpStream;
 use tokio_tungstenite::WebSocketStream;
 use tokio_util::sync::CancellationToken;
 use url::{Host, Url};
@@ -32,22 +23,20 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::AppError;
 use crate::inventory::TunnelHub;
+pub use crate::workloads::k8s_client_relay::TunnelRelayAuthMode;
+use crate::workloads::k8s_client_relay::{
+    K8S_IN_CLUSTER_API_URL, TunnelRelayRequestParams, send_tunnel_relay_request,
+};
+pub use crate::workloads::k8s_client_tls::PinnedStream;
+pub(crate) use crate::workloads::k8s_client_tls::{
+    NegotiatedProto, connect_pinned_stream_with_options,
+};
 use crate::workloads::k8s_pool::{EksStsAuth, PooledHttpTransport, PooledSendParams};
 use crate::workloads::yaml_subset::parse_yaml_or_json;
 
 pub const K8S_RPC_TIMEOUT: Duration = Duration::from_secs(5);
-pub const K8S_RELAY_RPC_TIMEOUT: Duration = Duration::from_secs(10);
-pub const K8S_RELAY_MUTATION_TIMEOUT: Duration = Duration::from_secs(60);
-const MAX_K8S_RELAY_INFLATED_BYTES: usize = 4 * 1024 * 1024;
-const K8S_IN_CLUSTER_API_URL: &str = "https://kubernetes.default.svc"; // hardcode-allow: fixed Kubernetes in-cluster ServiceAccount API DNS URI
-
-/// Authentication strategy applied on the edge agent for `agent_tunnel` Kubernetes relay calls.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TunnelRelayAuthMode {
-    Explicit,
-    InClusterSa,
-    HostLocalKubeconfig,
-}
+pub const K8S_RELAY_RPC_TIMEOUT: Duration = Duration::from_secs(10); // hardcode-allow: fixed K8s tunnel relay read deadline
+pub const K8S_RELAY_MUTATION_TIMEOUT: Duration = Duration::from_secs(60); // hardcode-allow: fixed K8s tunnel relay mutation deadline
 
 #[derive(Clone)]
 enum K8sTransportMode {
@@ -352,11 +341,17 @@ impl K8sClient {
                 relay_node_id,
                 relay_auth_mode,
             } => {
-                self.send_tunnel_relay_request(
-                    tunnel_hub,
-                    *workspace_id,
-                    *relay_node_id,
-                    *relay_auth_mode,
+                send_tunnel_relay_request(
+                    TunnelRelayRequestParams {
+                        endpoint: &self.endpoint,
+                        creds: &self.creds,
+                        eks_auth: self.eks_auth.as_deref(),
+                        tunnel_hub,
+                        workspace_id: *workspace_id,
+                        relay_node_id: *relay_node_id,
+                        relay_auth_mode: *relay_auth_mode,
+                        rpc_timeout: self.rpc_timeout,
+                    },
                     method,
                     path_and_query,
                     content_type,
@@ -365,170 +360,6 @@ impl K8sClient {
                 .await
             }
         }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn send_tunnel_relay_request(
-        &self,
-        tunnel_hub: &TunnelHub,
-        workspace_id: WorkspaceId,
-        relay_node_id: NodeId,
-        relay_auth_mode: TunnelRelayAuthMode,
-        method: Method,
-        path_and_query: &str,
-        content_type: Option<&str>,
-        body: Option<Vec<u8>>,
-    ) -> Result<(StatusCode, Value), AppError> {
-        let full_path = format!("{}{}", self.endpoint.base_path, path_and_query);
-        let body_b64 = match body {
-            Some(bytes) if !bytes.is_empty() => {
-                if bytes.len() > MAX_K8S_PROXY_REQUEST_BODY_BYTES {
-                    return Err(AppError::new(
-                        ErrorCode::InvalidInput,
-                        "Kubernetes API request body exceeds 512 KiB tunnel proxy limit",
-                    ));
-                }
-                Some(B64.encode(&bytes))
-            }
-            _ => None,
-        };
-        let use_in_cluster_sa = relay_auth_mode == TunnelRelayAuthMode::InClusterSa;
-        let use_host_local_kubeconfig = relay_auth_mode == TunnelRelayAuthMode::HostLocalKubeconfig;
-        let ca_pem = if use_host_local_kubeconfig {
-            None
-        } else {
-            self.creds
-                .ca_pem
-                .as_deref()
-                .map(|b| std::str::from_utf8(b))
-                .transpose()
-                .map_err(|_| AppError::new(ErrorCode::InvalidInput, "ca_pem is not valid UTF-8"))?
-                .map(str::to_owned)
-        };
-        let (bearer_token, client_cert_pem, client_key_pem) =
-            if use_in_cluster_sa || use_host_local_kubeconfig {
-                (None, None, None)
-            } else {
-                let token = if let Some(ref eks) = self.eks_auth {
-                    Some(Zeroizing::new(
-                        eks.bearer_token().await?.expose_secret().to_owned(),
-                    ))
-                } else {
-                    self.creds
-                        .bearer_token
-                        .as_ref()
-                        .map(|t| Zeroizing::new(t.expose_secret().to_owned()))
-                };
-                let cert = self
-                    .creds
-                    .client_cert_pem
-                    .as_deref()
-                    .map(std::str::from_utf8)
-                    .transpose()
-                    .map_err(|_| {
-                        AppError::new(
-                            ErrorCode::InvalidInput,
-                            "client_cert_pem is not valid UTF-8",
-                        )
-                    })?
-                    .map(str::to_owned);
-                let key = self
-                    .creds
-                    .client_key_pem
-                    .as_ref()
-                    .map(|k| std::str::from_utf8(k.as_slice()))
-                    .transpose()
-                    .map_err(|_| {
-                        AppError::new(ErrorCode::InvalidInput, "client_key_pem is not valid UTF-8")
-                    })?
-                    .map(|s| Zeroizing::new(s.to_owned()));
-                (token, cert, key)
-            };
-        let api_server_url = if use_host_local_kubeconfig || self.endpoint.authority.is_empty() {
-            String::new()
-        } else {
-            format!(
-                "{}://{}",
-                if self.endpoint.scheme_https {
-                    "https"
-                } else {
-                    "http"
-                },
-                self.endpoint.authority
-            )
-        };
-        let proxy_req = K8sApiProxyRequest {
-            method: method.as_str().to_owned(),
-            path_and_query: full_path,
-            content_type: content_type.map(str::to_owned),
-            accept: Some("application/json".to_owned()),
-            body_b64,
-            api_server_url,
-            ca_pem,
-            bearer_token,
-            client_cert_pem,
-            client_key_pem,
-            use_in_cluster_sa,
-            use_host_local_kubeconfig,
-        };
-        let resp = tunnel_hub
-            .dispatch_rpc_in_workspace(
-                workspace_id,
-                relay_node_id,
-                AgentCommand::K8sApiProxy(proxy_req),
-                self.rpc_timeout,
-            )
-            .await?;
-        let proxy_resp = match resp {
-            AgentResponse::K8sApiProxied(p) => p,
-            AgentResponse::Error { code, message } => return Err(AppError::new(code, message)),
-            other => {
-                tracing::warn!(?other, "unexpected agent response variant for K8sApiProxy");
-                return Err(AppError::new(
-                    ErrorCode::AgentUnreachable,
-                    "agent returned unexpected response for Kubernetes API proxy",
-                ));
-            }
-        };
-        proxy_resp.validate().map_err(AppError::from)?;
-        let decoded = if proxy_resp.body_b64.is_empty() {
-            Vec::new()
-        } else {
-            B64.decode(&proxy_resp.body_b64).map_err(|_| {
-                AppError::new(
-                    ErrorCode::AgentUnreachable,
-                    "invalid base64 payload from Kubernetes tunnel relay",
-                )
-            })?
-        };
-        let raw_json_bytes = if proxy_resp.is_gzip && !decoded.is_empty() {
-            let mut decoder =
-                GzDecoder::new(Cursor::new(decoded)).take(MAX_K8S_RELAY_INFLATED_BYTES as u64 + 1);
-            let mut out = Vec::new();
-            decoder.read_to_end(&mut out).map_err(|err| {
-                AppError::new(
-                    ErrorCode::AgentUnreachable,
-                    format!("failed to inflate gzipped Kubernetes proxy response: {err}"),
-                )
-            })?;
-            if out.len() > MAX_K8S_RELAY_INFLATED_BYTES {
-                return Err(AppError::new(
-                    ErrorCode::AgentUnreachable,
-                    "Kubernetes tunnel relay gzip response exceeded 4 MiB safety limit",
-                ));
-            }
-            out
-        } else {
-            decoded
-        };
-        let status = StatusCode::from_u16(proxy_resp.status).map_err(|_| {
-            AppError::new(
-                ErrorCode::AgentUnreachable,
-                "invalid HTTP status from Kubernetes tunnel relay",
-            )
-        })?;
-        let val = serde_json::from_slice(&raw_json_bytes).unwrap_or(Value::Null);
-        Ok((status, val))
     }
 
     pub async fn probe_version(&self) -> Result<String, AppError> {
@@ -1232,315 +1063,4 @@ fn decode_opt_b64(field: &str, v: Option<&Value>) -> Result<Option<Vec<u8>>, App
             format!("kubeconfig {field} must be valid base64"),
         )
     })
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum NegotiatedProto {
-    Http1,
-    #[cfg(not(all(target_os = "windows", target_env = "gnu")))]
-    Http2,
-}
-
-pub enum PinnedStream {
-    Plain(TcpStream),
-    #[cfg(not(all(target_os = "windows", target_env = "gnu")))]
-    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
-}
-
-impl AsyncRead for PinnedStream {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
-            #[cfg(not(all(target_os = "windows", target_env = "gnu")))]
-            Self::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
-        }
-    }
-}
-
-impl AsyncWrite for PinnedStream {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        data: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        match self.get_mut() {
-            Self::Plain(s) => Pin::new(s).poll_write(cx, data),
-            #[cfg(not(all(target_os = "windows", target_env = "gnu")))]
-            Self::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, data),
-        }
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            Self::Plain(s) => Pin::new(s).poll_flush(cx),
-            #[cfg(not(all(target_os = "windows", target_env = "gnu")))]
-            Self::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
-        }
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            Self::Plain(s) => Pin::new(s).poll_shutdown(cx),
-            #[cfg(not(all(target_os = "windows", target_env = "gnu")))]
-            Self::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
-        }
-    }
-}
-
-pub(crate) async fn connect_pinned_stream_with_options(
-    endpoint: &ValidatedEndpoint,
-    policy: K8sEndpointPolicy,
-    allowed_private: &[IpCidr],
-    creds: &KubeconfigCredentials,
-    allow_insecure_tls: bool,
-    enable_h2: bool,
-    connect_timeout: Duration,
-) -> Result<(PinnedStream, NegotiatedProto), AppError> {
-    if creds.insecure_skip_tls_verify && !allow_insecure_tls {
-        return Err(AppError::new(
-            ErrorCode::InvalidInput,
-            "kubeconfig insecure-skip-tls-verify is disallowed (ALLOW_INSECURE_K8S_TLS=false)",
-        ));
-    }
-    let addrs = resolve_and_pin_with_cidrs(endpoint, policy, allowed_private).await?;
-    tokio::time::timeout(connect_timeout, async {
-        let mut last_err: Option<std::io::Error> = None;
-        let mut connected: Option<TcpStream> = None;
-        for addr in addrs {
-            match TcpStream::connect(addr).await {
-                Ok(s) => {
-                    connected = Some(s);
-                    break;
-                }
-                Err(e) => last_err = Some(e),
-            }
-        }
-        let tcp = connected.ok_or_else(|| {
-            tracing::warn!(error = ?last_err, "k8s tcp connect failed");
-            AppError::new(
-                ErrorCode::AgentUnreachable,
-                "Kubernetes API TCP connection failed",
-            )
-        })?;
-
-        if !endpoint.scheme_https {
-            return Ok((PinnedStream::Plain(tcp), NegotiatedProto::Http1));
-        }
-        #[cfg(not(all(target_os = "windows", target_env = "gnu")))]
-        {
-            let tls_cfg = build_rustls_config(creds, allow_insecure_tls, enable_h2)?;
-            let server_name = rustls_pki_types::ServerName::try_from(endpoint.host.clone())
-                .map_err(|_| {
-                    AppError::new(
-                        ErrorCode::InvalidInput,
-                        "invalid Kubernetes TLS server name",
-                    )
-                })?;
-            let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
-            let tls = connector.connect(server_name, tcp).await.map_err(|err| {
-                tracing::warn!(error = %err, "k8s TLS handshake failed");
-                AppError::new(
-                    ErrorCode::AgentUnreachable,
-                    "Kubernetes API TLS handshake failed",
-                )
-            })?;
-            let proto = if tls.get_ref().1.alpn_protocol() == Some(b"h2") {
-                NegotiatedProto::Http2
-            } else {
-                NegotiatedProto::Http1
-            };
-            Ok((PinnedStream::Tls(Box::new(tls)), proto))
-        }
-        #[cfg(all(target_os = "windows", target_env = "gnu"))]
-        {
-            let _unused = (tcp, creds, enable_h2);
-            Err(AppError::new(
-                ErrorCode::InternalError,
-                "HTTPS TLS transport to Kubernetes requires non-windows-gnu build",
-            ))
-        }
-    })
-    .await
-    .map_err(|_| {
-        AppError::new(
-            ErrorCode::UpstreamTimeout,
-            "Kubernetes API TCP dial timed out after 800ms",
-        )
-    })?
-}
-
-#[cfg(not(all(target_os = "windows", target_env = "gnu")))]
-fn parse_pem_blocks(pem: &[u8]) -> Result<Vec<(String, Vec<u8>)>, AppError> {
-    let text = std::str::from_utf8(pem)
-        .map_err(|_| AppError::new(ErrorCode::InvalidInput, "PEM data must be UTF-8"))?;
-    let mut blocks = Vec::new();
-    let mut cur_label: Option<String> = None;
-    let mut cur_b64 = String::new();
-    for line in text.lines().map(str::trim) {
-        if let Some(rest) = line.strip_prefix("-----BEGIN ")
-            && let Some(label) = rest.strip_suffix("-----")
-        {
-            cur_label = Some(label.trim().to_owned());
-            cur_b64.clear();
-        } else if let Some(rest) = line.strip_prefix("-----END ")
-            && rest.ends_with("-----")
-        {
-            if let Some(label) = cur_label.take() {
-                let der = B64.decode(cur_b64.as_bytes()).map_err(|_| {
-                    AppError::new(ErrorCode::InvalidInput, "invalid PEM base64 body")
-                })?;
-                blocks.push((label, der));
-                cur_b64.clear();
-            }
-        } else if cur_label.is_some() {
-            cur_b64.push_str(line);
-        }
-    }
-    Ok(blocks)
-}
-
-#[cfg(not(all(target_os = "windows", target_env = "gnu")))]
-#[derive(Debug)]
-struct InsecureSkipVerifier;
-
-#[cfg(not(all(target_os = "windows", target_env = "gnu")))]
-impl rustls::client::danger::ServerCertVerifier for InsecureSkipVerifier {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &rustls_pki_types::CertificateDer<'_>,
-        _intermediates: &[rustls_pki_types::CertificateDer<'_>],
-        _server_name: &rustls_pki_types::ServerName<'_>,
-        _ocsp: &[u8],
-        _now: rustls_pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-    fn verify_tls12_signature(
-        &self,
-        _msg: &[u8],
-        _cert: &rustls_pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-    fn verify_tls13_signature(
-        &self,
-        _msg: &[u8],
-        _cert: &rustls_pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
-}
-
-#[cfg(not(all(target_os = "windows", target_env = "gnu")))]
-fn build_rustls_config(
-    creds: &KubeconfigCredentials,
-    allow_insecure_tls: bool,
-    enable_h2: bool,
-) -> Result<rustls::ClientConfig, AppError> {
-    use rustls_pki_types::{
-        CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer,
-    };
-
-    if creds.insecure_skip_tls_verify && !allow_insecure_tls {
-        return Err(AppError::new(
-            ErrorCode::InvalidInput,
-            "kubeconfig insecure-skip-tls-verify is forbidden when ALLOW_INSECURE_K8S_TLS=false",
-        ));
-    }
-
-    let mut roots = rustls::RootCertStore::empty();
-    if let Some(ca) = &creds.ca_pem {
-        for (label, der) in parse_pem_blocks(ca)? {
-            if label == "CERTIFICATE"
-                && let Err(err) = roots.add(CertificateDer::from(der))
-            {
-                tracing::warn!(error = %err, "ignoring invalid CA certificate in kubeconfig");
-            }
-        }
-    } else {
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let base = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|_| AppError::new(ErrorCode::InternalError, "TLS protocol init failed"))?;
-    let wants_auth = if creds.insecure_skip_tls_verify {
-        tracing::warn!("kubeconfig insecure-skip-tls-verify enabled for cluster");
-        base.dangerous()
-            .with_custom_certificate_verifier(Arc::new(InsecureSkipVerifier))
-    } else {
-        base.with_root_certificates(roots)
-    };
-    let mut cfg =
-        if let (Some(cert_pem), Some(key_pem)) = (&creds.client_cert_pem, &creds.client_key_pem) {
-            let certs: Vec<CertificateDer<'static>> = parse_pem_blocks(cert_pem)?
-                .into_iter()
-                .filter(|(l, _)| l == "CERTIFICATE")
-                .map(|(_, d)| CertificateDer::from(d))
-                .collect();
-            let key = parse_pem_blocks(key_pem)?
-                .into_iter()
-                .find_map(|(l, d)| match l.as_str() {
-                    "PRIVATE KEY" => Some(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(d))),
-                    "RSA PRIVATE KEY" => Some(PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(d))),
-                    "EC PRIVATE KEY" => Some(PrivateKeyDer::Sec1(PrivateSec1KeyDer::from(d))),
-                    _ => None,
-                })
-                .ok_or_else(|| {
-                    AppError::new(
-                        ErrorCode::InvalidInput,
-                        "kubeconfig client-key-data missing valid private key",
-                    )
-                })?;
-            wants_auth.with_client_auth_cert(certs, key).map_err(|_| {
-                AppError::new(
-                    ErrorCode::InvalidInput,
-                    "invalid kubeconfig client certificate/key pair",
-                )
-            })?
-        } else {
-            wants_auth.with_no_client_auth()
-        };
-    if enable_h2 {
-        cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    }
-    Ok(cfg)
-}
-
-#[cfg(all(test, not(all(target_os = "windows", target_env = "gnu"))))]
-mod tests {
-    use super::*;
-    use rustls::client::danger::ServerCertVerifier as _;
-
-    #[test]
-    fn insecure_skip_verifier_and_rustls_config_gate_enforced() -> Result<(), AppError> {
-        assert!(!InsecureSkipVerifier.supported_verify_schemes().is_empty());
-
-        let creds = KubeconfigCredentials {
-            parsed_server: None,
-            bearer_token: None,
-            ca_pem: None,
-            client_cert_pem: None,
-            client_key_pem: None,
-            insecure_skip_tls_verify: true,
-        };
-        assert!(build_rustls_config(&creds, false, true).is_err());
-        let cfg = build_rustls_config(&creds, true, true)?;
-        assert_eq!(
-            cfg.alpn_protocols,
-            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
-        );
-        Ok(())
-    }
 }

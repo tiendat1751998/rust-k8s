@@ -10,9 +10,8 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::lockout::record_failed_auth_audit;
 use crate::auth::oidc_jwks::VerifiedOidcClaims;
-use crate::auth::password::hash_password;
 use crate::auth::profile::resolve_user_workspace;
-use crate::auth::rbac::{WorkspaceRole, generate_opaque_token};
+use crate::auth::rbac::WorkspaceRole;
 use crate::config::OidcProviderConfig;
 use crate::error::AppError;
 use crate::http::middleware::RequestId;
@@ -171,8 +170,7 @@ async fn provision_new_oidc_user(
             "user account not found and OIDC auto-provisioning is disabled",
         )
     })?;
-    let placeholder_pw = format!("OidcAuto_{}_Z9!", generate_opaque_token("k_"));
-    let pw_hash = hash_password(&placeholder_pw).await?;
+    let pw_hash = "";
 
     let mut tx = state.pool.begin().await?;
     let require_mfa: Option<bool> = sqlx::query_scalar(
@@ -199,7 +197,7 @@ async fn provision_new_oidc_user(
     .bind(user_id.as_uuid())
     .bind(email)
     .bind(display_name)
-    .bind(&pw_hash)
+    .bind(pw_hash)
     .execute(&mut *tx)
     .await?;
     sqlx::query("SELECT set_config('app.workspace_id', $1, true)")

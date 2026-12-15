@@ -178,6 +178,7 @@ pub struct AppConfig {
     pub audit_siem_endpoint_url: Option<String>,
     pub audit_siem_flush_interval: Duration,
     pub audit_chain_hmac_key: Option<MasterEncryptionKey>,
+    pub cp_command_signing_key: Option<MasterEncryptionKey>,
     pub agent_pki: AgentPkiConfig,
     pub terminal: TerminalConfig,
     pub rds: RdsConfig,
@@ -327,6 +328,38 @@ impl AppConfig {
         }
         out
     }
+
+    /// Derives the deterministic HA Ed25519 command-signing key from explicit `CP_COMMAND_SIGNING_KEY`
+    /// or `HKDF-SHA256(MASTER_ENCRYPTION_KEY, info = b"k8sagents.cp-ed25519-cmd-key.v1")` so all
+    /// replicas in cluster mode produce identical command & capability-lease signatures.
+    /// Fails closed if no cryptographic key material is configured (never derives from public KMS IDs).
+    pub fn derive_command_signing_key(&self) -> anyhow::Result<ed25519_dalek::SigningKey> {
+        if let Some(ref explicit) = self.cp_command_signing_key {
+            return Ok(ed25519_dalek::SigningKey::from_bytes(explicit.as_bytes()));
+        }
+        let ikm_bytes = if let Some(mk) = self.master_encryption_key() {
+            mk.to_vec()
+        } else if let Some(k) = self
+            .crypto
+            .local_key_for_version(self.crypto.active_key_version)
+        {
+            k.as_bytes().to_vec()
+        } else if let Some(sec) = self.jwt_secret() {
+            sec.as_bytes().to_vec()
+        } else if let Some(ref pem) = self.jwt_keys.signing_key_pem {
+            pem.expose_secret().as_bytes().to_vec()
+        } else {
+            return Err(anyhow::anyhow!(
+                "CP_COMMAND_SIGNING_KEY or local master/JWT signing key material is required to derive the Ed25519 command signing key"
+            ));
+        };
+        let ikm: Zeroizing<Vec<u8>> = Zeroizing::new(ikm_bytes);
+        let hk = Hkdf::<Sha256>::new(None, &ikm);
+        let mut seed = Zeroizing::new([0u8; 32]);
+        hk.expand(b"k8sagents.cp-ed25519-cmd-key.v1", seed.as_mut())
+            .map_err(|_| anyhow::anyhow!("HKDF expand failed for command signing key"))?;
+        Ok(ed25519_dalek::SigningKey::from_bytes(&seed))
+    }
 }
 
 impl fmt::Debug for AppConfig {
@@ -413,6 +446,10 @@ impl fmt::Debug for AppConfig {
                 "audit_chain_hmac_key",
                 &self.audit_chain_hmac_key.as_ref().map(|_| "[REDACTED]"),
             )
+            .field(
+                "cp_command_signing_key",
+                &self.cp_command_signing_key.as_ref().map(|_| "[REDACTED]"),
+            )
             .field("agent_pki", &self.agent_pki)
             .field("terminal", &self.terminal)
             .field("rds", &self.rds)
@@ -466,7 +503,16 @@ fn parse_all(map: &mut HashMap<String, String>) -> anyhow::Result<AppConfig> {
         ops::parse_audit_siem(map, aws.region.as_deref())?;
     let log_archive_s3_uri = ops::parse_log_archive_s3_uri(map)?;
     let audit_siem_flush_interval = parse_secs(map, "AUDIT_SIEM_FLUSH_INTERVAL_SECS", 10, 3_600)?;
-    let audit_chain_hmac_key = parse_optional_hex_key(map.remove("AUDIT_CHAIN_HMAC_KEY"))?;
+    let audit_chain_hmac_key = parse_optional_hex_key(
+        map.remove("AUDIT_CHAIN_HMAC_KEY"),
+        "AUDIT_CHAIN_HMAC_KEY",
+        false,
+    )?;
+    let cp_command_signing_key = parse_optional_hex_key(
+        map.remove("CP_COMMAND_SIGNING_KEY"),
+        "CP_COMMAND_SIGNING_KEY",
+        true,
+    )?;
     let agent_pki = ops::parse_agent_pki(map)?;
     if agent_pki.proxy_header_mode != AgentMtlsProxyHeaderMode::Off {
         ensure!(
@@ -579,6 +625,7 @@ fn parse_all(map: &mut HashMap<String, String>) -> anyhow::Result<AppConfig> {
         audit_siem_endpoint_url,
         audit_siem_flush_interval,
         audit_chain_hmac_key,
+        cp_command_signing_key,
         agent_pki,
         terminal,
         rds,
@@ -749,16 +796,25 @@ fn parse_private_webhook_cidrs(raw: Option<String>) -> anyhow::Result<Vec<IpCidr
         .collect()
 }
 
-fn parse_optional_hex_key(raw: Option<String>) -> anyhow::Result<Option<MasterEncryptionKey>> {
+fn parse_optional_hex_key(
+    raw: Option<String>,
+    env_name: &str,
+    require_lowercase: bool,
+) -> anyhow::Result<Option<MasterEncryptionKey>> {
     let Some(mut val) = raw else {
         return Ok(None);
     };
-    if val.trim().is_empty() {
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
         val.zeroize();
         return Ok(None);
     }
-    let parsed = MasterEncryptionKey::parse_hex(&val)
-        .map_err(|_| anyhow::anyhow!("AUDIT_CHAIN_HMAC_KEY must be 64 hex characters (32 bytes)"));
+    if require_lowercase && trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        val.zeroize();
+        bail!("{env_name} must be 64 lowercase hex characters (32 bytes)");
+    }
+    let parsed = MasterEncryptionKey::parse_hex(trimmed)
+        .map_err(|_| anyhow::anyhow!("{env_name} must be 64 hex characters (32 bytes)"));
     val.zeroize();
     parsed.map(Some)
 }

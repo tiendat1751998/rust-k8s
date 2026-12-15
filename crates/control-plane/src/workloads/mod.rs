@@ -12,6 +12,8 @@ pub mod docker_exec;
 pub mod docker_resources;
 pub mod k8s;
 pub mod k8s_client;
+pub mod k8s_client_relay;
+pub mod k8s_client_tls;
 pub mod k8s_configmaps;
 pub mod k8s_drain;
 mod k8s_exec_relay;

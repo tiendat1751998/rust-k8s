@@ -278,7 +278,7 @@ async fn spawn_http_router(state: AppState) -> (SocketAddr, CancellationToken, J
 }
 
 fn spawn_live_k8s_agent(
-    cp_addr: SocketAddr,
+    cp: (SocketAddr, &str),
     agent_token: String,
     hostname: &str,
     allowed_file_root: &Path,
@@ -286,6 +286,7 @@ fn spawn_live_k8s_agent(
     enable_host_shell: bool,
     stop: CancellationToken,
 ) -> JoinHandle<()> {
+    let (cp_addr, verify_pubkey_hex) = cp;
     let cfg = AgentConfig::from_vars(vec![
         (
             "CONTROL_PLANE_URL".to_owned(),
@@ -293,6 +294,10 @@ fn spawn_live_k8s_agent(
         ),
         ("AGENT_AUTH_TOKEN".to_owned(), agent_token),
         ("AGENT_HOSTNAME".to_owned(), hostname.to_owned()),
+        (
+            "AGENT_COMMAND_VERIFY_PUBKEY".to_owned(),
+            verify_pubkey_hex.to_owned(),
+        ),
         (
             "AGENT_ALLOWED_FILE_ROOTS".to_owned(),
             allowed_file_root.to_string_lossy().into_owned(),
@@ -468,8 +473,9 @@ async fn class1_migration_0015_solo_devops_files_scripts_and_solo_pty() {
 
             let (cp_addr, http_stop, http_handle) = spawn_http_router(state.clone()).await;
             let agent_stop = CancellationToken::new();
+            let cp_pk = state.command_verify_pubkey_hex();
             let agent_handle = spawn_live_k8s_agent(
-                cp_addr,
+                (cp_addr, &cp_pk),
                 agent_token,
                 &format!("solo-edge-{suffix}"),
                 tmp.path(),
@@ -967,8 +973,9 @@ async fn class2_rls_isolation_and_adversarial_governance_gates() {
 
             let (cp_addr, http_stop, http_handle) = spawn_http_router(state.clone()).await;
             let agent_stop = CancellationToken::new();
-            let h_a = spawn_live_k8s_agent(cp_addr, tok_a, &format!("node-a-{suffix}"), tmp_a.path(), true, true, agent_stop.clone());
-            let h_t = spawn_live_k8s_agent(cp_addr, tok_t, &format!("node-t-{suffix}"), tmp_t.path(), true, true, agent_stop.clone());
+            let cp_pk = state.command_verify_pubkey_hex();
+            let h_a = spawn_live_k8s_agent((cp_addr, &cp_pk), tok_a, &format!("node-a-{suffix}"), tmp_a.path(), true, true, agent_stop.clone());
+            let h_t = spawn_live_k8s_agent((cp_addr, &cp_pk), tok_t, &format!("node-t-{suffix}"), tmp_t.path(), true, true, agent_stop.clone());
             let http = HttpHarness {
                 client: reqwest::Client::new(),
                 base_url: format!("http://{cp_addr}"),
@@ -1158,7 +1165,8 @@ async fn class3_concurrent_cas_race_partial_failure_cancel_and_stale_reconcile()
 
             let (cp_addr, http_stop, http_handle) = spawn_http_router(state.clone()).await;
             let agent_stop = CancellationToken::new();
-            let agent_handle = spawn_live_k8s_agent(cp_addr, tok_on, &format!("c3-on-{suffix}"), tmp.path(), true, false, agent_stop.clone());
+            let cp_pk = state.command_verify_pubkey_hex();
+            let agent_handle = spawn_live_k8s_agent((cp_addr, &cp_pk), tok_on, &format!("c3-on-{suffix}"), tmp.path(), true, false, agent_stop.clone());
             let http = HttpHarness {
                 client: reqwest::Client::new(),
                 base_url: format!("http://{cp_addr}"),
@@ -1502,8 +1510,9 @@ async fn class4_security_audit_regressions_peer_admin_superadmin_ws_upgrade_and_
 
             let (cp_addr, http_stop, http_handle) = spawn_http_router(state.clone()).await;
             let agent_stop = CancellationToken::new();
+            let cp_pk = state.command_verify_pubkey_hex();
             let agent_handle = spawn_live_k8s_agent(
-                cp_addr,
+                (cp_addr, &cp_pk),
                 tok_solo,
                 &format!("c4-solo-{suffix}"),
                 tmp_solo.path(),

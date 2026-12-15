@@ -34,7 +34,8 @@ use crate::config::{
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::db_ops::consume_db_mandatory_gov_in_tx;
 use crate::db_ops::pg_inspector::{
-    ensure_host_node_exists_and_cluster, map_host_db_agent_err, resolve_host_db_target_and_creds,
+    DbConnWritePolicy, ensure_host_node_exists_and_cluster, map_host_db_agent_err,
+    resolve_host_db_target_and_creds,
 };
 use crate::ephemeral::{EphemeralTokenKind, EphemeralTokenPayload};
 use crate::error::AppError;
@@ -135,6 +136,7 @@ pub async fn begin_pg_restore(
         DbEngine::Postgres,
         Capability::PostgresWrite,
         WorkspaceRole::Admin,
+        DbConnWritePolicy::RequireReadWrite,
         req.connection_id,
         req.target,
         req.credentials,

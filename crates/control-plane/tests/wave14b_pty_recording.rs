@@ -130,7 +130,7 @@ async fn h5_pty_idle_timeout_and_asciinema_s3_worm_recording() {
                 a
             };
             let mut disp = AgentDispatcher::from_config_with_docker(
-                &agent_cfg("host-rec", true),
+                &agent_cfg("host-rec", true, &tok, &state.command_verify_pubkey_hex()),
                 DockerOps::unavailable(),
             );
             disp.pty_command_override = Some(pty_test_shell_spec(60));

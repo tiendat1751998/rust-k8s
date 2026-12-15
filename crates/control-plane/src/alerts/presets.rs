@@ -2,17 +2,24 @@
 
 #![forbid(unsafe_code)]
 
-use axum::response::IntoResponse;
-use common::Capability;
-use serde::Serialize;
+use std::collections::HashSet;
 
-use crate::AlertSeverity;
-use crate::alerts::{AlertOperator, MetricKind};
+use axum::extract::State;
+use axum::response::IntoResponse;
+use common::{Capability, RuleId, WorkspaceId};
+use serde::Serialize;
+use serde_json::json;
+use sqlx::Row;
+
+use crate::alerts::{AlertOperator, AlertRuleDto, MetricKind};
 use crate::auth::policy::PolicyEngine;
+use crate::auth::profile::ClientIp;
 use crate::auth::{AuthUser, WorkspaceContext, WorkspaceRole};
+use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
 use crate::http::middleware::RequestId;
 use crate::http::ok_json;
+use crate::{AlertSeverity, AppState};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AlertRulePresetDto {
@@ -153,6 +160,151 @@ pub async fn list_presets(
 ) -> Result<impl IntoResponse, AppError> {
     policy.require_workspace(Capability::AlertsRead, WorkspaceRole::Viewer)?;
     Ok(ok_json(&req_id, curated_alert_presets()))
+}
+
+const CORE_FLEET_PACK_PRESET_IDS: [&str; 5] = [
+    "host-cpu-high",
+    "host-mem-critical",
+    "host-disk-full",
+    "host-node-offline",
+    "systemd-unit-failed",
+];
+
+#[derive(Debug, Serialize)]
+pub struct ApplyAlertPackResponse {
+    pub created_count: usize,
+    pub skipped_count: usize,
+    pub rules: Vec<AlertRuleDto>,
+}
+
+/// `POST /api/v1/alerts/presets/apply-pack` (`alerts:write` / `operator+`) — Idempotently installs
+/// the 5 core Fleet SRE alert rules (CPU >85%, Memory >90%, Disk >85%, Node Offline, Systemd Failed),
+/// skipping any rule names already present in the workspace.
+#[tracing::instrument(skip(state), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id))]
+pub async fn apply_core_alert_pack(
+    State(state): State<AppState>,
+    req_id: RequestId,
+    ClientIp(ip_addr): ClientIp,
+    auth: AuthUser,
+    ws: WorkspaceContext,
+    policy: PolicyEngine,
+) -> Result<impl IntoResponse, AppError> {
+    policy.require_workspace(Capability::AlertsWrite, WorkspaceRole::Operator)?;
+
+    let core_presets: Vec<AlertRulePresetDto> = curated_alert_presets()
+        .into_iter()
+        .filter(|p| CORE_FLEET_PACK_PRESET_IDS.contains(&p.id))
+        .collect();
+
+    let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
+    let lock_key = format!("apply_core_alert_pack:{}", ws.workspace_id);
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(&lock_key)
+        .execute(&mut *tx)
+        .await?;
+    let existing_names: HashSet<String> =
+        sqlx::query_scalar("SELECT name FROM alert_rules WHERE workspace_id = $1")
+            .bind(ws.workspace_id.as_uuid())
+            .fetch_all(&mut *tx)
+            .await?
+            .into_iter()
+            .collect();
+
+    let mut created_rules = Vec::new();
+    let mut skipped_count = 0usize;
+    let empty_obj = json!({});
+    let empty_arr = json!([]);
+
+    for preset in core_presets {
+        if existing_names.contains(preset.name) {
+            skipped_count += 1;
+            continue;
+        }
+        let row = sqlx::query(
+            "INSERT INTO alert_rules \
+             (workspace_id, name, metric_name, operator, threshold, window_secs, \
+              severity, target_scope, notify_channels, escalation_after_mins, \
+              escalation_channels, resolve_consecutive_cycles, notify_on_resolve, \
+              silenced_until, enabled) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NULL, $10, 2, true, NULL, true) \
+             RETURNING id, workspace_id, name, metric_name, operator, threshold, window_secs, \
+                       severity, target_scope, notify_channels, escalation_after_mins, \
+                       escalation_channels, resolve_consecutive_cycles, notify_on_resolve, \
+                       silenced_until, enabled, created_at, updated_at",
+        )
+        .bind(ws.workspace_id.as_uuid())
+        .bind(preset.name)
+        .bind(preset.metric_name.as_str())
+        .bind(preset.operator.as_str())
+        .bind(preset.threshold)
+        .bind(preset.window_secs)
+        .bind(preset.severity.as_str())
+        .bind(sqlx::types::Json(&empty_obj))
+        .bind(sqlx::types::Json(&empty_arr))
+        .bind(sqlx::types::Json(&empty_arr))
+        .fetch_one(&mut *tx)
+        .await?;
+
+        let target_scope: sqlx::types::Json<serde_json::Value> = row.try_get("target_scope")?;
+        let notify_channels: sqlx::types::Json<serde_json::Value> =
+            row.try_get("notify_channels")?;
+        let escalation_channels: sqlx::types::Json<serde_json::Value> =
+            row.try_get("escalation_channels")?;
+        created_rules.push(AlertRuleDto {
+            id: RuleId::from_uuid(row.try_get("id")?),
+            workspace_id: WorkspaceId::from_uuid(row.try_get("workspace_id")?),
+            name: row.try_get("name")?,
+            metric_name: row.try_get::<String, _>("metric_name")?.parse()?,
+            operator: row.try_get::<String, _>("operator")?.parse()?,
+            threshold: row.try_get("threshold")?,
+            window_secs: row.try_get("window_secs")?,
+            severity: row.try_get::<String, _>("severity")?.parse()?,
+            target_scope: target_scope.0,
+            notify_channels: notify_channels.0,
+            escalation_after_mins: row.try_get("escalation_after_mins")?,
+            escalation_channels: escalation_channels.0,
+            resolve_consecutive_cycles: row.try_get("resolve_consecutive_cycles")?,
+            notify_on_resolve: row.try_get("notify_on_resolve")?,
+            silenced_until: row.try_get("silenced_until")?,
+            enabled: row.try_get("enabled")?,
+            created_at: row.try_get("created_at")?,
+            updated_at: row.try_get("updated_at")?,
+        });
+    }
+
+    let created_count = created_rules.len();
+    let created_names: Vec<&str> = created_rules.iter().map(|r| r.name.as_str()).collect();
+    record_audit_event(
+        &mut tx,
+        state.audit_chain_key.as_bytes(),
+        AuditEventInsert {
+            workspace_id: ws.workspace_id,
+            actor_user_id: Some(auth.user_id),
+            request_id: req_id.as_uuid(),
+            step_up: false,
+            action: "alert_rule.pack_applied",
+            target_type: "workspace",
+            target_id: &ws.workspace_id.to_string(),
+            metadata: json!({
+                "pack": "core_fleet_sre",
+                "created_count": created_count,
+                "skipped_count": skipped_count,
+                "created_names": created_names,
+            }),
+            ip_addr,
+        },
+    )
+    .await?;
+    tx.commit().await?;
+
+    Ok(ok_json(
+        &req_id,
+        ApplyAlertPackResponse {
+            created_count,
+            skipped_count,
+            rules: created_rules,
+        },
+    ))
 }
 
 #[cfg(test)]

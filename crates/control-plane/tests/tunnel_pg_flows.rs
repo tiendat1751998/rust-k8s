@@ -177,7 +177,7 @@ async fn pg16_enrollment_live_tunnel_host_pagination_disconnect_and_stepup_delet
             let jwt_op = login_op["data"]["access_token"].as_str().unwrap().to_owned();
 
             // Enroll TOTP for step-up delete
-            let (_, enroll) = authed(&app, Method::POST, "/api/v1/auth/totp/enroll", &jwt_a, &ws_a_s, vec![], None).await;
+            let (_, enroll) = authed(&app, Method::POST, "/api/v1/auth/totp/enroll", &jwt_a, &ws_a_s, vec![], Some(json!({ "password": pw }))).await;
             let totp = TOTP::new(
                 Algorithm::SHA1,
                 6,
@@ -259,7 +259,10 @@ async fn pg16_enrollment_live_tunnel_host_pagination_disconnect_and_stepup_delet
             let agent_handle = tokio::spawn(run_tunnel_client(
                 agent_cfg.clone(),
                 Arc::new(AgentTelemetryState::new()),
-                Arc::new(AgentDispatcher::from_config(&agent_cfg)),
+                Arc::new(
+                    AgentDispatcher::from_config(&agent_cfg)
+                        .with_command_verify_pubkey(state.command_verifying_key()),
+                ),
                 TunnelClientConfig::default(),
                 agent_cancel.clone(),
             ));

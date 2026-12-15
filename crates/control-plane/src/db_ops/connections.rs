@@ -273,7 +273,7 @@ fn normalize_conn_update(
             .flatten(),
         password: req.password.as_ref(),
         tls_mode: req.tls_mode.unwrap_or(existing.tls_mode),
-        read_only_only: req.read_only_only.unwrap_or(true),
+        read_only_only: req.read_only_only.unwrap_or(existing.read_only_only),
     })
 }
 
@@ -402,6 +402,15 @@ pub async fn get_connection(
     Ok(ok_json(&ctx.req_id, loaded.dto))
 }
 
+fn normalize_secret_ref_password_for_storage(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("vault:") || trimmed.starts_with("env:") {
+        trimmed
+    } else {
+        raw
+    }
+}
+
 /// `POST /api/v1/db-ops/connections` (`db_connections:manage` / `admin` + Step-Up + mandatory 4-Eyes).
 #[tracing::instrument(skip(state, ctx, payload), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id))]
 pub async fn create_connection(
@@ -447,12 +456,13 @@ pub async fn create_connection(
     let conn_id = Uuid::new_v4();
     let (pw_enc, pw_ver) = match req.password.as_ref() {
         Some(pw) => {
+            let normalized_pw = normalize_secret_ref_password_for_storage(pw.expose_secret());
             let s = state
                 .crypto
                 .encrypt(
                     ctx.ws.workspace_id,
                     &db_conn_password_aad(conn_id),
-                    pw.expose_secret().as_bytes(),
+                    normalized_pw.as_bytes(),
                 )
                 .await?;
             (Some(s.ciphertext), s.key_version)
@@ -477,7 +487,7 @@ pub async fn create_connection(
         "INSERT INTO db_connections \
          (id, workspace_id, node_id, name, db_engine, access_mode, container_name, host, port, \
           database_name, username, password_enc, password_key_version, tls_mode, read_only_only, created_by) \
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,true,$15) RETURNING {DB_CONN_COLS}"
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING {DB_CONN_COLS}"
     );
     let row = sqlx::query(&insert_sql)
         .bind(conn_id)
@@ -494,6 +504,7 @@ pub async fn create_connection(
         .bind(pw_enc.as_deref())
         .bind(pw_ver)
         .bind(db_tls_mode_as_str(norm.tls_mode))
+        .bind(norm.read_only_only)
         .bind(ctx.auth.user_id.as_uuid())
         .fetch_one(&mut *tx)
         .await
@@ -503,6 +514,7 @@ pub async fn create_connection(
     let meta = json!({
         "name": dto.name, "node_id": dto.node_id, "db_engine": dto.db_engine,
         "access_mode": dto.access_mode, "has_password": dto.has_password,
+        "read_only_only": dto.read_only_only,
     });
     finalize_conn_tx(
         tx,
@@ -574,12 +586,13 @@ pub async fn update_connection(
     let (pw_update, pw_ver_update): (Option<Option<Vec<u8>>>, Option<i16>) =
         match req.password.as_ref() {
             Some(pw) => {
+                let normalized_pw = normalize_secret_ref_password_for_storage(pw.expose_secret());
                 let s = state
                     .crypto
                     .encrypt(
                         ctx.ws.workspace_id,
                         &db_conn_password_aad(id),
-                        pw.expose_secret().as_bytes(),
+                        normalized_pw.as_bytes(),
                     )
                     .await?;
                 (Some(Some(s.ciphertext)), Some(s.key_version))
@@ -610,7 +623,7 @@ pub async fn update_connection(
          database_name=$9, username=$10, \
          password_enc = CASE WHEN $11 THEN $12 ELSE password_enc END, \
          password_key_version = COALESCE($13, password_key_version), \
-         tls_mode=$14, updated_at=now() \
+         tls_mode=$14, read_only_only=$15, updated_at=now() \
          WHERE id = $1 AND workspace_id = $2 RETURNING {DB_CONN_COLS}"
     );
     let row = sqlx::query(&update_sql)
@@ -628,6 +641,7 @@ pub async fn update_connection(
         .bind(pw_update.flatten())
         .bind(pw_ver_update)
         .bind(db_tls_mode_as_str(norm.tls_mode))
+        .bind(norm.read_only_only)
         .fetch_optional(&mut *tx)
         .await
         .map_err(map_unique_err)?
@@ -637,6 +651,7 @@ pub async fn update_connection(
     let meta = json!({
         "name": dto.name, "node_id": dto.node_id,
         "access_mode": dto.access_mode, "has_password": dto.has_password,
+        "read_only_only": dto.read_only_only,
     });
     finalize_conn_tx(
         tx,

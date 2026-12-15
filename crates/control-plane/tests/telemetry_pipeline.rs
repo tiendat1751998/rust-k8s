@@ -306,6 +306,10 @@ async fn agent_watch_overwrites_when_disconnected_and_forwards_metrics_batch_ove
                 ("CONTROL_PLANE_URL", ws_url),
                 ("AGENT_AUTH_TOKEN", token),
                 ("AGENT_HOSTNAME", "edge-telemetry-01".into()),
+                (
+                    "AGENT_COMMAND_VERIFY_PUBKEY",
+                    state.command_verify_pubkey_hex(),
+                ),
             ];
             let agent_cfg = Arc::new(AgentConfig::from_vars(vars).unwrap());
             let (cfg, tel, shut) = (

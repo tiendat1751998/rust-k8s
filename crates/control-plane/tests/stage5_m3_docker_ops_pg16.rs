@@ -726,6 +726,7 @@ async fn spawn_http_router(state: AppState) -> (SocketAddr, CancellationToken, J
 
 struct LiveAgentSpec<'a> {
     cp_addr: SocketAddr,
+    verify_pubkey_hex: &'a str,
     docker_addr: SocketAddr,
     agent_token: String,
     hostname: &'a str,
@@ -743,6 +744,10 @@ fn spawn_live_docker_agent(spec: LiveAgentSpec<'_>) -> JoinHandle<()> {
         ),
         ("AGENT_AUTH_TOKEN".to_owned(), spec.agent_token),
         ("AGENT_HOSTNAME".to_owned(), spec.hostname.to_owned()),
+        (
+            "AGENT_COMMAND_VERIFY_PUBKEY".to_owned(),
+            spec.verify_pubkey_hex.to_owned(),
+        ),
         ("AGENT_OS_PAGE_SIZE".to_owned(), "4096".to_owned()),
         (
             "AGENT_PROC_ROOT".to_owned(),
@@ -879,8 +884,10 @@ async fn class1_migration_0017_env_vault_container_ops_compose_studio_and_solo_e
     .unwrap();
 
     let agent_stop = CancellationToken::new();
+    let cp_pk = state.command_verify_pubkey_hex();
     let agent_handle = spawn_live_docker_agent(LiveAgentSpec {
         cp_addr,
+        verify_pubkey_hex: &cp_pk,
         docker_addr,
         agent_token,
         hostname: &format!("s5m3-c1-host-{suf}"),
@@ -1417,8 +1424,10 @@ async fn class2_rls_isolation_recreate_rollback_compose_guard_rbac_and_secret_sc
     .unwrap();
 
     let agent_stop = CancellationToken::new();
+    let cp_pk = state.command_verify_pubkey_hex();
     let agent_handle = spawn_live_docker_agent(LiveAgentSpec {
         cp_addr,
+        verify_pubkey_hex: &cp_pk,
         docker_addr,
         agent_token,
         hostname: &format!("s5m3-c2-host-{suf}"),
@@ -1927,8 +1936,10 @@ async fn class3_parallel_recreate_and_compose_up_enforce_409_lease_and_release_c
     .unwrap();
 
     let agent_stop = CancellationToken::new();
+    let cp_pk = state.command_verify_pubkey_hex();
     let agent_handle = spawn_live_docker_agent(LiveAgentSpec {
         cp_addr,
+        verify_pubkey_hex: &cp_pk,
         docker_addr,
         agent_token,
         hostname: &format!("s5m3-c3-host-{suf}"),

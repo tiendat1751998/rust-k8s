@@ -123,7 +123,7 @@ async fn req_json(
 }
 
 fn spawn_real_sysops_agent(
-    ws_url: String,
+    cp: (String, String),
     token: String,
     hostname: String,
     nginx_dir: PathBuf,
@@ -131,10 +131,12 @@ fn spawn_real_sysops_agent(
     cert_live_dir: Option<PathBuf>,
     shutdown: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
+    let (ws_url, verify_pubkey_hex) = cp;
     let vars = [
         ("CONTROL_PLANE_URL", ws_url),
         ("AGENT_AUTH_TOKEN", token),
         ("AGENT_HOSTNAME", hostname),
+        ("AGENT_COMMAND_VERIFY_PUBKEY", verify_pubkey_hex),
         ("AGENT_ENABLE_SYSOPS", "true".to_owned()),
         (
             "AGENT_SYSOPS_NGINX_DIR",
@@ -318,7 +320,7 @@ async fn stage8_m4_class1_real_boundaries_traffic_rollup_matrix_and_escalation()
     .fetch_all(&migrator)
     .await
     .expect("inspect public schema tables");
-    assert_eq!(table_rows.len(), 48, "Stage 8 M8.4 must stay at 48 tables");
+    assert_eq!(table_rows.len(), 51, "Stage 10 must have 51 logical tables");
     let force_rls_count = table_rows
         .iter()
         .filter(|r| {
@@ -326,7 +328,7 @@ async fn stage8_m4_class1_real_boundaries_traffic_rollup_matrix_and_escalation()
                 && r.try_get::<bool, _>("relforcerowsecurity").unwrap()
         })
         .count();
-    assert_eq!(force_rls_count, 39, "must preserve 39 FORCE-RLS tables");
+    assert_eq!(force_rls_count, 42, "must preserve 42 FORCE-RLS tables");
 
     let idx_exists: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'idx_incidents_escalation_due')",
@@ -381,7 +383,7 @@ async fn stage8_m4_class1_real_boundaries_traffic_rollup_matrix_and_escalation()
             // Connect real k8s-agent for node_hot
             let ws_url = format!("ws://{addr}/api/v1/agents/tunnel");
             let agent_task = spawn_real_sysops_agent(
-                ws_url,
+                (ws_url, state.command_verify_pubkey_hex()),
                 token_hot,
                 "node-hot".to_owned(),
                 nginx_dir,
@@ -1136,7 +1138,10 @@ async fn stage8_m4_class2_iam_4_personas_rls_ssrf_symlink_and_validation() {
             }
 
             let agent_task = spawn_real_sysops_agent(
-                format!("ws://{addr}/api/v1/agents/tunnel"),
+                (
+                    format!("ws://{addr}/api/v1/agents/tunnel"),
+                    state.command_verify_pubkey_hex(),
+                ),
                 tok1,
                 "n1-scope".to_owned(),
                 nginx_dir,
@@ -1708,7 +1713,10 @@ async fn stage8_m4_class3_concurrency_dual_replica_escalation_and_parallel_30d()
             let (node_burst, tok_burst) =
                 create_test_node(&app_pool, ws, "burst-node", RuntimeKind::BareMetal, false).await?;
             let agent_task = spawn_real_sysops_agent(
-                format!("ws://{addr}/api/v1/agents/tunnel"),
+                (
+                    format!("ws://{addr}/api/v1/agents/tunnel"),
+                    state.command_verify_pubkey_hex(),
+                ),
                 tok_burst,
                 "burst-node".to_owned(),
                 nginx_dir,

@@ -200,6 +200,10 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/v1/alerts/presets", get(presets::list_presets))
         .route(
+            "/api/v1/alerts/presets/apply-pack",
+            post(presets::apply_core_alert_pack),
+        )
+        .route(
             "/api/v1/alerts/rules",
             get(rules::list_rules).post(rules::create_rule),
         )

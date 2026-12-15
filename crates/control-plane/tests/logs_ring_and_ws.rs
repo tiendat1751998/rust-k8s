@@ -275,6 +275,7 @@ async fn live_ws_logs_stream_ticket_gates_query_histogram_and_100ms_200_line_bat
             let addr =
                 spawn_server(build_router(state.clone()), state.shutdown.child_token()).await;
 
+            let verify_pk = state.command_verify_pubkey_hex();
             let agent_cfg = Arc::new(
                 AgentConfig::from_vars([
                     (
@@ -283,6 +284,7 @@ async fn live_ws_logs_stream_ticket_gates_query_histogram_and_100ms_200_line_bat
                     ),
                     ("AGENT_AUTH_TOKEN", agent_token.as_str()),
                     ("AGENT_HOSTNAME", "edge-ws-logs"),
+                    ("AGENT_COMMAND_VERIFY_PUBKEY", verify_pk.as_str()),
                 ])
                 .unwrap(),
             );

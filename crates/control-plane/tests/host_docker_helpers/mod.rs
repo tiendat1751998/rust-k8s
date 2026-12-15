@@ -74,17 +74,20 @@ pub async fn await_ws_close(ws: &mut TestWs) {
     .unwrap();
 }
 
-pub fn agent_cfg(hostname: &str, host_shell: bool) -> AgentConfig {
+pub fn agent_cfg(
+    hostname: &str,
+    host_shell: bool,
+    agent_token: &str,
+    verify_pubkey_hex: &str,
+) -> AgentConfig {
     AgentConfig::from_vars([
         (
             "CONTROL_PLANE_URL",
             "ws://127.0.0.1:8080/api/v1/agents/tunnel",
         ),
-        (
-            "AGENT_AUTH_TOKEN",
-            "k8sa_00000000-0000-0000-0000-000000000001_testsecret",
-        ),
+        ("AGENT_AUTH_TOKEN", agent_token),
         ("AGENT_HOSTNAME", hostname),
+        ("AGENT_COMMAND_VERIFY_PUBKEY", verify_pubkey_hex),
         (
             "AGENT_ENABLE_HOST_SHELL",
             if host_shell { "true" } else { "false" },
@@ -435,7 +438,12 @@ pub async fn verify_docker_exec_idle_and_rbac_gates(
     )
     .unwrap();
     let handler = Arc::new(AgentDispatcher::from_config_with_docker(
-        &agent_cfg("docker-exec-01", false),
+        &agent_cfg(
+            "docker-exec-01",
+            false,
+            &tok_e,
+            &state2.command_verify_pubkey_hex(),
+        ),
         docker_ops,
     ));
     spawn_agent(t_srv2, tok_e, "docker-exec-01", false, handler, sh2.clone()).await;

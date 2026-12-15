@@ -549,7 +549,7 @@ async fn seed_db_connection(
     sqlx::query(
         "INSERT INTO db_connections \
          (id, workspace_id, node_id, name, db_engine, access_mode, container_name, host, port, database_name, tls_mode, read_only_only) \
-         VALUES ($1, $2, $3, $4, $5, 'docker_container', $6, '127.0.0.1', $7, $8, $9, true)",
+         VALUES ($1, $2, $3, $4, $5, 'docker_container', $6, '127.0.0.1', $7, $8, $9, false)",
     )
     .bind(id)
     .bind(ws.as_uuid())
@@ -672,12 +672,12 @@ async fn stage8_m3_class2_iam_4persona_4eyes_rls_and_audit_pg16() {
     .await
     .unwrap();
     assert_eq!(
-        total_tables, 48,
-        "Stage 8.3 must add ZERO migrations (expected 48 tables)"
+        total_tables, 51,
+        "Stage 10 must preserve exact 51 logical tables"
     );
     assert_eq!(
-        force_rls_tables, 39,
-        "Stage 8.3 must preserve exact 39 FORCE-RLS tables"
+        force_rls_tables, 42,
+        "Stage 10 must preserve exact 42 FORCE-RLS tables"
     );
 
     let ws_a = WorkspaceId::new_v4();

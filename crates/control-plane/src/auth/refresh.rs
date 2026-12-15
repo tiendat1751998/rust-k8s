@@ -20,6 +20,22 @@ use crate::http::ok_json;
 
 pub(crate) const REFRESH_COOKIE_NAME: &str = "k8sagents_refresh";
 pub(crate) const REMEMBER_SESSION_LABEL: &str = "remember";
+pub(crate) const X_CSRF_PROTECTION_HEADER: &str = "x-csrf-protection";
+
+pub(crate) fn require_csrf_protection_header(headers: &HeaderMap) -> Result<(), AppError> {
+    let valid = headers
+        .get(X_CSRF_PROTECTION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        == Some("1");
+    if !valid {
+        return Err(AppError::new(
+            ErrorCode::Forbidden,
+            "missing or invalid X-CSRF-Protection header",
+        ));
+    }
+    Ok(())
+}
 
 pub(crate) fn build_refresh_cookie(
     token: &str,
@@ -94,7 +110,7 @@ fn origin_parts(raw: &str) -> Option<(String, String, Option<u16>)> {
     ))
 }
 
-fn validate_refresh_csrf_with_config(
+pub(crate) fn validate_refresh_csrf_with_config(
     cfg: &crate::config::AppConfig,
     headers: &HeaderMap,
 ) -> Result<(), AppError> {
@@ -193,6 +209,7 @@ pub async fn refresh(
             cookie_secure,
         ));
     };
+    require_csrf_protection_header(&headers)?;
 
     let old_hash = sha256_hex(&raw_refresh);
     let mut tx = state.pool.begin().await?;

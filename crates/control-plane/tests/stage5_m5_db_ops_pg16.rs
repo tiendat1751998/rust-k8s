@@ -312,6 +312,7 @@ fn spawn_live_db_agent(
     psql_shim: &Path,
     pg_dump_shim: &Path,
     redis_shim: &Path,
+    command_verify_pubkey_hex: &str,
     stop: CancellationToken,
 ) -> JoinHandle<()> {
     let cfg = Arc::new(
@@ -322,6 +323,10 @@ fn spawn_live_db_agent(
             ),
             ("AGENT_AUTH_TOKEN".to_owned(), agent_token),
             ("AGENT_HOSTNAME".to_owned(), hostname.to_owned()),
+            (
+                "AGENT_COMMAND_VERIFY_PUBKEY".to_owned(),
+                command_verify_pubkey_hex.to_owned(),
+            ),
             ("AGENT_OS_PAGE_SIZE".to_owned(), "4096".to_owned()),
             (
                 "AGENT_PROC_ROOT".to_owned(),
@@ -662,6 +667,7 @@ async fn stage5_m5_db_ops_pillar_b_3class_real_boundary_pg16() {
                 &psql_shim,
                 &pg_dump_shim,
                 &redis_shim,
+                &state.command_verify_pubkey_hex(),
                 agent_stop.clone(),
             );
             let jwt_a1 = create_session_jwt(&mig_pool, &state, admin1, ws_a).await;
@@ -681,7 +687,7 @@ async fn stage5_m5_db_ops_pillar_b_3class_real_boundary_pg16() {
             wait_agent_connected(&api, &jwt_a1, node_id).await;
 
             // =========================================================================
-            // CLASS 2 (Pre-check): read_only_only=false rejected 400; Operator forbidden on create
+            // CLASS 2 (Pre-check): Operator forbidden on create; read_only_only=false still requires Step-Up + 4-Eyes
             // =========================================================================
             let (st_op_forb, _) = api
                 .call(
@@ -697,20 +703,20 @@ async fn stage5_m5_db_ops_pillar_b_3class_real_boundary_pg16() {
                 .await;
             assert_eq!(st_op_forb, StatusCode::FORBIDDEN);
 
-            let (st_ro_bad, _) = api
+            let (st_rw_no_stepup, _) = api
                 .call(
                     reqwest::Method::POST,
                     "/api/v1/db-ops/connections",
                     &jwt_a1,
                     vec![],
                     Some(json!({
-                        "node_id": node_id, "name": "rw-nope", "db_engine": "postgres",
+                        "node_id": node_id, "name": "rw-needs-stepup", "db_engine": "postgres",
                         "access_mode": "host_tcp", "host": "127.0.0.1", "port": 5432,
                         "read_only_only": false,
                     })),
                 )
                 .await;
-            assert_eq!(st_ro_bad, StatusCode::BAD_REQUEST);
+            assert_eq!(st_rw_no_stepup, StatusCode::FORBIDDEN);
 
             // =========================================================================
             // CLASS 1 + 2: Default team_four_eyes (settings='{}') blocks create without 4-Eyes ticket,

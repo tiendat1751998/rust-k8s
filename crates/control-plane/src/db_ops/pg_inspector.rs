@@ -18,7 +18,7 @@ use common::{
     DbSignalSessionRequest, DbTargetSpec, ErrorCode, NodeId, PgSessionSignalKind,
     validate_pg_explain_target_sql,
 };
-use secrecy::ExposeSecret as _;
+use secrecy::{ExposeSecret as _, SecretString};
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -62,6 +62,13 @@ pub(crate) async fn ensure_host_node_exists_and_cluster(
     Ok(cluster_opt.map(ClusterId::from_uuid))
 }
 
+/// Governs whether a saved `db_connections` row marked `read_only_only = true` is allowed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DbConnWritePolicy {
+    ReadOnlyAllowed,
+    RequireReadWrite,
+}
+
 /// Shared host DB target/credentials resolver supporting saved `connection_id` OR inline `(target, credentials)`
 /// with strict `PolicyEngine` isolation (`InlineDbTarget` NEVER matches `DbConnection`-only grants).
 #[allow(clippy::too_many_arguments)]
@@ -72,6 +79,7 @@ pub(crate) async fn resolve_host_db_target_and_creds(
     expected_engine: DbEngine,
     cap: Capability,
     legacy_min_role: WorkspaceRole,
+    write_policy: DbConnWritePolicy,
     connection_id: Option<Uuid>,
     inline_target: Option<DbTargetSpec>,
     inline_credentials: Option<DbConnectionCredentials>,
@@ -152,6 +160,12 @@ pub(crate) async fn resolve_host_db_target_and_creds(
                 "db connection belongs to a different host node",
             ));
         }
+        if write_policy == DbConnWritePolicy::RequireReadWrite && loaded.dto.read_only_only {
+            return Err(AppError::new(
+                ErrorCode::Forbidden,
+                "database connection is configured as read-only",
+            ));
+        }
         let spec = loaded.to_target_spec()?;
         let creds = decrypt_connection_credentials(state, &loaded).await?;
         (spec, creds)
@@ -168,24 +182,28 @@ pub(crate) async fn resolve_host_db_target_and_creds(
         if let Some(ref host) = spec.host {
             reject_imds_host(host)?;
         }
-        let creds = inline_credentials.unwrap_or_default();
-        if creds
-            .password
-            .as_ref()
-            .is_some_and(|p| p.expose_secret().trim().starts_with("env:"))
-            && !ctx.policy.allows(
-                Capability::DbConnectionsManage,
-                PolicyResource::Node {
-                    node_id,
-                    cluster_id,
-                },
-                WorkspaceRole::Admin,
-            )
-        {
-            return Err(AppError::new(
-                ErrorCode::Forbidden,
-                "env: password references on inline database targets require admin role or db_connections:manage",
-            ));
+        let mut creds = inline_credentials.unwrap_or_default();
+        if let Some(pw) = creds.password.as_ref() {
+            let trimmed = pw.expose_secret().trim();
+            if trimmed.starts_with("vault:") || trimmed.starts_with("env:") {
+                let parsed = common::SecretRefName::parse(trimmed)?;
+                if !ctx.policy.allows(
+                    Capability::DbConnectionsManage,
+                    PolicyResource::Node {
+                        node_id,
+                        cluster_id,
+                    },
+                    WorkspaceRole::Admin,
+                ) {
+                    return Err(AppError::new(
+                        ErrorCode::Forbidden,
+                        "env:/vault: password references on inline database targets require admin role or db_connections:manage",
+                    ));
+                }
+                if trimmed != pw.expose_secret() {
+                    creds.password = Some(SecretString::from(parsed.as_str().to_owned()));
+                }
+            }
         }
         (spec, creds)
     };
@@ -353,6 +371,7 @@ pub async fn list_pg_tables(
         DbEngine::Postgres,
         Capability::PostgresRead,
         WorkspaceRole::Viewer,
+        DbConnWritePolicy::ReadOnlyAllowed,
         req.connection_id,
         req.target,
         req.credentials,
@@ -404,6 +423,7 @@ pub async fn inspect_pg_table(
         DbEngine::Postgres,
         Capability::PostgresRead,
         WorkspaceRole::Viewer,
+        DbConnWritePolicy::ReadOnlyAllowed,
         req.connection_id,
         req.target,
         req.credentials,
@@ -457,6 +477,7 @@ pub async fn list_pg_activity(
         DbEngine::Postgres,
         Capability::PostgresRead,
         WorkspaceRole::Viewer,
+        DbConnWritePolicy::ReadOnlyAllowed,
         req.connection_id,
         req.target,
         req.credentials,
@@ -507,6 +528,7 @@ pub async fn signal_pg_session(
         DbEngine::Postgres,
         Capability::PostgresWrite,
         WorkspaceRole::Admin,
+        DbConnWritePolicy::RequireReadWrite,
         req.connection_id,
         req.target,
         req.credentials,
@@ -675,6 +697,7 @@ pub async fn explain_pg_query(
         DbEngine::Postgres,
         Capability::PostgresRead,
         WorkspaceRole::Viewer,
+        DbConnWritePolicy::ReadOnlyAllowed,
         conn_id,
         req.target,
         req.credentials,
@@ -764,6 +787,7 @@ pub async fn inspect_pg_locks(
         DbEngine::Postgres,
         Capability::PostgresRead,
         WorkspaceRole::Viewer,
+        DbConnWritePolicy::ReadOnlyAllowed,
         req.connection_id,
         req.target,
         req.credentials,

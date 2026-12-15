@@ -1,9 +1,11 @@
 //! TOTP enrollment and verification handlers (`/api/v1/auth/totp/{enroll,verify}`).
 
+use core::fmt;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::{Extension, State};
 use axum::http::HeaderMap;
 use axum::response::IntoResponse;
@@ -28,6 +30,20 @@ use crate::error::AppError;
 use crate::http::middleware::RequestId;
 use crate::http::ok_json;
 
+#[derive(Default, Deserialize)]
+pub struct TotpEnrollRequest {
+    #[serde(default)]
+    pub password: Option<SecretString>,
+}
+
+impl fmt::Debug for TotpEnrollRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TotpEnrollRequest")
+            .field("has_password", &self.password.is_some())
+            .finish()
+    }
+}
+
 #[derive(Deserialize)]
 pub struct TotpVerifyRequest {
     #[serde(alias = "totp_code")]
@@ -39,24 +55,82 @@ pub struct TotpVerifyRequest {
 }
 
 /// `POST /api/v1/auth/totp/enroll` — Generates pending `AES-256-GCM` TOTP secret & 8 recovery codes.
-#[tracing::instrument(skip(state), fields(user_id = %auth.user_id))]
+/// Regular sessions with a local password MUST verify current password; emits `"auth.totp.enroll_started"` audit.
+#[tracing::instrument(skip(state, runtime, headers, raw_body), fields(user_id = %auth.user_id))]
 pub async fn totp_enroll(
     State(state): State<AppState>,
+    Extension(runtime): Extension<Arc<AuthRuntime>>,
     req_id: RequestId,
+    ClientIp(ip_addr): ClientIp,
     auth: TotpSetupUser,
+    headers: HeaderMap,
+    raw_body: Bytes,
 ) -> Result<impl IntoResponse, AppError> {
-    let row = sqlx::query("SELECT email, totp_enabled FROM users WHERE id = $1")
+    let ip_key = ip_addr.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    runtime
+        .rate_limiter
+        .check_step_up(ip_key, auth.user_id)
+        .await?;
+
+    let payload: TotpEnrollRequest = if raw_body.iter().all(u8::is_ascii_whitespace) {
+        TotpEnrollRequest::default()
+    } else {
+        serde_json::from_slice(&raw_body).map_err(|_| {
+            AppError::new(
+                ErrorCode::InvalidInput,
+                "invalid JSON payload for TOTP enrollment",
+            )
+        })?
+    };
+
+    let explicit_ws = parse_optional_workspace_header(&headers)?;
+    let (audit_ws, _) =
+        resolve_user_workspace(&state.pool, auth.user_id, auth.is_superadmin, explicit_ws).await?;
+
+    let row = sqlx::query("SELECT email, password_hash, totp_enabled FROM users WHERE id = $1")
         .bind(auth.user_id.as_uuid())
         .fetch_one(&state.pool)
         .await?;
 
     let email: String = row.try_get("email")?;
+    let password_hash: String = row.try_get("password_hash")?;
     let totp_enabled: bool = row.try_get("totp_enabled")?;
     if totp_enabled {
         return Err(AppError::new(
             ErrorCode::Conflict,
             "TOTP is already enabled; disable existing TOTP before re-enrolling",
         ));
+    }
+
+    if !auth.is_enrollment_token && !password_hash.trim().is_empty() {
+        let pw = payload.password.as_ref().ok_or_else(|| {
+            AppError::new(
+                ErrorCode::InvalidInput,
+                "current password is required to start TOTP enrollment",
+            )
+        })?;
+        let pw_str = pw.expose_secret();
+        if pw_str.is_empty() || pw_str.len() > MAX_PASSWORD_BYTES {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "password length must be between 1 and 1024 bytes",
+            ));
+        }
+        if !verify_password(pw_str, &password_hash).await? {
+            record_failed_auth_audit(
+                &state.pool,
+                state.audit_chain_key.as_bytes(),
+                auth.user_id,
+                auth.is_superadmin,
+                Some(audit_ws),
+                req_id.as_uuid(),
+                ip_addr,
+                "auth.mfa.failed",
+                serde_json::json!({ "kind": "totp_enroll_password" }),
+            )
+            .await?;
+            return Err(AppError::new(ErrorCode::Unauthorized, "invalid password"));
+        }
     }
 
     let (enrolled, key_version) = generate_totp_enrollment_with_cipher(
@@ -68,7 +142,7 @@ pub async fn totp_enroll(
     .await?;
     let (plain_recovery, hashed_recovery) = generate_recovery_codes()?;
 
-    let mut tx = state.pool.begin().await?;
+    let mut tx = begin_workspace_tx(&state.pool, audit_ws).await?;
     let cur_enabled: bool =
         sqlx::query_scalar("SELECT totp_enabled FROM users WHERE id = $1 FOR UPDATE")
             .bind(auth.user_id.as_uuid())
@@ -91,6 +165,24 @@ pub async fn totp_enroll(
     .bind(sqlx::types::Json(&hashed_recovery))
     .bind(auth.user_id.as_uuid())
     .execute(&mut *tx)
+    .await?;
+    record_audit_event(
+        &mut tx,
+        state.audit_chain_key.as_bytes(),
+        AuditEventInsert {
+            workspace_id: audit_ws,
+            actor_user_id: Some(auth.user_id),
+            request_id: req_id.as_uuid(),
+            step_up: false,
+            action: "auth.totp.enroll_started",
+            target_type: "user",
+            target_id: &auth.user_id.to_string(),
+            metadata: serde_json::json!({
+                "via_enrollment_token": auth.is_enrollment_token,
+            }),
+            ip_addr,
+        },
+    )
     .await?;
     tx.commit().await?;
 

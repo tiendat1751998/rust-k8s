@@ -128,7 +128,12 @@ async fn bare_metal_missing_docker_socket_degrades_gracefully_across_rest_and_ad
             let addr =
                 spawn_server(build_router(state.clone()), state.shutdown.child_token()).await;
             let disp = Arc::new(AgentDispatcher::from_config_with_docker(
-                &agent_cfg("bare-metal-01", false),
+                &agent_cfg(
+                    "bare-metal-01",
+                    false,
+                    &token,
+                    &state.command_verify_pubkey_hex(),
+                ),
                 DockerOps::unavailable(),
             ));
             let agent_shutdown = CancellationToken::new();
@@ -251,7 +256,7 @@ async fn triple_gate_pty_matrix_enforces_shell_flag_admin_step_up_and_audit() {
             let ws_srv_addr =
                 spawn_server(build_router(state.clone()), state.shutdown.child_token()).await;
             let mut disp = AgentDispatcher::from_config_with_docker(
-                &agent_cfg("host-on", true),
+                &agent_cfg("host-on", true, &tok_on, &state.command_verify_pubkey_hex()),
                 DockerOps::unavailable(),
             );
             disp.pty_command_override = Some(pty_test_shell_spec(5));
@@ -546,7 +551,7 @@ async fn pty_max_duration_exec_idle_timeout_and_ws_close_reap_children() {
             let tunnel_addr =
                 spawn_server(build_router(state.clone()), state.shutdown.child_token()).await;
             let mut disp = AgentDispatcher::from_config_with_docker(
-                &agent_cfg("host-life", true),
+                &agent_cfg("host-life", true, &tok, &state.command_verify_pubkey_hex()),
                 DockerOps::unavailable(),
             );
             disp.pty_command_override = Some(pty_test_shell_spec(60));

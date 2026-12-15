@@ -159,6 +159,7 @@ pub(crate) struct AuthenticatedTunnelPeer {
     pub node: AuthenticatedNode,
     pub host_shell_approved: Option<bool>,
     pub cert_serial: Option<String>,
+    pub mtls_subject_dn: Option<String>,
     pub bearer_token_digest: Option<String>,
 }
 
@@ -168,10 +169,27 @@ pub(crate) async fn authenticate_tunnel_connection(
     headers: &HeaderMap,
 ) -> Result<AuthenticatedTunnelPeer, AppError> {
     if let Some(verified) = authenticate_agent_mtls_peer(state, peer, headers).await? {
+        let subject_dn = verified
+            .meta
+            .spiffe_ids
+            .first()
+            .map(|uri| format!("URI:{uri}"))
+            .unwrap_or_else(|| {
+                format!(
+                    "CN=node:{},serial={}",
+                    verified.node.node_id, verified.meta.serial
+                )
+            });
+        let bounded_dn = if subject_dn.len() > 512 {
+            subject_dn.chars().take(512).collect()
+        } else {
+            subject_dn
+        };
         return Ok(AuthenticatedTunnelPeer {
             node: verified.node,
             host_shell_approved: Some(verified.host_shell_approved),
             cert_serial: Some(verified.meta.serial),
+            mtls_subject_dn: Some(bounded_dn),
             bearer_token_digest: None,
         });
     }
@@ -188,6 +206,7 @@ pub(crate) async fn authenticate_tunnel_connection(
         node: auth.node,
         host_shell_approved: None,
         cert_serial: None,
+        mtls_subject_dn: None,
         bearer_token_digest: Some(auth.matched_token_digest),
     })
 }

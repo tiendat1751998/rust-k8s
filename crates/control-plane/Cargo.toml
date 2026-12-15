@@ -53,6 +53,7 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
+x25519-dalek = { workspace = true }
 zeroize = { workspace = true }
 
 [target.'cfg(not(all(target_os = "windows", target_env = "gnu")))'.dependencies]
@@ -68,7 +69,6 @@ webpki-roots = "0.26"
 k8s-agent = { path = "../k8s-agent", features = ["test-support"] }
 rcgen = { workspace = true }
 tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "handshake"] }
-x25519-dalek = { workspace = true }
 
 [[test]]
 name = "alerts_hysteresis"
@@ -336,4 +336,8 @@ required-features = ["test-support"]
 
 [[test]]
 name = "stage8_m4_traffic_and_dashboards_pg16"
+required-features = ["test-support"]
+
+[[test]]
+name = "stage10_zero_ssh_and_auth_pg16"
 required-features = ["test-support"]

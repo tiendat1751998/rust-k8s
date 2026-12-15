@@ -61,6 +61,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::git_hub::rest_router())
         .merge(crate::git_hub::webhook_router())
         .merge(crate::db_ops::router())
+        .merge(crate::vault::router())
         .route(
             "/api/v1/sessions/terminals/{stream_id}",
             delete(crate::auth::session_handlers::terminate_ws_stream),

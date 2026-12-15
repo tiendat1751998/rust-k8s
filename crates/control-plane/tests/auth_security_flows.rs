@@ -36,6 +36,8 @@ use uuid::Uuid;
 
 use auth_security_helpers::{TEST_JWT_SECRET, build_real_state, post_json, req_json};
 
+static RATE_LIMIT_IP_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn argon2id_semaphore_and_dummy_verify_enforce_bounds() {
     assert!(argon2_semaphore().available_permits() >= 2);
@@ -310,6 +312,12 @@ async fn step_up_ws_ticket_and_rate_limiter_enforced_with_pg16() {
             assert!(kind_check.is_none());
 
             // Rate-limiter 429 RATE_LIMITED + Retry-After on POST /api/v1/auth/login
+            let _rl_guard = RATE_LIMIT_IP_LOCK.lock().await;
+            let _ = sqlx::query(
+                "DELETE FROM auth_rate_limits WHERE bucket_key = 'ip:0.0.0.0' OR bucket_key LIKE 'login_email:%'",
+            )
+            .execute(&app_pool)
+            .await;
             let runtime = Arc::new(AuthRuntime::with_rate_limiter(AuthRateLimiter::with_pool(
                 RateLimitConfig {
                     login_ip_max: 2,
@@ -377,6 +385,7 @@ async fn login_bounds_and_totp_verify_rate_limit_enforced_with_pg16() {
 
     run_with_lifo_cleanup(
         || async {
+            let _rl_guard = RATE_LIMIT_IP_LOCK.lock().await;
             let mfa_bucket = format!("mfa:{authed_uid}");
             let _ = sqlx::query(
                 "DELETE FROM auth_rate_limits WHERE bucket_key = 'ip:0.0.0.0' OR bucket_key = $1 OR bucket_key LIKE 'login_email:%'",

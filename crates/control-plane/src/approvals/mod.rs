@@ -2,6 +2,7 @@
 
 pub mod dto;
 pub mod governance;
+pub mod governed;
 pub mod handlers;
 pub mod service;
 pub mod stage10_payloads;
@@ -46,6 +47,7 @@ pub use governance::{
     count_active_workspace_admins_in_tx, load_workspace_governance_mode,
     load_workspace_governance_mode_in_tx, solo_admin_bypasses_four_eyes,
 };
+pub use governed::{FourEyesGate, GovernedMutationSpec, GovernedMutationTx};
 pub use service::{
     ConsumedApprovalAudit, consume_four_eyes_defer_audit_in_tx, consume_four_eyes_if_enabled,
     consume_mandatory_four_eyes_defer_audit_in_tx, is_four_eyes_enabled,

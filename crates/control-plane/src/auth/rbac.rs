@@ -77,6 +77,22 @@ impl AuthUser {
     }
 }
 
+/// Optional authenticated principal extractor that returns `None` instead of failing on
+/// missing, expired, or revoked Bearer tokens (used by cookie-capable `POST /api/v1/auth/logout`).
+#[derive(Debug, Clone)]
+pub struct OptionalAuthUser(pub Option<AuthUser>);
+
+impl FromRequestParts<AppState> for OptionalAuthUser {
+    type Rejection = core::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(Self(AuthUser::from_request_parts(parts, state).await.ok()))
+    }
+}
+
 /// Verified workspace scope and RBAC role extracted after membership/superadmin validation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkspaceContext {

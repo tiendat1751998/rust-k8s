@@ -15,6 +15,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::crypto::EnvelopeCipher;
 use crate::error::AppError;
 use crate::ha::mesh::MeshClient;
 use crate::ha::{
@@ -23,6 +24,7 @@ use crate::ha::{
 };
 use crate::inventory::node_state::{HeartbeatTiming, LiveNodeTelemetry, TunnelPushEvent};
 use crate::inventory::tokens::AuthenticatedNode;
+use crate::inventory::tunnel_rpc_auth::TunnelRpcSigner;
 use crate::inventory::tunnel_stream::{
     ActiveSession, AgentStreamHandle, ReservedSession, SessionSlotGuard,
 };
@@ -44,6 +46,7 @@ pub struct TunnelHub {
     rpc_timeouts_total: AtomicU64,
     rpc_latency: LatencyHistogram,
     pub(super) cluster: OnceLock<ClusterMeshContext>,
+    rpc_signer: OnceLock<Arc<TunnelRpcSigner>>,
 }
 
 impl TunnelHub {
@@ -57,7 +60,21 @@ impl TunnelHub {
             rpc_timeouts_total: AtomicU64::new(0),
             rpc_latency: LatencyHistogram::new(),
             cluster: OnceLock::new(),
+            rpc_signer: OnceLock::new(),
         }
+    }
+
+    /// Enables mandatory Ed25519 command signing, active capability lease attachment,
+    /// and ephemeral X25519 vault secret sealing on every outgoing RPC and stream open.
+    pub fn enable_rpc_signing(
+        &self,
+        pool: PgPool,
+        crypto: Arc<EnvelopeCipher>,
+        signing_key: Arc<ed25519_dalek::SigningKey>,
+    ) {
+        let _already =
+            self.rpc_signer
+                .set(Arc::new(TunnelRpcSigner::new(pool, crypto, signing_key)));
     }
 
     pub fn rpc_latency(&self) -> &LatencyHistogram {
@@ -202,11 +219,19 @@ impl TunnelHub {
         self.rpc_requests_total.fetch_add(1, Ordering::Relaxed);
         let started = Instant::now();
 
+        let auth = match self.rpc_signer.get() {
+            Some(signer) => Some(
+                signer
+                    .sign_command(session.workspace_id, session.node_id, &cmd)
+                    .await?,
+            ),
+            None => None,
+        };
         let rpc_id = Uuid::new_v4();
         let frame = TunnelFrame::encode_rpc_request(&RpcRequest {
             id: rpc_id,
             cmd,
-            auth: None,
+            auth,
         })?;
         let (tx_resp, rx_resp) = oneshot::channel();
         insert_pending_rpc(session, rpc_id, tx_resp)?;
@@ -301,11 +326,25 @@ impl TunnelHub {
             guard.insert(stream_id, stream_tx);
         }
 
+        let auth = match self.rpc_signer.get() {
+            Some(signer) => match signer
+                .sign_command(session.workspace_id, session.node_id, &cmd)
+                .await
+            {
+                Ok(signed) => Some(signed),
+                Err(err) => {
+                    remove_active_stream(session, stream_id);
+                    return Err(err);
+                }
+            },
+            None => None,
+        };
+
         let rpc_id = Uuid::new_v4();
         let mut frame = match TunnelFrame::encode_rpc_request(&RpcRequest {
             id: rpc_id,
             cmd,
-            auth: None,
+            auth,
         }) {
             Ok(f) => f,
             Err(err) => {

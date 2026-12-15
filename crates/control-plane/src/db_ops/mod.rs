@@ -253,6 +253,7 @@ pub(crate) struct NormalizedDbConn {
     pub database_name: Option<String>,
     pub username: Option<String>,
     pub tls_mode: DbTlsMode,
+    pub read_only_only: bool,
 }
 
 fn bad_in(msg: impl Into<String>) -> AppError {
@@ -283,11 +284,6 @@ pub(crate) fn reject_imds_host(host: &str) -> Result<(), AppError> {
 }
 
 pub(crate) fn normalize_db_conn(raw: &RawDbConnInput<'_>) -> Result<NormalizedDbConn, AppError> {
-    if !raw.read_only_only {
-        return Err(bad_in(
-            "db_connections strictly requires read_only_only=true",
-        ));
-    }
     let clean_name = raw.name.trim();
     if clean_name.is_empty()
         || clean_name.chars().count() > 128
@@ -375,6 +371,13 @@ pub(crate) fn normalize_db_conn(raw: &RawDbConnInput<'_>) -> Result<NormalizedDb
     }
     .validate()?;
 
+    if let Some(pw) = raw.password {
+        let trimmed_pw = pw.expose_secret().trim();
+        if trimmed_pw.starts_with("vault:") || trimmed_pw.starts_with("env:") {
+            let _parsed = common::SecretRefName::parse(trimmed_pw)?;
+        }
+    }
+
     Ok(NormalizedDbConn {
         node_id: raw.node_id,
         name: clean_name.to_owned(),
@@ -386,6 +389,7 @@ pub(crate) fn normalize_db_conn(raw: &RawDbConnInput<'_>) -> Result<NormalizedDb
         database_name: clean_db,
         username: clean_user,
         tls_mode: raw.tls_mode,
+        read_only_only: raw.read_only_only,
     })
 }
 
@@ -568,7 +572,7 @@ pub(crate) fn db_conn_create_payload_sha(
     norm: &NormalizedDbConn,
     password_changed: bool,
 ) -> [u8; 32] {
-    canonical_payload_sha256(&json!({
+    let mut obj = json!({
         "name": &norm.name,
         "node_id": norm.node_id,
         "db_engine": db_engine_as_str(norm.db_engine),
@@ -580,7 +584,13 @@ pub(crate) fn db_conn_create_payload_sha(
         "username": &norm.username,
         "tls_mode": db_tls_mode_as_str(norm.tls_mode),
         "password_changed": password_changed,
-    }))
+    });
+    if !norm.read_only_only
+        && let Some(map) = obj.as_object_mut()
+    {
+        map.insert("read_only_only".to_owned(), json!(false));
+    }
+    canonical_payload_sha256(&obj)
 }
 
 pub(crate) fn db_conn_update_payload_sha(
@@ -588,7 +598,7 @@ pub(crate) fn db_conn_update_payload_sha(
     norm: &NormalizedDbConn,
     password_changed: bool,
 ) -> [u8; 32] {
-    canonical_payload_sha256(&json!({
+    let mut obj = json!({
         "conn_id": conn_id,
         "name": &norm.name,
         "node_id": norm.node_id,
@@ -601,7 +611,13 @@ pub(crate) fn db_conn_update_payload_sha(
         "username": &norm.username,
         "tls_mode": db_tls_mode_as_str(norm.tls_mode),
         "password_changed": password_changed,
-    }))
+    });
+    if !norm.read_only_only
+        && let Some(map) = obj.as_object_mut()
+    {
+        map.insert("read_only_only".to_owned(), json!(false));
+    }
+    canonical_payload_sha256(&obj)
 }
 
 pub(crate) fn db_conn_delete_payload_sha(dto: &DbConnectionDto) -> [u8; 32] {

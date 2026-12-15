@@ -343,7 +343,7 @@ async fn pg16_password_policy_lockout_failed_audits_and_require_mfa_enforcement(
             .await;
             assert_eq!(
                 (st_locked, lock_body["error"]["code"].as_str()),
-                (StatusCode::TOO_MANY_REQUESTS, Some("RATE_LIMITED"))
+                (StatusCode::UNAUTHORIZED, Some("UNAUTHORIZED"))
             );
 
             sqlx::query("UPDATE users SET locked_until = now() - interval '1 second' WHERE id = $1")

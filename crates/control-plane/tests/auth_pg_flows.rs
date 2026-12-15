@@ -302,7 +302,9 @@ async fn pg16_auth_login_refresh_reuse_totp_stepup_apikey_and_rbac() {
             (StatusCode::FORBIDDEN, Some("FORBIDDEN"))
         );
 
-        let (st, hdrs2, body2) = req_json(&app, Method::POST, "/api/v1/auth/refresh", vec![("cookie", &cookie1)], None).await;
+        let (st_no_csrf, _, _) = req_json(&app, Method::POST, "/api/v1/auth/refresh", vec![("cookie", &cookie1)], None).await;
+        assert_eq!(st_no_csrf, StatusCode::FORBIDDEN);
+        let (st, hdrs2, body2) = req_json(&app, Method::POST, "/api/v1/auth/refresh", vec![("cookie", &cookie1), ("x-csrf-protection", "1")], None).await;
         assert_eq!(st, StatusCode::OK);
         let jwt2 = body2["data"]["access_token"].as_str().unwrap();
         let sid2 = verify_access_token(&state.jwt_keys, jwt2).unwrap().sid;
@@ -314,7 +316,7 @@ async fn pg16_auth_login_refresh_reuse_totp_stepup_apikey_and_rbac() {
             .active_ws
             .register_with_session(ws_a, user_a, sid2, c_refresh_ws.clone());
         let mut reuse_ev_rx = state.event_tx.subscribe();
-        let (st, _, _) = req_json(&app, Method::POST, "/api/v1/auth/refresh", vec![("cookie", &cookie1)], None).await;
+        let (st, _, _) = req_json(&app, Method::POST, "/api/v1/auth/refresh", vec![("cookie", &cookie1), ("x-csrf-protection", "1")], None).await;
         assert_eq!(st, StatusCode::UNAUTHORIZED);
         assert!(
             c_refresh_ws.is_cancelled(),
@@ -341,7 +343,7 @@ async fn pg16_auth_login_refresh_reuse_totp_stepup_apikey_and_rbac() {
         tx_aud.commit().await.map_err(|e| format!("audit commit: {e}"))?;
         assert_eq!(reuse_cnt_1, 1);
 
-        let (st, _, _) = req_json(&app, Method::POST, "/api/v1/auth/refresh", vec![("cookie", &cookie2)], None).await;
+        let (st, _, _) = req_json(&app, Method::POST, "/api/v1/auth/refresh", vec![("cookie", &cookie2), ("x-csrf-protection", "1")], None).await;
         assert_eq!(st, StatusCode::UNAUTHORIZED);
         let mut tx_aud = begin_workspace_tx(&app_pool, ws_a)
             .await
@@ -358,7 +360,9 @@ async fn pg16_auth_login_refresh_reuse_totp_stepup_apikey_and_rbac() {
 
         let (_, _, body) = req_json(&app, Method::POST, "/api/v1/auth/login", vec![("x-workspace-id", &ws_a_s)], Some(json!({ "email": email_a, "password": pw }))).await;
         let jwt = body["data"]["access_token"].as_str().unwrap().to_owned();
-        let (st, enroll) = authed_json(&app, Method::POST, "/api/v1/auth/totp/enroll", &jwt, &ws_a_s, None).await;
+        let (st_no_pw, _) = authed_json(&app, Method::POST, "/api/v1/auth/totp/enroll", &jwt, &ws_a_s, None).await;
+        assert_eq!(st_no_pw, StatusCode::BAD_REQUEST);
+        let (st, enroll) = authed_json(&app, Method::POST, "/api/v1/auth/totp/enroll", &jwt, &ws_a_s, Some(json!({ "password": pw }))).await;
         assert_eq!(st, StatusCode::OK);
         let b32 = enroll["data"]["secret_base32"].as_str().unwrap().to_owned();
         let recovery = enroll["data"]["recovery_codes"][0].as_str().unwrap().to_owned();
@@ -390,10 +394,15 @@ async fn pg16_auth_login_refresh_reuse_totp_stepup_apikey_and_rbac() {
         let (st, _, _) = req_json(&app, Method::POST, "/api/v1/auth/login/mfa", vec![("x-workspace-id", &ws_a_s)], Some(json!({ "mfa_challenge_token": chal2, "code": recovery }))).await;
         assert_eq!(st, StatusCode::UNAUTHORIZED);
 
-        let su_ak = pg_test_helpers::mint_bound_step_up_token(
+        let jwt_sid = verify_access_token(&state.jwt_keys, &jwt)
+            .unwrap()
+            .sid
+            .unwrap();
+        let su_ak = pg_test_helpers::mint_bound_step_up_token_for_session(
             &state,
             user_a,
             ws_a,
+            jwt_sid,
             control_plane::approvals::ACTION_APIKEY_CREATE,
             "ci-key",
         )

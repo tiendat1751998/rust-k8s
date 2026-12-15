@@ -28,6 +28,7 @@ use crate::host_files_ext::{
     ChmodHostPathResult, CopyHostPathResult, HostArchiveExtractedResult, HostArchiveResult,
     HostFileSearchResult, MoveHostPathResult,
 };
+use crate::host_hardening::HostSecurityHardeningReport;
 use crate::host_telemetry::HostDeepTelemetrySnapshot;
 use crate::k8s_discovery::K8sClusterDiscoverySnapshot;
 use crate::k8s_relay::K8sApiProxyResponse;
@@ -228,6 +229,7 @@ pub enum AgentResponse {
         warnings: Vec<String>,
     },
     DockerVolumeMountResolved(ResolvedDockerVolumeMount),
+    HostSecurityHardeningResult(HostSecurityHardeningReport),
     Error {
         code: ErrorCode,
         message: String,
@@ -353,6 +355,7 @@ pub(super) fn validate_rpc_response(resp: &AgentResponse) -> Result<(), DomainEr
             Ok(())
         }
         AgentResponse::DockerVolumeMountResolved(res) => res.validate(),
+        AgentResponse::HostSecurityHardeningResult(rep) => rep.validate(),
         _ => Ok(()),
     }
 }

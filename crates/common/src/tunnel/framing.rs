@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::agent_lease::{SignedRpcAuth, validate_x25519_pubkey_hex};
 use crate::backup_contracts::BackupProgressFrame;
 use crate::error::DomainError;
 use crate::log_archive::LogArchiveManifestFrame;
@@ -63,6 +64,8 @@ pub struct TunnelFrame {
 pub struct RpcRequest {
     pub id: Uuid,
     pub cmd: AgentCommand,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<SignedRpcAuth>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -151,11 +154,15 @@ impl TunnelFrame {
     /// Encodes a validated [`RpcRequest`] into an `RpcRequest` tunnel frame.
     pub fn encode_rpc_request(req: &RpcRequest) -> Result<Self, DomainError> {
         req.cmd.validate()?;
+        if let Some(ref auth) = req.auth {
+            auth.validate_structure()?;
+        }
         Self::encode_json(
             FrameKind::RpcRequest,
             &WireRpcRequest {
                 id: req.id,
                 cmd: WireCmd(&req.cmd),
+                auth: req.auth.as_ref(),
             },
         )
     }
@@ -163,7 +170,12 @@ impl TunnelFrame {
     /// Decodes and validates an [`RpcRequest`] from an `RpcRequest` frame.
     pub fn decode_rpc_request(&self) -> Result<RpcRequest, DomainError> {
         let payload = self.expect_kind(FrameKind::RpcRequest)?;
-        serde_json::from_slice(payload).map_err(|err| DomainError::InvalidInput(err.to_string()))
+        let req: RpcRequest = serde_json::from_slice(payload)
+            .map_err(|err| DomainError::InvalidInput(err.to_string()))?;
+        if let Some(ref auth) = req.auth {
+            auth.validate_structure()?;
+        }
+        Ok(req)
     }
 
     /// Encodes an [`RpcResponse`] into an `RpcResponse` tunnel frame within `MAX_TUNNEL_FRAME_BYTES`.
@@ -204,6 +216,9 @@ impl TunnelFrame {
         if let Some(ref summary) = hb.health_summary {
             summary.validate()?;
         }
+        if let Some(ref pubkey) = hb.agent_x25519_pubkey_hex {
+            validate_x25519_pubkey_hex(pubkey)?;
+        }
         Self::encode_json(FrameKind::Heartbeat, hb)
     }
 
@@ -217,6 +232,9 @@ impl TunnelFrame {
             .map_err(|err| DomainError::InvalidFrame(err.to_string()))?;
         if let Some(ref summary) = hb.health_summary {
             summary.validate()?;
+        }
+        if let Some(ref pubkey) = hb.agent_x25519_pubkey_hex {
+            validate_x25519_pubkey_hex(pubkey)?;
         }
         Ok(Some(hb))
     }

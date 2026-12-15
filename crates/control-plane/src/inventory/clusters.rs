@@ -56,7 +56,7 @@ pub use crate::inventory::cluster_eks::{
 const MAX_CLUSTER_NAME_LEN: usize = 128;
 const CLUSTER_RETURN_COLS: &str = "id, name, kind, auth_mode, connection_mode, relay_node_id, \
     eks_cluster_name, aws_region, api_endpoint, \
-    (kubeconfig_enc IS NOT NULL OR auth_mode IN ('eks_sts', 'in_cluster_sa')) AS has_credentials, \
+    (kubeconfig_enc IS NOT NULL OR auth_mode IN ('eks_sts', 'in_cluster_sa', 'host_local_kubeconfig')) AS has_credentials, \
     status, checked_at, last_error, created_at, updated_at";
 
 fn effective_k8s_policy(state: &AppState) -> K8sEndpointPolicy {
@@ -1426,7 +1426,7 @@ pub(crate) async fn probe_kubernetes_clusters_once_with_config(
                     eks_cluster_name, aws_region, eks_assume_role_arn, eks_external_id \
              FROM clusters \
              WHERE workspace_id = $1 AND kind = 'kubernetes' \
-               AND (api_endpoint IS NOT NULL OR (connection_mode = 'agent_tunnel' AND auth_mode = 'in_cluster_sa'))",
+               AND (api_endpoint IS NOT NULL OR (connection_mode = 'agent_tunnel' AND auth_mode IN ('in_cluster_sa', 'host_local_kubeconfig')))",
         )
         .bind(ws.as_uuid())
         .fetch_all(&mut *tx)

@@ -952,6 +952,7 @@ fn main() {{
     let req_bytes = TunnelFrame::encode_rpc_request(&RpcRequest {
         id: Uuid::new_v4(),
         cmd: AgentCommand::InspectK8sNodeHealth(InspectK8sNodeHealthRequest { journal_lines: 10 }),
+        auth: None,
     })
     .unwrap()
     .encode()

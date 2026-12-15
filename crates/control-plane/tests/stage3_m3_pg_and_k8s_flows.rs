@@ -27,7 +27,7 @@ use control_plane::db::begin_workspace_tx;
 use control_plane::http::build_router;
 use control_plane::inventory::RuntimeKind;
 use control_plane::workloads::k8s::{collect_masked_env, mask_k8s_resource_secrets};
-use control_plane::workloads::k8s_client::{K8sClient, K8sEndpointPolicy};
+use control_plane::workloads::k8s_client::{K8sClient, K8sEndpointPolicy, TunnelRelayAuthMode};
 use control_plane::workloads::k8s_helm::{
     HelmReleaseCodec, decode_helm_release_secret, encode_helm_release_payload,
 };
@@ -174,6 +174,8 @@ fn spawn_k8s_proxy_loopback_agent(
             file_manager_enabled: false,
             sysops_enabled: false,
             health_summary: None,
+            agent_x25519_pubkey_hex: None,
+            discovered_capabilities: None,
         })
         .unwrap();
         let _ = write
@@ -636,7 +638,7 @@ async fn m3a_cluster_nat_relay_crud_constraints_and_gzip_bomb_protection() {
                 Arc::clone(&state_clone.tunnel_hub),
                 ws_a,
                 bomb_node,
-                false,
+                TunnelRelayAuthMode::Explicit,
             )
             .unwrap();
             let err = bomb_client

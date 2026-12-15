@@ -66,6 +66,7 @@ pub enum ClusterAuthMode {
     Kubeconfig,
     EksSts,
     InClusterSa,
+    HostLocalKubeconfig,
 }
 
 impl ClusterAuthMode {
@@ -74,6 +75,7 @@ impl ClusterAuthMode {
             Self::Kubeconfig => "kubeconfig",
             Self::EksSts => "eks_sts",
             Self::InClusterSa => "in_cluster_sa",
+            Self::HostLocalKubeconfig => "host_local_kubeconfig",
         }
     }
 }
@@ -86,8 +88,9 @@ impl FromStr for ClusterAuthMode {
             "kubeconfig" => Ok(Self::Kubeconfig),
             "eks_sts" => Ok(Self::EksSts),
             "in_cluster_sa" => Ok(Self::InClusterSa),
+            "host_local_kubeconfig" => Ok(Self::HostLocalKubeconfig),
             other => Err(DomainError::InvalidInput(format!(
-                "invalid cluster auth_mode '{other}'; expected kubeconfig, eks_sts, or in_cluster_sa"
+                "invalid cluster auth_mode '{other}'; expected kubeconfig, eks_sts, in_cluster_sa, or host_local_kubeconfig"
             ))),
         }
     }
@@ -165,10 +168,16 @@ pub(crate) fn prepare_create_cluster(
                     "relay_node_id is only allowed when connection_mode='agent_tunnel'",
                 ));
             }
-            if payload.auth_mode == ClusterAuthMode::InClusterSa {
+            if matches!(
+                payload.auth_mode,
+                ClusterAuthMode::InClusterSa | ClusterAuthMode::HostLocalKubeconfig
+            ) {
                 return Err(AppError::new(
                     ErrorCode::InvalidInput,
-                    "auth_mode='in_cluster_sa' is only valid when connection_mode='agent_tunnel'",
+                    format!(
+                        "auth_mode='{}' is only valid when connection_mode='agent_tunnel'",
+                        payload.auth_mode.as_str()
+                    ),
                 ));
             }
         }
@@ -301,6 +310,43 @@ pub(crate) fn prepare_create_cluster(
                 normalized_ep: Some(normalized_ep),
                 raw_creds,
                 auth_mode: ClusterAuthMode::InClusterSa,
+                eks_cluster_name: None,
+                aws_region: None,
+                eks_assume_role_arn: None,
+                eks_external_id: None,
+            })
+        }
+        ClusterAuthMode::HostLocalKubeconfig => {
+            if payload.kubeconfig.is_some()
+                || payload.bearer_token.is_some()
+                || payload.ca_cert_pem.is_some()
+                || payload.eks_cluster_name.is_some()
+                || payload.eks_assume_role_arn.is_some()
+                || payload.eks_external_id.is_some()
+            {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    "auth_mode='host_local_kubeconfig' must not supply kubeconfig, bearer_token, ca_cert_pem, or eks_* fields",
+                ));
+            }
+            let normalized_ep = match explicit_ep {
+                Some(ep) => {
+                    let valid = validate_api_endpoint_for_mode(
+                        &ep,
+                        policy,
+                        &k8s_cfg.allow_private_cidrs,
+                        6443,
+                        true,
+                    )?;
+                    let scheme = if valid.scheme_https { "https" } else { "http" };
+                    Some(format!("{scheme}://{}{}", valid.authority, valid.base_path))
+                }
+                None => None,
+            };
+            Ok(PreparedClusterSpec {
+                normalized_ep,
+                raw_creds: None,
+                auth_mode: ClusterAuthMode::HostLocalKubeconfig,
                 eks_cluster_name: None,
                 aws_region: None,
                 eks_assume_role_arn: None,
@@ -485,11 +531,14 @@ pub(crate) fn build_pooled_k8s_client(
 ) -> Result<K8sClient, AppError> {
     let eks_cfg = match params.auth_mode {
         ClusterAuthMode::Kubeconfig => None,
-        ClusterAuthMode::InClusterSa => {
+        ClusterAuthMode::InClusterSa | ClusterAuthMode::HostLocalKubeconfig => {
             if params.connection_mode != ClusterConnectionMode::AgentTunnel {
                 return Err(AppError::new(
                     ErrorCode::InvalidInput,
-                    "auth_mode='in_cluster_sa' requires connection_mode='agent_tunnel'",
+                    format!(
+                        "auth_mode='{}' requires connection_mode='agent_tunnel'",
+                        params.auth_mode.as_str()
+                    ),
                 ));
             }
             None
@@ -566,6 +615,17 @@ pub(crate) fn build_pooled_k8s_client(
                     "tunnel hub unavailable for agent_tunnel cluster",
                 )
             })?;
+            let relay_auth_mode = match params.auth_mode {
+                ClusterAuthMode::InClusterSa => {
+                    crate::workloads::k8s_client::TunnelRelayAuthMode::InClusterSa
+                }
+                ClusterAuthMode::HostLocalKubeconfig => {
+                    crate::workloads::k8s_client::TunnelRelayAuthMode::HostLocalKubeconfig
+                }
+                ClusterAuthMode::Kubeconfig | ClusterAuthMode::EksSts => {
+                    crate::workloads::k8s_client::TunnelRelayAuthMode::Explicit
+                }
+            };
             K8sClient::from_tunnel_relay_spec(
                 params.api_endpoint,
                 params.kubeconfig_bytes,
@@ -575,7 +635,7 @@ pub(crate) fn build_pooled_k8s_client(
                 Arc::clone(tunnel_hub),
                 params.workspace_id,
                 relay_node_id,
-                params.auth_mode == ClusterAuthMode::InClusterSa,
+                relay_auth_mode,
             )
         }
     }

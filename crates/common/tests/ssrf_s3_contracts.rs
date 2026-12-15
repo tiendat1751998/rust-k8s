@@ -412,6 +412,7 @@ fn run_restore_expected_sha256_manifest_roundtrips_tunnel_frame_and_omits_none()
     let req_with_sha = RpcRequest {
         id: Uuid::new_v4(),
         cmd: mk_cmd(Some(sha_hex.clone())),
+        auth: None,
     };
     let wire_bytes = TunnelFrame::encode_rpc_request(&req_with_sha)
         .unwrap()
@@ -432,6 +433,7 @@ fn run_restore_expected_sha256_manifest_roundtrips_tunnel_frame_and_omits_none()
     let req_none = RpcRequest {
         id: Uuid::new_v4(),
         cmd: mk_cmd(None),
+        auth: None,
     };
     let wire_none_frame = TunnelFrame::encode_rpc_request(&req_none).unwrap();
     let wire_none_json = String::from_utf8(wire_none_frame.payload.clone()).unwrap();

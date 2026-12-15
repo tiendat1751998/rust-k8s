@@ -225,6 +225,7 @@ async fn pg16_mtls_enroll_tunnel_renew_revoke_trusted_proxy_crl_and_shell_approv
                 agent_version: "0.2.0".into(), os_arch: "x86_64".into(), host_shell_enabled: true,
                 dropped_logs_total: 0, sent_at_ms: Some(1), docker_available: Some(false), swarm_active: Some(false),
                 script_runner_enabled: false, file_manager_enabled: false, sysops_enabled: false, health_summary: None,
+                agent_x25519_pubkey_hex: None, discovered_capabilities: None,
             }).unwrap().encode().unwrap();
             tunnel_ws.send(Message::Binary(Bytes::from(hb_wire))).await.unwrap();
             wait_agent_online(&state.tunnel_hub, ws, node_id).await;

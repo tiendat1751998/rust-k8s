@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod agent_lease;
 pub mod backup_contracts;
 pub mod compose_guard;
 mod compose_yaml_parser;
@@ -19,6 +20,7 @@ pub mod governance;
 pub mod host_diagnostics;
 pub mod host_files;
 pub mod host_files_ext;
+pub mod host_hardening;
 pub mod host_telemetry;
 pub mod iam;
 pub mod ids;
@@ -37,6 +39,16 @@ pub mod sysops;
 pub mod systemd_units;
 pub mod tunnel;
 
+pub use agent_lease::{
+    CapabilityLeaseClaims, LEASE_SIGNING_DOMAIN, MAX_NODE_LEASE_CAPABILITIES,
+    MAX_NODE_LEASE_TTL_MS, MAX_SEALED_SECRET_CIPHERTEXT_B64_LEN, MAX_SEALED_SECRET_PLAINTEXT_BYTES,
+    MAX_SEALED_SECRET_REF_LEN, MAX_SEALED_SECRETS_PER_RPC, MAX_SIGNED_CLOCK_SKEW_MS,
+    MAX_SIGNED_CMD_KIND_LEN, MAX_SIGNED_RPC_AUTH_TTL_MS, NodeDiscoveredCapabilities,
+    NodeLeaseCapability, NodeLeaseMode, RPC_SIGNING_DOMAIN, RpcAuthClaims, SealedSecretEnvelope,
+    SignedCapabilityLeaseWire, SignedRpcAuth, VAULT_SEAL_DOMAIN, compute_rpc_cmd_digest,
+    seal_secret_for_agent, sign_capability_lease, sign_rpc_auth, unseal_secret_for_agent,
+    validate_x25519_pubkey_hex, verify_capability_lease, verify_rpc_auth,
+};
 pub use backup_contracts::{
     BackupDriver, BackupDriverOptions, BackupJobPhase, BackupProgressFrame,
     DEFAULT_BACKUP_TIMEOUT_SECS, MAX_BACKUP_BWLIMIT_KBPS, MAX_BACKUP_TIMEOUT_SECS,
@@ -77,6 +89,10 @@ pub use docker_stacks::{
     MAX_CONTAINER_STOP_TIMEOUT_SECS, MAX_STACK_NETWORKS, MAX_STACK_REPLICAS, MAX_STACK_SERVICES,
     MAX_STACK_VOLUMES, is_reserved_network_name, is_valid_docker_name, validate_network_driver,
     validate_safe_bind_source, validate_volume_driver,
+};
+pub use host_hardening::{
+    HardeningStepOutcome, HostSecurityHardeningReport, HostSecurityHardeningRequest,
+    MAX_HARDENING_PRESERVED_PORTS, MAX_HARDENING_STEPS,
 };
 pub use host_telemetry::{
     ContainerLiveStatsDto, DEFAULT_HOST_TELEMETRY_PROCESS_LIMIT, HostDeepTelemetrySnapshot,
@@ -271,6 +287,7 @@ pub use ids::{
 pub use k8s_relay::{
     K8sApiProxyRequest, K8sApiProxyResponse, MAX_K8S_PROXY_PATH_AND_QUERY_BYTES,
     MAX_K8S_PROXY_REQUEST_BODY_BYTES, MAX_K8S_PROXY_RESPONSE_BODY_BYTES,
+    is_local_https_k8s_endpoint,
 };
 pub use k8s_rescue::{
     DEFAULT_K8S_RESCUE_JOURNAL_LINES, InspectK8sNodeHealthRequest, K8sCertHealthStatus,
@@ -281,7 +298,7 @@ pub use k8s_rescue::{
     MAX_K8S_RESCUE_OUTPUT_BYTES, MAX_K8S_RESCUE_PKI_CERTS, MAX_K8S_RESCUE_PORTS,
     MAX_K8S_RESCUE_SERVICES, MAX_K8S_RESCUE_STATIC_PODS, MAX_K8S_RESCUE_SWAP_ENTRIES,
     MAX_K8S_RESCUE_TAIL_BYTES, MAX_K8S_RESCUE_TOTAL_TAIL_BYTES, RemediateK8sNodeRequest,
-    is_permanently_denied_systemd_unit,
+    StaticPodDiagnostic, is_permanently_denied_systemd_unit,
 };
 pub use log_archive::{
     LogArchiveCodec, LogArchiveManifestFrame, LogSourceInfoDto, MAX_ARCHIVE_INFLATE_BYTES,

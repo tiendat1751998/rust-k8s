@@ -150,6 +150,9 @@ const APPROVAL_ACTION_LABELS: Record<string, string> = {
   'swarm.node.availability': 'Swarm Node Availability',
   'automation.script_schedule.mutate': 'Mutate Script Schedule',
   'backup_policy.etcd_mutate': 'Mutate Etcd Backup Policy',
+  'host.capability_lease.grant': 'Grant Node Capability Lease',
+  'host.k8s_rescue.etcd_recover': 'Recover Corrupt Etcd Data Dir',
+  'host.security_hardening.apply': 'Apply Host Security Hardening',
 };
 
 export function formatApprovalActionLabel(actionKind: string | null | undefined): string {
@@ -674,5 +677,151 @@ export function buildBackupPolicyEtcdUpsertApprovalPayload(
     dest_kind: input.dest_kind,
     dest_uri: destUri,
     cron_expr: cronExpr,
+  };
+}
+
+// =============================================================================
+// Stage 10 Canonical 4-Eyes Approval Payload Builders (v18..v20)
+// Byte-for-byte parity with crates/control-plane/src/approvals/stage10_payloads.rs
+// =============================================================================
+
+export const ACTION_HOST_CAPABILITY_LEASE_GRANT = 'host.capability_lease.grant';
+export const ACTION_HOST_K8S_ETCD_RECOVER = 'host.k8s_rescue.etcd_recover';
+export const ACTION_HOST_SECURITY_HARDENING = 'host.security_hardening.apply';
+
+export const MAX_NODE_LEASE_CAPABILITIES = 16;
+export const MAX_NODE_LEASE_REASON_LEN = 512;
+
+export const NODE_LEASE_CAPABILITY = {
+  K8S_CONTROL_PLANE_RESCUE: 'k8s_control_plane_rescue',
+  K8S_LOCAL_RELAY: 'k8s_local_relay',
+  SYSCTL_WRITE: 'sysctl_write',
+  ETCD_SNAPSHOT: 'etcd_snapshot',
+  SYSTEMD_MUTATE: 'systemd_mutate',
+  CERTBOT_ISSUE: 'certbot_issue',
+  DB_MUTATIONS: 'db_mutations',
+  HOST_PTY: 'host_pty',
+  SCRIPT_RUNNER: 'script_runner',
+  HOST_FILES_MUTATE: 'host_files_mutate',
+  FIREWALL_AND_HARDENING: 'firewall_and_hardening',
+  ROOT_CONTAINER_EXEC: 'root_container_exec',
+} as const;
+
+export type NodeLeaseCapability =
+  (typeof NODE_LEASE_CAPABILITY)[keyof typeof NODE_LEASE_CAPABILITY];
+
+export const NODE_LEASE_MODE = {
+  JIT: 'jit',
+  WORKSPACE_MANAGED: 'workspace_managed',
+} as const;
+
+export type NodeLeaseMode = (typeof NODE_LEASE_MODE)[keyof typeof NODE_LEASE_MODE];
+
+export const K8S_ETCD_REPAIR_ACTION_KIND = 'repair_etcd_data_dir' as const;
+
+const NODE_LEASE_CAPABILITY_SET: ReadonlySet<string> = new Set(
+  Object.values(NODE_LEASE_CAPABILITY),
+);
+const NODE_LEASE_MODE_SET: ReadonlySet<string> = new Set(Object.values(NODE_LEASE_MODE));
+
+export interface NodeCapabilityLeaseGrantApprovalInput {
+  node_id: string;
+  capabilities: readonly NodeLeaseCapability[];
+  lease_mode: NodeLeaseMode;
+  ttl_secs: number;
+  reason?: string | null;
+}
+
+export interface K8sEtcdRecoverApprovalInput {
+  node_id: string;
+  allow_clean_rebootstrap_on_unrecoverable: boolean;
+}
+
+export interface HostSecurityHardeningApprovalInput {
+  node_id: string;
+  dry_run: boolean;
+  close_docker_tcp_2375: boolean;
+  restrict_redis_6379_to_local_and_lan: boolean;
+  ensure_lan_safe_host_firewall: boolean;
+}
+
+/**
+ * Canonical `host.capability_lease.grant` 4-Eyes payload (`v18_node_capability_lease_grant`).
+ * Deduplicates and sorts `capabilities` ascending by UTF-8 `snake_case` identifier without mutating caller input.
+ */
+export function buildNodeCapabilityLeaseGrantApprovalPayload(
+  input: NodeCapabilityLeaseGrantApprovalInput,
+): Record<string, unknown> {
+  const nodeId = normalizeRequiredUuid(input.node_id, 'node_id');
+  if (!Array.isArray(input.capabilities) || input.capabilities.length === 0) {
+    throw new Error(`capabilities must contain 1..=${MAX_NODE_LEASE_CAPABILITIES} items`);
+  }
+  const deduped = new Set<string>();
+  for (const cap of input.capabilities) {
+    if (!NODE_LEASE_CAPABILITY_SET.has(cap)) {
+      throw new Error(`Invalid node lease capability '${String(cap)}'`);
+    }
+    deduped.add(cap);
+  }
+  if (deduped.size === 0 || deduped.size > MAX_NODE_LEASE_CAPABILITIES) {
+    throw new Error(`capabilities must contain 1..=${MAX_NODE_LEASE_CAPABILITIES} unique items`);
+  }
+  if (!NODE_LEASE_MODE_SET.has(input.lease_mode)) {
+    throw new Error(`Invalid node lease mode '${String(input.lease_mode)}'`);
+  }
+  if (!Number.isInteger(input.ttl_secs) || input.ttl_secs < 1) {
+    throw new Error('ttl_secs must be a positive integer');
+  }
+  const reason = (input.reason ?? '').trim();
+  if (reason.length > MAX_NODE_LEASE_REASON_LEN) {
+    throw new Error(`reason must be <= ${MAX_NODE_LEASE_REASON_LEN} characters`);
+  }
+
+  return {
+    node_id: nodeId,
+    capabilities: Array.from(deduped).sort(compareUtf8Lex),
+    lease_mode: input.lease_mode,
+    ttl_secs: input.ttl_secs,
+    reason,
+  };
+}
+
+/**
+ * Canonical `host.k8s_rescue.etcd_recover` 4-Eyes payload (`v19_k8s_etcd_corrupt_recovery`).
+ */
+export function buildK8sEtcdRecoverApprovalPayload(
+  input: K8sEtcdRecoverApprovalInput,
+): Record<string, unknown> {
+  const nodeId = normalizeRequiredUuid(input.node_id, 'node_id');
+  return {
+    node_id: nodeId,
+    action: {
+      kind: K8S_ETCD_REPAIR_ACTION_KIND,
+      allow_clean_rebootstrap_on_unrecoverable: Boolean(
+        input.allow_clean_rebootstrap_on_unrecoverable,
+      ),
+    },
+  };
+}
+
+/**
+ * Canonical `host.security_hardening.apply` 4-Eyes payload (`v20_host_security_hardening_apply`).
+ */
+export function buildHostSecurityHardeningApprovalPayload(
+  input: HostSecurityHardeningApprovalInput,
+): Record<string, unknown> {
+  const nodeId = normalizeRequiredUuid(input.node_id, 'node_id');
+  const closeDocker = Boolean(input.close_docker_tcp_2375);
+  const restrictRedis = Boolean(input.restrict_redis_6379_to_local_and_lan);
+  const ensureFirewall = Boolean(input.ensure_lan_safe_host_firewall);
+  if (!closeDocker && !restrictRedis && !ensureFirewall) {
+    throw new Error('At least one host security hardening action must be enabled');
+  }
+  return {
+    node_id: nodeId,
+    dry_run: Boolean(input.dry_run),
+    close_docker_tcp_2375: closeDocker,
+    restrict_redis_6379_to_local_and_lan: restrictRedis,
+    ensure_lan_safe_host_firewall: ensureFirewall,
   };
 }

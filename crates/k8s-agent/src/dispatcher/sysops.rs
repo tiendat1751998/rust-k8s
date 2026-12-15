@@ -3,7 +3,7 @@
 #[cfg(any(test, feature = "test-support"))]
 use std::path::PathBuf;
 
-use common::{AgentCommand, TunnelFrame};
+use common::{AgentCommand, AgentResponse, ErrorCode, TunnelFrame};
 use tokio::sync::mpsc;
 
 use crate::baseline;
@@ -254,6 +254,11 @@ impl AgentDispatcher {
             AgentCommand::InspectSysctl(req) => self.diagnostics.inspect_sysctl(req).await,
             AgentCommand::ApplySysctlDropIn(req) => self.diagnostics.apply_sysctl_dropin(req).await,
             AgentCommand::AuditHostSshAndUsers => self.diagnostics.audit_ssh_and_users().await,
+            AgentCommand::ApplyHostSecurityHardening(_) => AgentResponse::Error {
+                code: ErrorCode::InvalidInput,
+                message: "host security hardening is not yet enabled on this agent build"
+                    .to_owned(),
+            },
             other => return DispatchOutcome::unhandled(other),
         };
         DispatchOutcome::handled(resp)

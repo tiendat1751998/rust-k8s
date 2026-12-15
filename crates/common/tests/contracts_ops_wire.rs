@@ -67,6 +67,7 @@ fn host_baseline_snapshot_canonical_sha256_excludes_captured_at_and_bounds_maps(
         cmd: AgentCommand::CaptureHostBaseline(CaptureHostBaselineRequest {
             include_docker: true,
         }),
+        auth: None,
     };
     let encoded = TunnelFrame::encode_rpc_request(&cmd_req).unwrap();
     let decoded = TunnelFrame::decode(&encoded.encode().unwrap())
@@ -143,6 +144,7 @@ fn rotate_agent_token_command_redacts_debug_and_normal_json_and_roundtrips_wire_
     let rpc = RpcRequest {
         id: Uuid::new_v4(),
         cmd,
+        auth: None,
     };
     let wire_frame = TunnelFrame::encode_rpc_request(&rpc).unwrap();
     let wire_bytes = wire_frame.encode().unwrap();
@@ -245,6 +247,7 @@ fn pg_ha_wire_contracts_validate_secret_ref_pg_data_dir_wait_secs_and_roundtrip(
     let rpc = RpcRequest {
         id: Uuid::new_v4(),
         cmd: inspect,
+        auth: None,
     };
     let wire = TunnelFrame::encode_rpc_request(&rpc)
         .unwrap()
@@ -289,6 +292,7 @@ fn pg_ha_wire_contracts_validate_secret_ref_pg_data_dir_wait_secs_and_roundtrip(
     let promote_wire = TunnelFrame::encode_rpc_request(&RpcRequest {
         id: Uuid::new_v4(),
         cmd: AgentCommand::PromotePgStandby(valid_promote),
+        auth: None,
     })
     .unwrap()
     .encode()
@@ -527,6 +531,7 @@ fn k8s_rescue_contracts_validate_bounds_four_eyes_denylist_and_roundtrip_wire_fr
     let inspect_rpc = RpcRequest {
         id: Uuid::new_v4(),
         cmd: AgentCommand::InspectK8sNodeHealth(InspectK8sNodeHealthRequest { journal_lines: 25 }),
+        auth: None,
     };
     let inspect_wire = TunnelFrame::encode_rpc_request(&inspect_rpc)
         .unwrap()
@@ -546,6 +551,7 @@ fn k8s_rescue_contracts_validate_bounds_four_eyes_denylist_and_roundtrip_wire_fr
         cmd: AgentCommand::RemediateK8sNode(RemediateK8sNodeRequest {
             action: K8sRemediationAction::RenewKubeadmCerts { dry_run: true },
         }),
+        auth: None,
     };
     let rem_wire = TunnelFrame::encode_rpc_request(&remediate_rpc)
         .unwrap()
@@ -622,6 +628,8 @@ fn k8s_rescue_contracts_validate_bounds_four_eyes_denylist_and_roundtrip_wire_fr
             detail: Some(syn_bearer),
             suggested_action: Some(K8sRemediationAction::RestartKubelet),
         }],
+        static_pod_diagnostics: Vec::new(),
+        etcd_corruption_detail: None,
     };
     snap.redact_in_place();
     assert!(
@@ -808,6 +816,7 @@ fn stage5_m1_wire_contracts_roundtrip_and_preserve_legacy_heartbeat() {
         let req = RpcRequest {
             id: Uuid::new_v4(),
             cmd,
+            auth: None,
         };
         let wire = TunnelFrame::encode_rpc_request(&req)
             .unwrap()
@@ -1031,6 +1040,7 @@ fn stage5_m2_sysops_wire_contracts_roundtrip_and_enforce_validators() {
         let req = RpcRequest {
             id: Uuid::new_v4(),
             cmd,
+            auth: None,
         };
         let wire = TunnelFrame::encode_rpc_request(&req)
             .unwrap()

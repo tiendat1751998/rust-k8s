@@ -303,6 +303,7 @@ mod tests {
         let frame = TunnelFrame::encode_rpc_request(&RpcRequest {
             id: Uuid::new_v4(),
             cmd,
+            auth: None,
         })
         .unwrap();
         let decoded = frame.decode_rpc_request().unwrap();
@@ -337,6 +338,7 @@ mod tests {
         let rb_frame = TunnelFrame::encode_rpc_request(&RpcRequest {
             id: Uuid::new_v4(),
             cmd: rb_cmd,
+            auth: None,
         })
         .unwrap();
         match rb_frame.decode_rpc_request().unwrap().cmd {
@@ -363,6 +365,7 @@ mod tests {
         let fm_frame = TunnelFrame::encode_rpc_request(&RpcRequest {
             id: Uuid::new_v4(),
             cmd: fm_cmd,
+            auth: None,
         })
         .unwrap();
         match fm_frame.decode_rpc_request().unwrap().cmd {

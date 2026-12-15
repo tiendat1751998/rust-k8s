@@ -203,7 +203,11 @@ impl TunnelHub {
         let started = Instant::now();
 
         let rpc_id = Uuid::new_v4();
-        let frame = TunnelFrame::encode_rpc_request(&RpcRequest { id: rpc_id, cmd })?;
+        let frame = TunnelFrame::encode_rpc_request(&RpcRequest {
+            id: rpc_id,
+            cmd,
+            auth: None,
+        })?;
         let (tx_resp, rx_resp) = oneshot::channel();
         insert_pending_rpc(session, rpc_id, tx_resp)?;
 
@@ -298,7 +302,11 @@ impl TunnelHub {
         }
 
         let rpc_id = Uuid::new_v4();
-        let mut frame = match TunnelFrame::encode_rpc_request(&RpcRequest { id: rpc_id, cmd }) {
+        let mut frame = match TunnelFrame::encode_rpc_request(&RpcRequest {
+            id: rpc_id,
+            cmd,
+            auth: None,
+        }) {
             Ok(f) => f,
             Err(err) => {
                 remove_active_stream(session, stream_id);

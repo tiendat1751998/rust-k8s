@@ -1,23 +1,32 @@
 import { describe, expect, it } from 'vitest';
 import {
   ACTION_BACKUP_ETCD_POLICY_MUTATE,
+  ACTION_HOST_CAPABILITY_LEASE_GRANT,
+  ACTION_HOST_K8S_ETCD_RECOVER,
+  ACTION_HOST_SECURITY_HARDENING,
   ACTION_HOST_SYSCTL_WRITE,
   ACTION_SCRIPT_SCHEDULE_MUTATE,
   ACTION_SWARM_NODE_AVAILABILITY,
   buildBackupPolicyEtcdUpsertApprovalPayload,
+  buildHostSecurityHardeningApprovalPayload,
   buildHostSysctlApplyApprovalPayload,
+  buildK8sEtcdRecoverApprovalPayload,
   buildK8sSecretCreateApprovalPayload,
+  buildNodeCapabilityLeaseGrantApprovalPayload,
   buildScriptScheduleMutateApprovalPayload,
   buildSwarmNodeAvailabilityApprovalPayload,
   canonicalJsonStringify,
   computeCanonicalSha256Hex,
   computeK8sSecretCreateEntriesSha256,
   formatApprovalActionLabel,
+  K8S_ETCD_REPAIR_ACTION_KIND,
   K8S_SECRET_CREATE_ENCODING,
   K8S_SECRET_CREATE_MODE,
   MAX_K8S_SECRET_CREATE_DATA_BYTES,
   MAX_SCRIPT_SCHEDULE_TARGET_NODES,
   MAX_SYSCTL_MUTATION_ENTRIES,
+  NODE_LEASE_CAPABILITY,
+  NODE_LEASE_MODE,
   STAGE9_BACKUP_DEST_KIND,
   STAGE9_BACKUP_DRIVER,
   SWARM_NODE_AVAILABILITY,
@@ -649,6 +658,79 @@ async function buildSelfContainedGoldenVectors(): Promise<GoldenVectorsFile> {
         x25519_public_key: SYNTHETIC_X25519_PUB_HEX,
       },
     }),
+    await makeVector({
+      id: 'v18_node_capability_lease_grant',
+      stage: 'stage10',
+      action_kind: ACTION_HOST_CAPABILITY_LEASE_GRANT,
+      target_id: NODE_ID,
+      rust_handler_ref:
+        'crates/control-plane/src/approvals/stage10_payloads.rs::build_node_capability_lease_grant_approval_payload',
+      ts_builder_fn: 'api/approvals.ts#buildNodeCapabilityLeaseGrantApprovalPayload',
+      builder_inputs: {
+        node_id: NODE_ID,
+        capabilities: [
+          NODE_LEASE_CAPABILITY.FIREWALL_AND_HARDENING,
+          NODE_LEASE_CAPABILITY.K8S_CONTROL_PLANE_RESCUE,
+          NODE_LEASE_CAPABILITY.FIREWALL_AND_HARDENING,
+        ],
+        lease_mode: NODE_LEASE_MODE.JIT,
+        ttl_secs: 900,
+        reason: 'Zero-SSH rescue & hardening window',
+      },
+      expected_payload: {
+        capabilities: [
+          NODE_LEASE_CAPABILITY.FIREWALL_AND_HARDENING,
+          NODE_LEASE_CAPABILITY.K8S_CONTROL_PLANE_RESCUE,
+        ],
+        lease_mode: NODE_LEASE_MODE.JIT,
+        node_id: NODE_ID,
+        reason: 'Zero-SSH rescue & hardening window',
+        ttl_secs: 900,
+      },
+    }),
+    await makeVector({
+      id: 'v19_k8s_etcd_corrupt_recovery',
+      stage: 'stage10',
+      action_kind: ACTION_HOST_K8S_ETCD_RECOVER,
+      target_id: NODE_ID,
+      rust_handler_ref:
+        'crates/control-plane/src/approvals/stage10_payloads.rs::build_k8s_etcd_recover_approval_payload',
+      ts_builder_fn: 'api/approvals.ts#buildK8sEtcdRecoverApprovalPayload',
+      builder_inputs: {
+        node_id: NODE_ID,
+        allow_clean_rebootstrap_on_unrecoverable: true,
+      },
+      expected_payload: {
+        action: {
+          allow_clean_rebootstrap_on_unrecoverable: true,
+          kind: K8S_ETCD_REPAIR_ACTION_KIND,
+        },
+        node_id: NODE_ID,
+      },
+    }),
+    await makeVector({
+      id: 'v20_host_security_hardening_apply',
+      stage: 'stage10',
+      action_kind: ACTION_HOST_SECURITY_HARDENING,
+      target_id: NODE_ID,
+      rust_handler_ref:
+        'crates/control-plane/src/approvals/stage10_payloads.rs::build_host_security_hardening_approval_payload',
+      ts_builder_fn: 'api/approvals.ts#buildHostSecurityHardeningApprovalPayload',
+      builder_inputs: {
+        node_id: NODE_ID,
+        dry_run: false,
+        close_docker_tcp_2375: true,
+        restrict_redis_6379_to_local_and_lan: true,
+        ensure_lan_safe_host_firewall: true,
+      },
+      expected_payload: {
+        close_docker_tcp_2375: true,
+        dry_run: false,
+        ensure_lan_safe_host_firewall: true,
+        node_id: NODE_ID,
+        restrict_redis_6379_to_local_and_lan: true,
+      },
+    }),
   ];
 
   return {
@@ -663,11 +745,11 @@ async function buildSelfContainedGoldenVectors(): Promise<GoldenVectorsFile> {
   };
 }
 
-describe('Stage 7/8/9 — Canonical 4-Eyes / Step-Up Wire Golden Vector Runner (v01..v17)', () => {
-  it('Class 1: Evaluates all 17 canonical builders (v01..v17) with exact payload, compact UTF-8 canonical JSON, and 64-hex SHA-256 parity', async () => {
+describe('Stage 7/8/9/10 — Canonical 4-Eyes / Step-Up Wire Golden Vector Runner (v01..v20)', () => {
+  it('Class 1: Evaluates all 20 canonical builders (v01..v20) with exact payload, compact UTF-8 canonical JSON, and 64-hex SHA-256 parity', async () => {
     const file = await buildSelfContainedGoldenVectors();
     expect(file.schema_version).toBe(1);
-    expect(file.vectors).toHaveLength(17);
+    expect(file.vectors).toHaveLength(20);
     expect(file.vectors.map((v) => v.id)).toEqual([...STAGE7_GOLDEN_VECTOR_IDS]);
 
     for (const vector of file.vectors) {
@@ -710,6 +792,15 @@ describe('Stage 7/8/9 — Canonical 4-Eyes / Step-Up Wire Golden Vector Runner (
     );
     expect(byId.get('v17_backup_policy_etcd_upsert')?.expected_sha256_hex).toBe(
       'f9e3bac59470497e67187fe08258185db4edc67500bcc3d65c82580f94c5ec64',
+    );
+    expect(byId.get('v18_node_capability_lease_grant')?.expected_sha256_hex).toBe(
+      'f37c6effb3c1dbcaca3105255261b5d53bcee696383b371f2d47e095faa326b5',
+    );
+    expect(byId.get('v19_k8s_etcd_corrupt_recovery')?.expected_sha256_hex).toBe(
+      'c68ca7d84a422a7055d013676dd7e803528894c9509b7c4488373b4bc5070a36',
+    );
+    expect(byId.get('v20_host_security_hardening_apply')?.expected_sha256_hex).toBe(
+      'd70a197a1fbd4113a148384b691bf282f8b5ed8d4556531b36f2a06317766d89',
     );
   });
 
@@ -1166,12 +1257,92 @@ describe('Stage 7/8/9 — Canonical 4-Eyes / Step-Up Wire Golden Vector Runner (
       'Mutate Etcd Backup Policy',
     );
   });
+
+  it('Class 2 & 3 (v18..v20): Stage 10 builders enforce canonical sorting, tamper sensitivity, fail-closed bounds, and action labels', async () => {
+    const rawCaps = [
+      NODE_LEASE_CAPABILITY.K8S_CONTROL_PLANE_RESCUE,
+      NODE_LEASE_CAPABILITY.FIREWALL_AND_HARDENING,
+      NODE_LEASE_CAPABILITY.FIREWALL_AND_HARDENING,
+    ];
+    const leasePayload = buildNodeCapabilityLeaseGrantApprovalPayload({
+      node_id: ` ${NODE_ID.toUpperCase()} `,
+      capabilities: rawCaps,
+      lease_mode: NODE_LEASE_MODE.JIT,
+      ttl_secs: 900,
+      reason: '  Zero-SSH rescue & hardening window  ',
+    });
+    expect(rawCaps).toHaveLength(3);
+    expect(await computeCanonicalSha256Hex(leasePayload)).toBe(
+      'f37c6effb3c1dbcaca3105255261b5d53bcee696383b371f2d47e095faa326b5',
+    );
+    expect(() =>
+      buildNodeCapabilityLeaseGrantApprovalPayload({
+        node_id: NODE_ID,
+        capabilities: [],
+        lease_mode: NODE_LEASE_MODE.JIT,
+        ttl_secs: 900,
+      }),
+    ).toThrow(/1\.\.=16/);
+    expect(() =>
+      buildNodeCapabilityLeaseGrantApprovalPayload({
+        node_id: NODE_ID,
+        capabilities: ['invalid_cap' as unknown as (typeof NODE_LEASE_CAPABILITY)['HOST_PTY']],
+        lease_mode: NODE_LEASE_MODE.JIT,
+        ttl_secs: 900,
+      }),
+    ).toThrow(/Invalid node lease capability/);
+
+    const etcdPayload = buildK8sEtcdRecoverApprovalPayload({
+      node_id: NODE_ID,
+      allow_clean_rebootstrap_on_unrecoverable: true,
+    });
+    const etcdSafe = buildK8sEtcdRecoverApprovalPayload({
+      node_id: NODE_ID,
+      allow_clean_rebootstrap_on_unrecoverable: false,
+    });
+    expect(await computeCanonicalSha256Hex(etcdPayload)).toBe(
+      'c68ca7d84a422a7055d013676dd7e803528894c9509b7c4488373b4bc5070a36',
+    );
+    expect(await computeCanonicalSha256Hex(etcdSafe)).not.toBe(
+      'c68ca7d84a422a7055d013676dd7e803528894c9509b7c4488373b4bc5070a36',
+    );
+
+    const hardPayload = buildHostSecurityHardeningApprovalPayload({
+      node_id: NODE_ID,
+      dry_run: false,
+      close_docker_tcp_2375: true,
+      restrict_redis_6379_to_local_and_lan: true,
+      ensure_lan_safe_host_firewall: true,
+    });
+    expect(await computeCanonicalSha256Hex(hardPayload)).toBe(
+      'd70a197a1fbd4113a148384b691bf282f8b5ed8d4556531b36f2a06317766d89',
+    );
+    expect(() =>
+      buildHostSecurityHardeningApprovalPayload({
+        node_id: NODE_ID,
+        dry_run: true,
+        close_docker_tcp_2375: false,
+        restrict_redis_6379_to_local_and_lan: false,
+        ensure_lan_safe_host_firewall: false,
+      }),
+    ).toThrow(/At least one host security hardening action/);
+
+    expect(formatApprovalActionLabel(ACTION_HOST_CAPABILITY_LEASE_GRANT)).toBe(
+      'Grant Node Capability Lease',
+    );
+    expect(formatApprovalActionLabel(ACTION_HOST_K8S_ETCD_RECOVER)).toBe(
+      'Recover Corrupt Etcd Data Dir',
+    );
+    expect(formatApprovalActionLabel(ACTION_HOST_SECURITY_HARDENING)).toBe(
+      'Apply Host Security Hardening',
+    );
+  });
 });
 
 const sharedGoldenFixture = rawGoldenFixture as unknown as GoldenVectorsFile;
 
-describe('Stage 7/8/9 — Shared Rust-Generated Golden Fixture Parity (v01..v17)', () => {
-  it('Class 1: Shared fixture has schema_version === 1 and all 17 canonical vector IDs (v01..v17) with zero silent skips', async () => {
+describe('Stage 7/8/9/10 — Shared Rust-Generated Golden Fixture Parity (v01..v20)', () => {
+  it('Class 1: Shared fixture has schema_version === 1 and all 20 canonical vector IDs (v01..v20) with zero silent skips', async () => {
     const selfContained = await buildSelfContainedGoldenVectors();
     const selfContainedById = new Map(selfContained.vectors.map((v) => [v.id, v]));
 
@@ -1188,20 +1359,20 @@ describe('Stage 7/8/9 — Shared Rust-Generated Golden Fixture Parity (v01..v17)
     for (const v of sharedGoldenFixture.vectors) {
       const registered = selfContainedById.get(v.id);
       expect(registered, `missing self-contained golden registration for ${v.id}`).toBeDefined();
-      if (v.stage === 'stage8' || v.stage === 'stage9') {
+      if (v.stage === 'stage8' || v.stage === 'stage9' || v.stage === 'stage10') {
         expect(v.expected_canonical_json).toBe(registered!.expected_canonical_json);
         expect(v.expected_sha256_hex).toBe(registered!.expected_sha256_hex);
       }
     }
   });
 
-  it('Class 3: Concurrent parallel evaluation across all 17 shared golden vectors is 100% deterministic and free of shared-state races', async () => {
+  it('Class 3: Concurrent parallel evaluation across all 20 shared golden vectors is 100% deterministic and free of shared-state races', async () => {
     const [run1, run2] = await Promise.all([
       Promise.all(sharedGoldenFixture.vectors.map((v) => evaluateGoldenVector(v))),
       Promise.all(sharedGoldenFixture.vectors.map((v) => evaluateGoldenVector(v))),
     ]);
-    expect(run1).toHaveLength(17);
-    expect(run2).toHaveLength(17);
+    expect(run1).toHaveLength(20);
+    expect(run2).toHaveLength(20);
     for (let i = 0; i < sharedGoldenFixture.vectors.length; i += 1) {
       const expected = sharedGoldenFixture.vectors[i];
       expect(run1[i].sha256_hex).toBe(expected.expected_sha256_hex);

@@ -54,6 +54,7 @@ pub struct K8sApiProxyRequest {
     pub accept: Option<String>,
     #[serde(default)]
     pub body_b64: Option<String>,
+    #[serde(default)]
     pub api_server_url: String,
     #[serde(default)]
     pub ca_pem: Option<String>,
@@ -65,6 +66,8 @@ pub struct K8sApiProxyRequest {
     pub client_key_pem: Option<Zeroizing<String>>,
     #[serde(default)]
     pub use_in_cluster_sa: bool,
+    #[serde(default)]
+    pub use_host_local_kubeconfig: bool,
 }
 
 impl fmt::Debug for K8sApiProxyRequest {
@@ -87,6 +90,7 @@ impl fmt::Debug for K8sApiProxyRequest {
                 &self.client_key_pem.as_ref().map(|_| "[REDACTED]"),
             )
             .field("use_in_cluster_sa", &self.use_in_cluster_sa)
+            .field("use_host_local_kubeconfig", &self.use_host_local_kubeconfig)
             .finish()
     }
 }
@@ -115,7 +119,22 @@ impl K8sApiProxyRequest {
             validate_std_base64_max_bytes("body_b64", b64, MAX_K8S_PROXY_REQUEST_BODY_BYTES)?;
         }
 
-        validate_k8s_proxy_target_url(&self.api_server_url).map_err(DomainError::from)?;
+        if self.use_in_cluster_sa && self.use_host_local_kubeconfig {
+            return Err(DomainError::InvalidInput(
+                "use_in_cluster_sa and use_host_local_kubeconfig are mutually exclusive".to_owned(),
+            ));
+        }
+
+        if self.use_host_local_kubeconfig {
+            if !self.api_server_url.is_empty() {
+                return Err(DomainError::InvalidInput(
+                    "use_host_local_kubeconfig requires empty api_server_url (endpoint is derived strictly from local kubeconfig)"
+                        .to_owned(),
+                ));
+            }
+        } else {
+            validate_k8s_proxy_target_url(&self.api_server_url).map_err(DomainError::from)?;
+        }
 
         if let Some(ca) = self.ca_pem.as_deref()
             && (ca.trim().is_empty() || ca.len() > MAX_K8S_PROXY_PEM_BYTES)
@@ -159,6 +178,17 @@ impl K8sApiProxyRequest {
         {
             return Err(DomainError::InvalidInput(
                 "use_in_cluster_sa cannot be combined with explicit bearer_token or client cert"
+                    .to_owned(),
+            ));
+        }
+        if self.use_host_local_kubeconfig
+            && (self.ca_pem.is_some()
+                || self.bearer_token.is_some()
+                || self.client_cert_pem.is_some()
+                || self.client_key_pem.is_some())
+        {
+            return Err(DomainError::InvalidInput(
+                "use_host_local_kubeconfig cannot be combined with explicit CA, bearer_token, or client cert"
                     .to_owned(),
             ));
         }
@@ -273,4 +303,44 @@ fn validate_std_base64_max_bytes(
         )));
     }
     Ok(decoded_len)
+}
+
+/// Strictly validates that a kubeconfig server endpoint is a bare local HTTPS loopback Kubernetes API URI
+/// with zero userinfo (`@`), query string, fragment, control chars, or non-root path.
+pub fn is_local_https_k8s_endpoint(raw: &str) -> bool {
+    if raw.is_empty() || raw.len() > 2048 || raw != raw.trim() || raw.chars().any(char::is_control)
+    {
+        return false;
+    }
+    let Some(after_scheme) = raw.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return false;
+    };
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !matches!(parsed.path(), "" | "/")
+    {
+        return false;
+    }
+    let Some(port) = parsed.port_or_known_default() else {
+        return false;
+    };
+    if !matches!(port, 443 | 6443 | 8443 | 10443) {
+        return false;
+    }
+    match parsed.host() {
+        Some(url::Host::Ipv4(v4)) => v4.is_loopback(),
+        Some(url::Host::Ipv6(v6)) => v6.is_loopback(),
+        Some(url::Host::Domain(d)) => d.trim_end_matches('.').eq_ignore_ascii_case("localhost"),
+        None => false,
+    }
 }

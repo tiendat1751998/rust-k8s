@@ -490,6 +490,7 @@ fn sec_p0_3_proxy_env_denylist_and_privileged_port_guard() {
     let frame = TunnelFrame::encode_rpc_request(&RpcRequest {
         id: Uuid::new_v4(),
         cmd: AgentCommand::GitDeployBuild(Box::new(priv_allowed)),
+        auth: None,
     })
     .unwrap();
     match frame.decode_rpc_request().unwrap().cmd {
@@ -595,6 +596,7 @@ volumes:
     let f1 = TunnelFrame::encode_rpc_request(&RpcRequest {
         id: Uuid::new_v4(),
         cmd: create_cmd,
+        auth: None,
     })
     .unwrap();
     assert!(matches!(
@@ -620,6 +622,7 @@ volumes:
     let f2 = TunnelFrame::encode_rpc_request(&RpcRequest {
         id: Uuid::new_v4(),
         cmd: recreate_cmd,
+        auth: None,
     })
     .unwrap();
     assert!(matches!(
@@ -643,6 +646,7 @@ volumes:
     let f3 = TunnelFrame::encode_rpc_request(&RpcRequest {
         id: Uuid::new_v4(),
         cmd: compose_cmd,
+        auth: None,
     })
     .unwrap();
     assert!(matches!(
@@ -678,6 +682,7 @@ volumes:
     let f4 = TunnelFrame::encode_rpc_request(&RpcRequest {
         id: Uuid::new_v4(),
         cmd: deploy_cmd,
+        auth: None,
     })
     .unwrap();
     assert!(matches!(
@@ -1114,6 +1119,7 @@ fn stage7_create_container_request_gates_privileged_host_ports_and_roundtrips() 
     let frame = TunnelFrame::encode_rpc_request(&RpcRequest {
         id: Uuid::new_v4(),
         cmd: AgentCommand::CreateContainer(Box::new(req)),
+        auth: None,
     })
     .unwrap();
     assert!(matches!(

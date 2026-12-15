@@ -950,6 +950,7 @@ fn main() {{
     let pri_frame = TunnelFrame::encode_rpc_request(&RpcRequest {
         id: Uuid::new_v4(),
         cmd: inspect_pri_cmd,
+        auth: None,
     })
     .unwrap()
     .encode()

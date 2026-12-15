@@ -29,21 +29,43 @@ use uuid::Uuid;
 static MIGRATIONS_READY: OnceCell<()> = OnceCell::const_new();
 static PARTITIONS_READY: OnceCell<()> = OnceCell::const_new();
 
-/// Returns `(MIGRATOR_DATABASE_URL, DATABASE_URL)` fail-closed; panics if either is missing/blank.
+/// Rewrites production `/k8sagents` database URLs to `/k8sagents_test` (preserving query parameters)
+/// and fails closed (`panic!`) if the final database name does not end with `_test`.
+pub fn enforce_test_database_url(env_name: &str, raw: &str) -> String {
+    let mut parsed = url::Url::parse(raw).unwrap_or_else(|_| {
+        panic!("{env_name} must be a valid PostgreSQL connection URL for integration tests");
+    });
+    let current_db = parsed.path().trim_start_matches('/').to_owned();
+    if current_db == "k8sagents" {
+        parsed.set_path("/k8sagents_test");
+    }
+    let final_db = parsed.path().trim_start_matches('/');
+    assert!(
+        !final_db.is_empty() && !final_db.contains('/') && final_db.ends_with("_test"),
+        "{env_name} MUST target a PostgreSQL *_test database (resolved database='{final_db}'); refusing to run integration tests against non-test database"
+    );
+    parsed.to_string()
+}
+
+/// Returns `(MIGRATOR_DATABASE_URL, DATABASE_URL)` fail-closed; rewrites `/k8sagents` -> `/k8sagents_test`
+/// and panics if either is missing/blank or targets a non-`*_test` database.
 pub fn live_db_urls() -> (String, String) {
-    let m = std::env::var("MIGRATOR_DATABASE_URL")
+    let m_raw = std::env::var("MIGRATOR_DATABASE_URL")
         .ok()
         .map(|v| v.trim().to_owned())
         .filter(|v| !v.is_empty())
         .expect(
             "MIGRATOR_DATABASE_URL must be set and non-empty for PostgreSQL 16 integration tests",
         );
-    let a = std::env::var("DATABASE_URL")
+    let a_raw = std::env::var("DATABASE_URL")
         .ok()
         .map(|v| v.trim().to_owned())
         .filter(|v| !v.is_empty())
         .expect("DATABASE_URL must be set and non-empty for PostgreSQL 16 integration tests");
-    (m, a)
+    (
+        enforce_test_database_url("MIGRATOR_DATABASE_URL", &m_raw),
+        enforce_test_database_url("DATABASE_URL", &a_raw),
+    )
 }
 
 /// Ensures SQLx migrations `0001..0008` have been executed once per test process.
@@ -362,6 +384,8 @@ pub async fn teardown_lifo(pool: PgPool, ws_ids: Vec<WorkspaceId>, user_ids: Vec
                     "alert_rules",
                     "docker_stacks",
                     "container_registries",
+                    "node_capability_leases",
+                    "vault_secrets",
                     "nodes",
                     "clusters",
                 ] {

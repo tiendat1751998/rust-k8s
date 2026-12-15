@@ -154,6 +154,10 @@ pub enum K8sRemediationAction {
         #[serde(default)]
         dry_run: bool,
     },
+    RepairEtcdDataDir {
+        #[serde(default)]
+        allow_clean_rebootstrap_on_unrecoverable: bool,
+    },
 }
 
 #[derive(Deserialize)]
@@ -164,6 +168,8 @@ struct RawK8sRemediationAction {
     include_unused_images: Option<bool>,
     #[serde(default)]
     dry_run: Option<bool>,
+    #[serde(default)]
+    allow_clean_rebootstrap_on_unrecoverable: Option<bool>,
 }
 
 impl TryFrom<RawK8sRemediationAction> for K8sRemediationAction {
@@ -172,7 +178,10 @@ impl TryFrom<RawK8sRemediationAction> for K8sRemediationAction {
     fn try_from(raw: RawK8sRemediationAction) -> Result<Self, Self::Error> {
         match raw.kind.as_str() {
             "restart_kubelet" | "restart_containerd" | "restart_etcd" | "disable_swap" => {
-                if raw.include_unused_images.is_some() || raw.dry_run.is_some() {
+                if raw.include_unused_images.is_some()
+                    || raw.dry_run.is_some()
+                    || raw.allow_clean_rebootstrap_on_unrecoverable.is_some()
+                {
                     return Err("unexpected parameter for unit remediation action");
                 }
                 match raw.kind.as_str() {
@@ -184,21 +193,31 @@ impl TryFrom<RawK8sRemediationAction> for K8sRemediationAction {
                 }
             }
             "prune_dead_containers" => {
-                if raw.dry_run.is_some() {
-                    return Err("unexpected dry_run parameter for prune_dead_containers");
+                if raw.dry_run.is_some() || raw.allow_clean_rebootstrap_on_unrecoverable.is_some() {
+                    return Err("unexpected parameter for prune_dead_containers");
                 }
                 Ok(Self::PruneDeadContainers {
                     include_unused_images: raw.include_unused_images.unwrap_or(false),
                 })
             }
             "renew_kubeadm_certs" => {
-                if raw.include_unused_images.is_some() {
-                    return Err(
-                        "unexpected include_unused_images parameter for renew_kubeadm_certs",
-                    );
+                if raw.include_unused_images.is_some()
+                    || raw.allow_clean_rebootstrap_on_unrecoverable.is_some()
+                {
+                    return Err("unexpected parameter for renew_kubeadm_certs");
                 }
                 Ok(Self::RenewKubeadmCerts {
                     dry_run: raw.dry_run.unwrap_or(false),
+                })
+            }
+            "repair_etcd_data_dir" => {
+                if raw.include_unused_images.is_some() || raw.dry_run.is_some() {
+                    return Err("unexpected parameter for repair_etcd_data_dir");
+                }
+                Ok(Self::RepairEtcdDataDir {
+                    allow_clean_rebootstrap_on_unrecoverable: raw
+                        .allow_clean_rebootstrap_on_unrecoverable
+                        .unwrap_or(false),
                 })
             }
             _ => Err("unknown remediation action kind"),
@@ -216,13 +235,21 @@ impl K8sRemediationAction {
             Self::DisableSwap => "disable_swap",
             Self::PruneDeadContainers { .. } => "prune_dead_containers",
             Self::RenewKubeadmCerts { .. } => "renew_kubeadm_certs",
+            Self::RepairEtcdDataDir { .. } => "repair_etcd_data_dir",
         }
+    }
+
+    /// Canonical snake_case action identifier alias for [`Self::as_allowlist_name`].
+    pub const fn as_str(&self) -> &'static str {
+        self.as_allowlist_name()
     }
 
     /// Returns `true` for high-impact node mutations requiring mandatory 4-Eyes peer approval.
     pub const fn requires_four_eyes(&self) -> bool {
         match self {
-            Self::RestartEtcd | Self::PruneDeadContainers { .. } => true,
+            Self::RestartEtcd
+            | Self::PruneDeadContainers { .. }
+            | Self::RepairEtcdDataDir { .. } => true,
             Self::RenewKubeadmCerts { dry_run } => !*dry_run,
             Self::RestartKubelet | Self::RestartContainerd | Self::DisableSwap => false,
         }
@@ -497,6 +524,34 @@ impl K8sDiagnosticFinding {
     }
 }
 
+/// Control-plane static pod manifest and runtime health diagnostic entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StaticPodDiagnostic {
+    pub name: String,
+    pub manifest_present: bool,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+impl StaticPodDiagnostic {
+    pub fn validate(&self) -> Result<(), DomainError> {
+        validate_single_line("static_pod_diag.name", &self.name, 1, MAX_NAME_LEN)?;
+        validate_single_line("static_pod_diag.status", &self.status, 1, 64)?;
+        if let Some(ref err) = self.last_error {
+            validate_text_block("static_pod_diag.last_error", err, 0, MAX_DETAIL_LEN)?;
+        }
+        Ok(())
+    }
+
+    pub fn redact_in_place(&mut self) {
+        if let Some(ref mut err) = self.last_error {
+            *err = InStreamRedactor::redact_str(err);
+        }
+    }
+}
+
 /// Complete bounded snapshot returned by `AgentCommand::InspectK8sNodeHealth`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -513,6 +568,10 @@ pub struct K8sNodeHealthSnapshot {
     pub disk_checks: Vec<K8sDiskCheck>,
     #[serde(default)]
     pub static_pods: Vec<K8sCriContainerSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub static_pod_diagnostics: Vec<StaticPodDiagnostic>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etcd_corruption_detail: Option<String>,
     pub crictl_available: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crictl_error: Option<String>,
@@ -560,6 +619,17 @@ impl K8sNodeHealthSnapshot {
         for c in &self.static_pods {
             c.validate()?;
         }
+        check_len(
+            "static_pod_diagnostics",
+            self.static_pod_diagnostics.len(),
+            MAX_K8S_RESCUE_STATIC_PODS,
+        )?;
+        for diag in &self.static_pod_diagnostics {
+            diag.validate()?;
+        }
+        if let Some(ref detail) = self.etcd_corruption_detail {
+            validate_text_block("etcd_corruption_detail", detail, 0, MAX_DETAIL_LEN)?;
+        }
         if let Some(ref err) = self.crictl_error {
             validate_text_block("crictl_error", err, 0, MAX_DETAIL_LEN)?;
         }
@@ -599,6 +669,12 @@ impl K8sNodeHealthSnapshot {
             if let Some(ref mut e) = port.error {
                 *e = InStreamRedactor::redact_str(e);
             }
+        }
+        for diag in &mut self.static_pod_diagnostics {
+            diag.redact_in_place();
+        }
+        if let Some(ref mut detail) = self.etcd_corruption_detail {
+            *detail = InStreamRedactor::redact_str(detail);
         }
         if let Some(ref mut err) = self.crictl_error {
             *err = InStreamRedactor::redact_str(err);

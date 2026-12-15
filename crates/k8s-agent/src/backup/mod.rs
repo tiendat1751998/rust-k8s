@@ -201,7 +201,11 @@ pub fn resolve_agent_secret(
     if let Some(path) = secrets_env_path {
         check_secrets_env_permissions(path)?;
     }
-    let var_name = secret_ref.env_var_name();
+    let Some(var_name) = secret_ref.env_key() else {
+        return Err(BackupExecError::SecretMissing(
+            secret_ref.as_str().to_owned(),
+        ));
+    };
     if let Some(map) = overrides
         && let Some(val) = map.get(var_name)
     {
@@ -1150,6 +1154,21 @@ mod tests {
         );
         let vk_rs = execute_valkey_restore(&cfg, &vk_req, &opts, vk_stream, &emitter).await;
         assert!(matches!(vk_rs, Err(ref e) if e.error_code() == ErrorCode::UpstreamTimeout));
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_agent_secret_fails_closed_for_vault_ref_without_env_fallback()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let vault_str = format!("vault:{}", uuid::Uuid::new_v4());
+        let vault_ref = SecretRefName::parse(&vault_str)?;
+        let mut overrides = HashMap::new();
+        overrides.insert(
+            vault_str,
+            SecretString::from(format!("{}val", concat!("syn_", "override_"))),
+        );
+        let res = resolve_agent_secret(&vault_ref, None, Some(&overrides));
+        assert!(matches!(res, Err(BackupExecError::SecretMissing(_))));
         Ok(())
     }
 }

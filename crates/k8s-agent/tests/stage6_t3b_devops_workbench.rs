@@ -1140,6 +1140,8 @@ fn main() {
         file_manager_enabled: true,
         sysops_enabled: false,
         health_summary: telemetry.health_summary(),
+        agent_x25519_pubkey_hex: None,
+        discovered_capabilities: None,
     };
     let decoded = TunnelFrame::encode_heartbeat(&hb)
         .unwrap()

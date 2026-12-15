@@ -149,6 +149,12 @@ impl K8sRelayProxy {
                 "in-cluster ServiceAccount auth is disabled (AGENT_K8S_IN_CLUSTER=false)",
             ));
         }
+        if req.use_host_local_kubeconfig {
+            return Err(RelayError::invalid_input(
+                "host_local_kubeconfig relay execution is not yet enabled on this agent build",
+                None,
+            ));
+        }
 
         let target =
             parse_and_validate_target(&req.api_server_url, &req.path_and_query, &self.cfg)?;

@@ -43,6 +43,7 @@ use crate::host_files_ext::{
     ChmodHostPathRequest, CompressHostPathsRequest, CopyHostPathRequest, ExtractHostArchiveRequest,
     MoveHostPathRequest, SearchHostFilesRequest,
 };
+use crate::host_hardening::HostSecurityHardeningRequest;
 use crate::host_telemetry::InspectHostDeepTelemetryRequest;
 use crate::ids::{BackupRunId, PolicyId};
 use crate::k8s_discovery::InspectK8sClusterDiscoveryRequest;
@@ -69,8 +70,13 @@ use super::dtos::{
     serialize_redacted_opt,
 };
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(
+    remote = "Self",
+    tag = "kind",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
 pub enum AgentCommand {
     InspectHost {},
     ReadJournal {
@@ -411,6 +417,7 @@ pub enum AgentCommand {
     ResolveDockerVolumeMount {
         volume_name: String,
     },
+    ApplyHostSecurityHardening(HostSecurityHardeningRequest),
 }
 
 const fn default_stream_docker_log_tail() -> u32 {
@@ -425,353 +432,15 @@ const fn default_swarm_service_log_tail() -> u32 {
     DEFAULT_SWARM_SERVICE_LOG_TAIL_LINES
 }
 
-#[derive(Deserialize)]
-#[serde(
-    remote = "AgentCommand",
-    tag = "kind",
-    rename_all = "snake_case",
-    deny_unknown_fields
-)]
-enum AgentCommandDef {
-    InspectHost {},
-    ReadJournal {
-        unit: ValidatedUnitName,
-        lines: u16,
-    },
-    StreamLogs {
-        source: Option<String>,
-        filter: Option<String>,
-        tail_lines: u16,
-    },
-    QueryLogs {
-        source: Option<String>,
-        query: Option<String>,
-        limit: u16,
-        #[serde(default)]
-        since: Option<DateTime<Utc>>,
-        #[serde(default)]
-        until: Option<DateTime<Utc>>,
-        #[serde(default)]
-        include_rotated: bool,
-    },
-    QueryLogHistogram {
-        source: Option<String>,
-        query: Option<String>,
-        window_secs: u32,
-        bucket_secs: u32,
-        #[serde(default)]
-        since: Option<DateTime<Utc>>,
-        #[serde(default)]
-        until: Option<DateTime<Utc>>,
-        #[serde(default)]
-        include_rotated: bool,
-    },
-    ListLogSources,
-    ShipLogArchives {
-        s3_uri: String,
-    },
-    RestartContainer {
-        container_id: String,
-    },
-    ScaleSwarmService {
-        service_id: String,
-        replicas: u16,
-    },
-    DrainNode {
-        target_node: String,
-    },
-    ExecContainer {
-        container_id: String,
-        cmd: Vec<String>,
-        cols: u16,
-        rows: u16,
-        #[serde(default)]
-        fallback_to_sh: bool,
-        #[serde(default)]
-        user: Option<String>,
-    },
-    RunBackup {
-        run_id: BackupRunId,
-        policy_id: PolicyId,
-        driver: BackupDriver,
-        target_path_or_db: String,
-        secret_ref: SecretRefName,
-        x25519_public_key: String,
-        dest_kind: BackupDestKind,
-        dest_uri: String,
-        #[serde(default)]
-        bwlimit_kbps: Option<u32>,
-        #[serde(default)]
-        timeout_secs: Option<u32>,
-        #[serde(default)]
-        driver_options: BackupDriverOptions,
-    },
-    RunRestore {
-        run_id: BackupRunId,
-        source_run_id: BackupRunId,
-        driver: BackupDriver,
-        target_path_or_db: String,
-        secret_ref: SecretRefName,
-        dest_kind: BackupDestKind,
-        artifact_uri: String,
-        dry_run: bool,
-        x25519_private_key: SecretString,
-        #[serde(default)]
-        presigned_get_url: Option<SecretString>,
-        #[serde(default)]
-        expected_sha256_manifest: Option<String>,
-        #[serde(default)]
-        bwlimit_kbps: Option<u32>,
-        #[serde(default)]
-        timeout_secs: Option<u32>,
-        #[serde(default)]
-        driver_options: BackupDriverOptions,
-    },
-    OpenHostPty {
-        cols: u16,
-        rows: u16,
-    },
-    SystemdOp {
-        unit: ValidatedUnitName,
-        action: SystemdAction,
-    },
-    ListHostDisks {},
-    ListHostProcesses {
-        limit: u16,
-    },
-    ListContainers {
-        all: bool,
-    },
-    InspectContainer {
-        container_id: String,
-    },
-    ListSwarmServices {},
-    InspectSwarmService {
-        service_id: String,
-    },
-    ListSwarmNodes {},
-    DeployDockerStack {
-        stack_name: String,
-        spec_sha256: String,
-        spec: DockerStackSpec,
-        #[serde(default)]
-        registries: Vec<EphemeralRegistryAuth>,
-        #[serde(default)]
-        allow_existing_volumes: bool,
-        #[serde(default)]
-        allow_privileged_ports: bool,
-    },
-    InspectDockerStack {
-        stack_name: String,
-    },
-    RemoveDockerStack {
-        stack_name: String,
-        #[serde(default)]
-        remove_volumes: bool,
-    },
-    ListDockerVolumes,
-    CreateDockerVolume {
-        name: String,
-        #[serde(default)]
-        driver: Option<String>,
-        #[serde(default)]
-        labels: BTreeMap<String, String>,
-    },
-    RemoveDockerVolume {
-        name: String,
-        #[serde(default)]
-        force: bool,
-    },
-    PruneDockerVolumes,
-    ListDockerNetworks,
-    CreateDockerNetwork {
-        name: String,
-        #[serde(default)]
-        driver: Option<String>,
-        #[serde(default)]
-        internal: bool,
-        #[serde(default)]
-        attachable: bool,
-        #[serde(default)]
-        labels: BTreeMap<String, String>,
-    },
-    RemoveDockerNetwork {
-        id_or_name: String,
-    },
-    PruneDockerNetworks,
-    ListDockerImages,
-    PullDockerImage {
-        image: String,
-        #[serde(default)]
-        registry: Option<EphemeralRegistryAuth>,
-    },
-    RemoveDockerImage {
-        image_id: String,
-        #[serde(default)]
-        force: bool,
-    },
-    PruneDockerImages {
-        #[serde(default)]
-        dangling_only: bool,
-    },
-    K8sApiProxy(K8sApiProxyRequest),
-    CaptureHostBaseline(CaptureHostBaselineRequest),
-    RotateAgentToken(RotateAgentTokenRequest),
-    InspectPgReplication(InspectPgReplicationRequest),
-    PromotePgStandby(PromotePgStandbyRequest),
-    InspectK8sNodeHealth(InspectK8sNodeHealthRequest),
-    RemediateK8sNode(RemediateK8sNodeRequest),
-    InspectHostDeepTelemetry(InspectHostDeepTelemetryRequest),
-    ListSystemdUnits(ListSystemdUnitsRequest),
-    InspectK8sClusterDiscovery(InspectK8sClusterDiscoveryRequest),
-    StartContainer {
-        container_id: String,
-    },
-    StopContainer {
-        container_id: String,
-        #[serde(default = "default_stop_timeout_secs")]
-        timeout_secs: u16,
-    },
-    RemoveContainer {
-        container_id: String,
-        #[serde(default)]
-        force: bool,
-    },
-    ReadContainerLogs {
-        container_id: String,
-        #[serde(default = "default_container_log_tail")]
-        tail_lines: u16,
-    },
-    ListHostDir(ListHostDirRequest),
-    ReadHostFileChunk(ReadHostFileChunkRequest),
-    WriteHostFile(WriteHostFileRequest),
-    BeginHostFileWrite(BeginHostFileWriteRequest),
-    AppendHostFileChunk(AppendHostFileChunkRequest),
-    CommitHostFileWrite(CommitHostFileWriteRequest),
-    AbortHostFileWrite(AbortHostFileWriteRequest),
-    CreateHostDir(CreateHostDirRequest),
-    DeleteHostPath(DeleteHostPathRequest),
-    RunHostScript(RunHostScriptRequest),
-    CancelScriptRun {
-        run_id: Uuid,
-    },
-    SignalHostProcess(SignalHostProcessRequest),
-    InspectHostFirewall(InspectHostFirewallRequest),
-    AddFirewallRule(AddFirewallRuleRequest),
-    DeleteFirewallRule(DeleteFirewallRuleRequest),
-    ListHostPackages(ListHostPackagesRequest),
-    RefreshAptIndex(RefreshAptIndexRequest),
-    UpgradeHostPackages(UpgradeHostPackagesRequest),
-    ListHostSchedules(ListHostSchedulesRequest),
-    UpsertManagedCronJob(UpsertManagedCronJobRequest),
-    DeleteManagedCronJob(DeleteManagedCronJobRequest),
-    InspectHostNginx(InspectHostNginxRequest),
-    ReadHostNginxVhost(ReadHostNginxVhostRequest),
-    ApplyHostNginxVhost(ApplyHostNginxVhostRequest),
-    DeleteHostNginxVhost(DeleteHostNginxVhostRequest),
-    CreateContainer(Box<CreateContainerRequest>),
-    RecreateContainer(RecreateContainerRequest),
-    ComposeStackAction(Box<ComposeStackActionRequest>),
-    GitDeployBuild(Box<GitDeployBuildRequest>),
-    GitDeployRollback(Box<GitDeployRollbackRequest>),
-    GitFetchManifest(Box<GitFetchManifestRequest>),
-    DbInspect(Box<DbInspectRequest>),
-    DbQuery(Box<DbQueryRequest>),
-    DbDumpPrepare(Box<DbDumpPrepareRequest>),
-    DbDumpReadChunk(DbDumpReadChunkRequest),
-    DbDumpAbort {
-        dump_id: Uuid,
-    },
-    GitDeployTeardown(GitDeployTeardownRequest),
-    IssueNginxTlsCert(IssueNginxTlsCertRequest),
-    StreamGitDeployBuild(Box<GitDeployBuildRequest>),
-    StreamScriptExecution(RunHostScriptRequest),
-    StreamComposeAction(Box<ComposeStackActionRequest>),
-    StreamDockerPull(PullDockerImageRequest),
-    StreamDockerLogs {
-        container_id: String,
-        #[serde(default = "default_stream_docker_log_tail")]
-        tail: u32,
-        #[serde(default)]
-        timestamps: bool,
-        #[serde(default)]
-        follow: bool,
-    },
-    StreamHostJournal {
-        unit: ValidatedUnitName,
-        #[serde(default = "default_stream_journal_lines")]
-        lines: u32,
-        #[serde(default)]
-        follow: bool,
-    },
-    StreamAptUpgrade(UpgradeHostPackagesRequest),
-    MoveHostPath(MoveHostPathRequest),
-    CopyHostPath(CopyHostPathRequest),
-    ChmodHostPath(ChmodHostPathRequest),
-    SearchHostFiles(SearchHostFilesRequest),
-    CompressHostPaths(CompressHostPathsRequest),
-    ExtractHostArchive(ExtractHostArchiveRequest),
-    PauseContainer {
-        container_id: String,
-    },
-    UnpauseContainer {
-        container_id: String,
-    },
-    InspectContainerLiveStats {
-        #[serde(default)]
-        container_id: Option<String>,
-    },
-    InspectDockerVolumeUsage,
-    InspectDockerNetworkDetail {
-        id_or_name: String,
-    },
-    DbListTables(Box<DbListTablesRequest>),
-    DbInspectTable(Box<DbInspectTableRequest>),
-    DbListActivity(Box<DbListActivityRequest>),
-    DbSignalSession(Box<DbSignalSessionRequest>),
-    StreamDbDump(Box<DbDumpPrepareRequest>),
-    DbRestoreBegin(Box<DbRestoreBeginRequest>),
-    DbRestoreChunk(DbRestoreChunkRequest),
-    DbRestoreCommit(DbRestoreCommitRequest),
-    DbRestoreAbort(DbRestoreAbortRequest),
-    RedisBrowseKeys(Box<RedisBrowseKeysRequest>),
-    RedisGetKey(Box<RedisGetKeyRequest>),
-    RedisMutateKey(Box<RedisMutateKeyRequest>),
-    RedisInspectDiagnostics(Box<RedisInspectDiagnosticsRequest>),
-    DbExplain(Box<DbExplainRequest>),
-    DbInspectLocks(Box<DbInspectLocksRequest>),
-    InspectHostNginxTraffic(InspectHostNginxTrafficRequest),
-    QueryHostNginxLogs(QueryHostNginxLogsRequest),
-    RunNodeNetProbe(NetProbeRequest),
-    InspectTcpSocketSummary,
-    ReadKernelAndPriorityJournal(KernelPriorityJournalRequest),
-    InspectSysctl(InspectSysctlRequest),
-    ApplySysctlDropIn(ApplySysctlDropInRequest),
-    AuditHostSshAndUsers,
-    AnalyzeDiskUsage(DiskUsageRequest),
-    SetSwarmNodeAvailability {
-        target_node: String,
-        availability: SwarmNodeAvailability,
-    },
-    ListSwarmTasks {
-        service_id: String,
-    },
-    UpdateSwarmService(UpdateSwarmServiceRequest),
-    StreamSwarmServiceLogs {
-        service_id: String,
-        #[serde(default = "default_swarm_service_log_tail")]
-        tail_lines: u32,
-        #[serde(default)]
-        follow: bool,
-    },
-    ResolveDockerVolumeMount {
-        volume_name: String,
-    },
+impl Serialize for AgentCommand {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Self::serialize(self, serializer)
+    }
 }
 
 impl<'de> Deserialize<'de> for AgentCommand {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let cmd = AgentCommandDef::deserialize(deserializer)?;
+        let cmd = Self::deserialize(deserializer)?;
         cmd.validate().map_err(serde::de::Error::custom)?;
         Ok(cmd)
     }

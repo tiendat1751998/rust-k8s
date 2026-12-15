@@ -39,6 +39,15 @@ pub const K8S_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 pub const K8S_RELAY_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 pub const K8S_RELAY_MUTATION_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_K8S_RELAY_INFLATED_BYTES: usize = 4 * 1024 * 1024;
+const K8S_IN_CLUSTER_API_URL: &str = "https://kubernetes.default.svc"; // hardcode-allow: fixed Kubernetes in-cluster ServiceAccount API DNS URI
+
+/// Authentication strategy applied on the edge agent for `agent_tunnel` Kubernetes relay calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TunnelRelayAuthMode {
+    Explicit,
+    InClusterSa,
+    HostLocalKubeconfig,
+}
 
 #[derive(Clone)]
 enum K8sTransportMode {
@@ -47,7 +56,7 @@ enum K8sTransportMode {
         tunnel_hub: Arc<TunnelHub>,
         workspace_id: WorkspaceId,
         relay_node_id: NodeId,
-        use_in_cluster_sa: bool,
+        relay_auth_mode: TunnelRelayAuthMode,
     },
 }
 
@@ -58,13 +67,13 @@ impl fmt::Debug for K8sTransportMode {
             Self::TunnelRelay {
                 workspace_id,
                 relay_node_id,
-                use_in_cluster_sa,
+                relay_auth_mode,
                 ..
             } => f
                 .debug_struct("TunnelRelay")
                 .field("workspace_id", workspace_id)
                 .field("relay_node_id", relay_node_id)
-                .field("use_in_cluster_sa", use_in_cluster_sa)
+                .field("relay_auth_mode", relay_auth_mode)
                 .finish(),
         }
     }
@@ -167,7 +176,7 @@ impl K8sClient {
         tunnel_hub: Arc<TunnelHub>,
         workspace_id: WorkspaceId,
         relay_node_id: NodeId,
-        use_in_cluster_sa: bool,
+        relay_auth_mode: TunnelRelayAuthMode,
     ) -> Result<Self, AppError> {
         let creds = match kubeconfig_bytes {
             Some(bytes) if !bytes.is_empty() => KubeconfigCredentials::parse_bytes(bytes)?,
@@ -179,24 +188,33 @@ impl K8sClient {
                 "kubeconfig insecure-skip-tls-verify is disallowed in agent_tunnel mode",
             ));
         }
-        let default_in_cluster = if use_in_cluster_sa {
-            Some("https://kubernetes.default.svc")
-        } else {
-            None
+        let default_in_cluster = match relay_auth_mode {
+            TunnelRelayAuthMode::InClusterSa => Some(K8S_IN_CLUSTER_API_URL),
+            TunnelRelayAuthMode::Explicit | TunnelRelayAuthMode::HostLocalKubeconfig => None,
         };
-        let raw_ep = api_endpoint
+        let raw_ep_opt = api_endpoint
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .or(creds.parsed_server.as_deref())
-            .or(default_in_cluster)
-            .ok_or_else(|| {
-                AppError::new(
+            .or(default_in_cluster);
+        let endpoint = match (raw_ep_opt, relay_auth_mode) {
+            (Some(raw_ep), _) => {
+                validate_api_endpoint_for_mode(raw_ep, policy, allowed_private_cidrs, 6443, true)?
+            }
+            (None, TunnelRelayAuthMode::HostLocalKubeconfig) => ValidatedEndpoint {
+                scheme_https: true,
+                host: String::new(),
+                port: 6443,
+                base_path: String::new(),
+                authority: String::new(),
+            },
+            (None, _) => {
+                return Err(AppError::new(
                     ErrorCode::InvalidInput,
                     "Kubernetes cluster requires api_endpoint or kubeconfig server",
-                )
-            })?;
-        let endpoint =
-            validate_api_endpoint_for_mode(raw_ep, policy, allowed_private_cidrs, 6443, true)?;
+                ));
+            }
+        };
         Ok(Self {
             endpoint,
             policy,
@@ -208,7 +226,7 @@ impl K8sClient {
                 tunnel_hub,
                 workspace_id,
                 relay_node_id,
-                use_in_cluster_sa,
+                relay_auth_mode,
             },
             connect_timeout: K8S_CONNECT_TIMEOUT,
             rpc_timeout: K8S_RELAY_RPC_TIMEOUT,
@@ -332,13 +350,13 @@ impl K8sClient {
                 tunnel_hub,
                 workspace_id,
                 relay_node_id,
-                use_in_cluster_sa,
+                relay_auth_mode,
             } => {
                 self.send_tunnel_relay_request(
                     tunnel_hub,
                     *workspace_id,
                     *relay_node_id,
-                    *use_in_cluster_sa,
+                    *relay_auth_mode,
                     method,
                     path_and_query,
                     content_type,
@@ -355,7 +373,7 @@ impl K8sClient {
         tunnel_hub: &TunnelHub,
         workspace_id: WorkspaceId,
         relay_node_id: NodeId,
-        use_in_cluster_sa: bool,
+        relay_auth_mode: TunnelRelayAuthMode,
         method: Method,
         path_and_query: &str,
         content_type: Option<&str>,
@@ -374,61 +392,71 @@ impl K8sClient {
             }
             _ => None,
         };
-        let ca_pem = self
-            .creds
-            .ca_pem
-            .as_deref()
-            .map(|b| std::str::from_utf8(b))
-            .transpose()
-            .map_err(|_| AppError::new(ErrorCode::InvalidInput, "ca_pem is not valid UTF-8"))?
-            .map(str::to_owned);
-        let (bearer_token, client_cert_pem, client_key_pem) = if use_in_cluster_sa {
-            (None, None, None)
+        let use_in_cluster_sa = relay_auth_mode == TunnelRelayAuthMode::InClusterSa;
+        let use_host_local_kubeconfig = relay_auth_mode == TunnelRelayAuthMode::HostLocalKubeconfig;
+        let ca_pem = if use_host_local_kubeconfig {
+            None
         } else {
-            let token = if let Some(ref eks) = self.eks_auth {
-                Some(Zeroizing::new(
-                    eks.bearer_token().await?.expose_secret().to_owned(),
-                ))
-            } else {
-                self.creds
-                    .bearer_token
-                    .as_ref()
-                    .map(|t| Zeroizing::new(t.expose_secret().to_owned()))
-            };
-            let cert = self
-                .creds
-                .client_cert_pem
+            self.creds
+                .ca_pem
                 .as_deref()
-                .map(std::str::from_utf8)
+                .map(|b| std::str::from_utf8(b))
                 .transpose()
-                .map_err(|_| {
-                    AppError::new(
-                        ErrorCode::InvalidInput,
-                        "client_cert_pem is not valid UTF-8",
-                    )
-                })?
-                .map(str::to_owned);
-            let key = self
-                .creds
-                .client_key_pem
-                .as_ref()
-                .map(|k| std::str::from_utf8(k.as_slice()))
-                .transpose()
-                .map_err(|_| {
-                    AppError::new(ErrorCode::InvalidInput, "client_key_pem is not valid UTF-8")
-                })?
-                .map(|s| Zeroizing::new(s.to_owned()));
-            (token, cert, key)
+                .map_err(|_| AppError::new(ErrorCode::InvalidInput, "ca_pem is not valid UTF-8"))?
+                .map(str::to_owned)
         };
-        let api_server_url = format!(
-            "{}://{}",
-            if self.endpoint.scheme_https {
-                "https"
+        let (bearer_token, client_cert_pem, client_key_pem) =
+            if use_in_cluster_sa || use_host_local_kubeconfig {
+                (None, None, None)
             } else {
-                "http"
-            },
-            self.endpoint.authority
-        );
+                let token = if let Some(ref eks) = self.eks_auth {
+                    Some(Zeroizing::new(
+                        eks.bearer_token().await?.expose_secret().to_owned(),
+                    ))
+                } else {
+                    self.creds
+                        .bearer_token
+                        .as_ref()
+                        .map(|t| Zeroizing::new(t.expose_secret().to_owned()))
+                };
+                let cert = self
+                    .creds
+                    .client_cert_pem
+                    .as_deref()
+                    .map(std::str::from_utf8)
+                    .transpose()
+                    .map_err(|_| {
+                        AppError::new(
+                            ErrorCode::InvalidInput,
+                            "client_cert_pem is not valid UTF-8",
+                        )
+                    })?
+                    .map(str::to_owned);
+                let key = self
+                    .creds
+                    .client_key_pem
+                    .as_ref()
+                    .map(|k| std::str::from_utf8(k.as_slice()))
+                    .transpose()
+                    .map_err(|_| {
+                        AppError::new(ErrorCode::InvalidInput, "client_key_pem is not valid UTF-8")
+                    })?
+                    .map(|s| Zeroizing::new(s.to_owned()));
+                (token, cert, key)
+            };
+        let api_server_url = if use_host_local_kubeconfig || self.endpoint.authority.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "{}://{}",
+                if self.endpoint.scheme_https {
+                    "https"
+                } else {
+                    "http"
+                },
+                self.endpoint.authority
+            )
+        };
         let proxy_req = K8sApiProxyRequest {
             method: method.as_str().to_owned(),
             path_and_query: full_path,
@@ -441,6 +469,7 @@ impl K8sClient {
             client_cert_pem,
             client_key_pem,
             use_in_cluster_sa,
+            use_host_local_kubeconfig,
         };
         let resp = tunnel_hub
             .dispatch_rpc_in_workspace(

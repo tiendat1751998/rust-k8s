@@ -77,7 +77,12 @@ where
     R: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
 {
     let rpc_id = Uuid::new_v4();
-    let mut req_frame = TunnelFrame::encode_rpc_request(&RpcRequest { id: rpc_id, cmd }).unwrap();
+    let mut req_frame = TunnelFrame::encode_rpc_request(&RpcRequest {
+        id: rpc_id,
+        cmd,
+        auth: None,
+    })
+    .unwrap();
     req_frame.stream_id = stream_id;
     let raw = req_frame.encode().unwrap();
     ws_write.send(Message::Binary(raw.into())).await.unwrap();

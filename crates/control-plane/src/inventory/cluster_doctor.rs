@@ -1364,6 +1364,8 @@ mod tests {
                 pressure: false,
             }],
             static_pods: Vec::new(),
+            static_pod_diagnostics: Vec::new(),
+            etcd_corruption_detail: None,
             crictl_available: true,
             crictl_error: None,
             pki_certs: vec![K8sPkiCertStatus {

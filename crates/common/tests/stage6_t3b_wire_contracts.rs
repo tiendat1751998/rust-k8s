@@ -241,6 +241,7 @@ fn docker_recreate_overrides_exec_user_and_compose_restart_enforce_security_boun
     let frame = TunnelFrame::encode_rpc_request(&RpcRequest {
         id: Uuid::new_v4(),
         cmd,
+        auth: None,
     })
     .unwrap();
     match frame.decode_rpc_request().unwrap().cmd {
@@ -479,6 +480,7 @@ fn db_and_redis_workbench_validators_and_wire_secret_passthrough() {
         let frame = TunnelFrame::encode_rpc_request(&RpcRequest {
             id: Uuid::new_v4(),
             cmd,
+            auth: None,
         })
         .unwrap();
         let decoded = frame.decode_rpc_request().unwrap();
@@ -687,6 +689,7 @@ fn stage8_m3_redis_studio_and_pg_explain_contracts_enforce_bounds_and_redaction(
     let frame = TunnelFrame::encode_rpc_request(&RpcRequest {
         id: Uuid::new_v4(),
         cmd: xadd_cmd,
+        auth: None,
     })
     .unwrap();
     match frame.decode_rpc_request().unwrap().cmd {
@@ -778,6 +781,8 @@ fn heartbeat_health_summary_is_backward_compatible_and_bounded() {
             oom_killed_containers: vec!["api-2".to_owned()],
             failed_systemd_units: vec!["nginx.service".to_owned()],
         }),
+        agent_x25519_pubkey_hex: None,
+        discovered_capabilities: None,
     };
     let frame = TunnelFrame::encode_heartbeat(&hb).unwrap();
     let decoded = frame.decode_heartbeat().unwrap().unwrap();

@@ -6,7 +6,9 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, Utc};
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
+use crate::agent_lease::NodeDiscoveredCapabilities;
 use crate::error::DomainError;
 use crate::ids::{BackupRunId, NodeId};
 
@@ -78,6 +80,10 @@ pub struct TunnelHeartbeat {
     pub sysops_enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health_summary: Option<NodeHealthSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_x25519_pubkey_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovered_capabilities: Option<NodeDiscoveredCapabilities>,
 }
 
 /// Scrubbed live log chunk carried inside `FrameKind::StreamData` for `AgentCommand::StreamLogs`.
@@ -344,26 +350,57 @@ impl fmt::Display for ValidatedUnitName {
     }
 }
 
-/// Agent-local secret reference strictly matching `^env:[A-Z0-9_]+$`.
+/// Secret reference strictly matching `^env:[A-Z0-9_]{1,128}$` or `^vault:<canonical-lowercase-uuid>$`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String")]
 pub struct SecretRefName(String);
 
 impl SecretRefName {
     pub fn parse(raw: &str) -> Result<Self, DomainError> {
-        let var = raw
-            .strip_prefix("env:")
-            .ok_or_else(|| bad_in("secret_ref must start with 'env:'"))?;
-        let ok = (1..=128).contains(&var.len())
-            && var
-                .bytes()
-                .all(|b| matches!(b, b'A'..=b'Z' | b'0'..=b'9' | b'_'));
-        ok.then(|| Self(raw.to_owned()))
-            .ok_or_else(|| bad_in("secret_ref must match ^env:[A-Z0-9_]+$"))
+        if let Some(var) = raw.strip_prefix("env:") {
+            let ok = (1..=128).contains(&var.len())
+                && var
+                    .bytes()
+                    .all(|b| matches!(b, b'A'..=b'Z' | b'0'..=b'9' | b'_'));
+            return ok
+                .then(|| Self(raw.to_owned()))
+                .ok_or_else(|| bad_in("secret_ref must match ^env:[A-Z0-9_]{1,128}$"));
+        }
+        if let Some(id_str) = raw.strip_prefix("vault:") {
+            let parsed = Uuid::parse_str(id_str)
+                .map_err(|_| bad_in("vault secret_ref must carry a canonical lowercase UUID"))?;
+            if parsed.is_nil() {
+                return Err(bad_in("vault secret_ref UUID must not be nil"));
+            }
+            if id_str != parsed.hyphenated().to_string() {
+                return Err(bad_in(
+                    "vault secret_ref UUID must be canonical lowercase hyphenated",
+                ));
+            }
+            return Ok(Self(raw.to_owned()));
+        }
+        Err(bad_in(
+            "secret_ref must match ^env:[A-Z0-9_]{1,128}$ or ^vault:<canonical-lowercase-uuid>$",
+        ))
     }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// Returns the environment variable name when this reference uses `env:<KEY>`.
+    pub fn env_key(&self) -> Option<&str> {
+        self.0.strip_prefix("env:")
+    }
+
+    /// Returns the workspace vault secret UUID when this reference uses `vault:<uuid>`.
+    pub fn vault_secret_id(&self) -> Option<Uuid> {
+        self.0
+            .strip_prefix("vault:")
+            .and_then(|raw| Uuid::parse_str(raw).ok())
+    }
+
+    /// Backwards-compatible accessor returning `<KEY>` for `env:<KEY>` references.
     pub fn env_var_name(&self) -> &str {
         self.0.strip_prefix("env:").unwrap_or(&self.0)
     }

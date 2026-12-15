@@ -330,6 +330,7 @@ fn issue_nginx_tls_cert_validates_strict_rfc_domain_and_email() {
     let frame = TunnelFrame::encode_rpc_request(&RpcRequest {
         id: Uuid::new_v4(),
         cmd: AgentCommand::IssueNginxTlsCert(ok.clone()),
+        auth: None,
     })
     .unwrap();
     let decoded = frame.decode_rpc_request().unwrap();
@@ -402,6 +403,7 @@ fn git_deploy_additive_fields_preserve_backward_compat_and_wire_secrets_on_strea
     let legacy_wire = TunnelFrame::encode_rpc_request(&RpcRequest {
         id: Uuid::new_v4(),
         cmd: AgentCommand::GitDeployBuild(Box::new(legacy_req.clone())),
+        auth: None,
     })
     .unwrap();
     let legacy_wire_str = String::from_utf8(legacy_wire.payload).unwrap();
@@ -463,6 +465,7 @@ fn git_deploy_additive_fields_preserve_backward_compat_and_wire_secrets_on_strea
     let rb_frame = TunnelFrame::encode_rpc_request(&RpcRequest {
         id: Uuid::new_v4(),
         cmd: AgentCommand::GitDeployRollback(Box::new(rb_bg)),
+        auth: None,
     })
     .unwrap();
     match rb_frame.decode_rpc_request().unwrap().cmd {
@@ -544,6 +547,7 @@ fn git_deploy_additive_fields_preserve_backward_compat_and_wire_secrets_on_strea
     let frame = TunnelFrame::encode_rpc_request(&RpcRequest {
         id: Uuid::new_v4(),
         cmd: stream_cmd,
+        auth: None,
     })
     .unwrap();
     match frame.decode_rpc_request().unwrap().cmd {
@@ -583,6 +587,7 @@ fn git_deploy_additive_fields_preserve_backward_compat_and_wire_secrets_on_strea
     let cframe = TunnelFrame::encode_rpc_request(&RpcRequest {
         id: Uuid::new_v4(),
         cmd: compose_cmd,
+        auth: None,
     })
     .unwrap();
     match cframe.decode_rpc_request().unwrap().cmd {
@@ -610,6 +615,7 @@ fn git_deploy_additive_fields_preserve_backward_compat_and_wire_secrets_on_strea
     let pframe = TunnelFrame::encode_rpc_request(&RpcRequest {
         id: Uuid::new_v4(),
         cmd: pull_cmd,
+        auth: None,
     })
     .unwrap();
     match pframe.decode_rpc_request().unwrap().cmd {
@@ -651,6 +657,7 @@ fn git_deploy_additive_fields_preserve_backward_compat_and_wire_secrets_on_strea
         let f = TunnelFrame::encode_rpc_request(&RpcRequest {
             id: Uuid::new_v4(),
             cmd,
+            auth: None,
         })
         .unwrap();
         assert!(f.decode_rpc_request().is_ok());

@@ -25,6 +25,7 @@ fn roundtrip_cmd(cmd: AgentCommand) -> AgentCommand {
     let req = RpcRequest {
         id: Uuid::new_v4(),
         cmd,
+        auth: None,
     };
     let frame = TunnelFrame::encode_rpc_request(&req).expect("encode_rpc_request");
     let raw = frame.encode().expect("frame encode");
@@ -424,6 +425,7 @@ fn stage9_wire_rejects_oversized_and_invalid_frames_fail_closed() {
         let req = RpcRequest {
             id: Uuid::new_v4(),
             cmd,
+            auth: None,
         };
         assert!(TunnelFrame::encode_rpc_request(&req).is_err());
     }

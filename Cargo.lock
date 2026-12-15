@@ -451,9 +451,13 @@ dependencies = [
 name = "common"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
+ "base64 0.22.1",
  "chrono",
+ "ed25519-dalek",
  "flate2",
  "hex",
+ "hkdf",
  "hmac",
  "memchr",
  "p256",
@@ -467,6 +471,7 @@ dependencies = [
  "time",
  "url",
  "uuid",
+ "x25519-dalek",
  "x509-parser",
  "zeroize",
 ]

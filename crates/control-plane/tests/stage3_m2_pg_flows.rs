@@ -240,6 +240,8 @@ fn spawn_loopback_wss_agent(
             file_manager_enabled: false,
             sysops_enabled: false,
             health_summary: None,
+            agent_x25519_pubkey_hex: None,
+            discovered_capabilities: None,
         })
         .unwrap();
         let _ = write
@@ -268,6 +270,8 @@ fn spawn_loopback_wss_agent(
                                 file_manager_enabled: false,
                                 sysops_enabled: false,
                                 health_summary: None,
+                                agent_x25519_pubkey_hex: None,
+                                discovered_capabilities: None,
                             })
                             .unwrap();
                             let _ = write.send(WsMessage::Binary(pong.encode().unwrap().into())).await;

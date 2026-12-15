@@ -865,6 +865,7 @@ mod tests {
         let frame = TunnelFrame::encode_rpc_request(&RpcRequest {
             id: Uuid::new_v4(),
             cmd,
+            auth: None,
         })
         .map_err(|e| e.to_string())?;
         let decoded = frame.decode_rpc_request().map_err(|e| e.to_string())?;
@@ -891,6 +892,7 @@ mod tests {
                 attachable: false,
                 labels: BTreeMap::new(),
             },
+            auth: None,
         });
         assert!(bad_net.is_err());
 

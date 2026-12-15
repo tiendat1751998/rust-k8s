@@ -1,8 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-//! Stage 7/8/9 Permanent Contract Gate — 17 Canonical 4-Eyes/Step-Up Wire Golden Vectors + PG16 Round-Trip.
+//! Stage 7/8/9/10 Permanent Contract Gate — 20 Canonical 4-Eyes/Step-Up Wire Golden Vectors + PG16 Round-Trip.
 //!
-//! Locks 1:1 FE<->BE JSON canonicalization and SHA-256 parity across all 17 high-risk mutations,
+//! Locks 1:1 FE<->BE JSON canonicalization and SHA-256 parity across all 20 high-risk mutations,
 //! verified strictly against real Rust `canonical_payload_sha256` and live PG16 `change_requests`
 //! (create -> peer approve -> single-use atomic consume + cross-workspace + 1-byte tamper + dual-task
 //! concurrent consume race proving strictly 1 winner).
@@ -18,17 +18,21 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use common::{
     BackupDestKind, BackupDriver, ClusterId, ContainerPortBinding, DbAccessMode, DbEngine,
     DbTargetSpec, DbTlsMode, DockerPortProtocol, DockerRestartPolicy, FirewallDirection,
-    FirewallProtocol, FirewallRuleAction, NodeId, RedisMutateAction, RedisStreamMutationField,
+    FirewallProtocol, FirewallRuleAction, HostSecurityHardeningRequest, NodeId,
+    NodeLeaseCapability, NodeLeaseMode, RedisMutateAction, RedisStreamMutationField,
     SwarmNodeAvailability, SysctlKeyValue, UserId, WorkspaceId, sha256_hex,
 };
 use control_plane::approvals::{
     ACTION_BACKUP_ETCD_POLICY_MUTATE, ACTION_DOCKER_CONTAINER_BIND_MOUNT,
-    ACTION_DOCKER_CONTAINER_REMOVE, ACTION_HELM_INSTALL, ACTION_HOST_FILE_MUTATE,
-    ACTION_HOST_FIREWALL_MUTATE, ACTION_HOST_NGINX_MUTATE, ACTION_HOST_SYSCTL_WRITE,
+    ACTION_DOCKER_CONTAINER_REMOVE, ACTION_HELM_INSTALL, ACTION_HOST_CAPABILITY_LEASE_GRANT,
+    ACTION_HOST_FILE_MUTATE, ACTION_HOST_FIREWALL_MUTATE, ACTION_HOST_K8S_ETCD_RECOVER,
+    ACTION_HOST_NGINX_MUTATE, ACTION_HOST_SECURITY_HARDENING, ACTION_HOST_SYSCTL_WRITE,
     ACTION_K8S_KUBE_SYSTEM_MUTATE, ACTION_K8S_SECRET_MUTATE, ACTION_PG_PROMOTE,
     ACTION_REDIS_MUTATE, ACTION_SCRIPT_SCHEDULE_MUTATE, ACTION_SWARM_NODE_AVAILABILITY,
     X_APPROVAL_REQUEST_ID_HEADER, build_backup_policy_etcd_upsert_approval_payload,
-    build_host_sysctl_apply_approval_payload, build_k8s_secret_create_approval_payload,
+    build_host_security_hardening_approval_payload, build_host_sysctl_apply_approval_payload,
+    build_k8s_etcd_recover_approval_payload, build_k8s_secret_create_approval_payload,
+    build_node_capability_lease_grant_approval_payload,
     build_script_schedule_mutate_approval_payload, build_swarm_node_availability_approval_payload,
     canonical_payload_sha256, consume_mandatory_four_eyes_defer_audit_in_tx,
 };
@@ -704,6 +708,77 @@ fn build_canonical_golden_fixture() -> Value {
         v17_payload,
     );
 
+    // v18: Node Capability Lease Grant (capabilities deduplicated & sorted ascending UTF-8)
+    let lease_caps = vec![
+        NodeLeaseCapability::FirewallAndHardening,
+        NodeLeaseCapability::K8sControlPlaneRescue,
+        NodeLeaseCapability::FirewallAndHardening,
+    ];
+    let v18_payload = build_node_capability_lease_grant_approval_payload(
+        node_1,
+        &lease_caps,
+        NodeLeaseMode::Jit,
+        900,
+        "Zero-SSH rescue & hardening window",
+    );
+    let v18 = build_vector(
+        "v18_node_capability_lease_grant",
+        "stage10",
+        ACTION_HOST_CAPABILITY_LEASE_GRANT,
+        &node_1.to_string(),
+        "crates/control-plane/src/approvals/stage10_payloads.rs::build_node_capability_lease_grant_approval_payload",
+        "buildNodeCapabilityLeaseGrantApprovalPayload",
+        json!({
+            "node_id": node_1,
+            "capabilities": &lease_caps,
+            "lease_mode": NodeLeaseMode::Jit,
+            "ttl_secs": 900,
+            "reason": "Zero-SSH rescue & hardening window",
+        }),
+        v18_payload,
+    );
+
+    // v19: K8s Etcd Corrupt Data Dir Recovery
+    let v19_payload = build_k8s_etcd_recover_approval_payload(node_1, true);
+    let v19 = build_vector(
+        "v19_k8s_etcd_corrupt_recovery",
+        "stage10",
+        ACTION_HOST_K8S_ETCD_RECOVER,
+        &node_1.to_string(),
+        "crates/control-plane/src/approvals/stage10_payloads.rs::build_k8s_etcd_recover_approval_payload",
+        "buildK8sEtcdRecoverApprovalPayload",
+        json!({
+            "node_id": node_1,
+            "allow_clean_rebootstrap_on_unrecoverable": true,
+        }),
+        v19_payload,
+    );
+
+    // v20: Host Security Hardening Apply
+    let hardening_req = HostSecurityHardeningRequest {
+        dry_run: false,
+        close_docker_tcp_2375: true,
+        restrict_redis_6379_to_local_and_lan: true,
+        ensure_lan_safe_host_firewall: true,
+    };
+    let v20_payload = build_host_security_hardening_approval_payload(node_1, &hardening_req);
+    let v20 = build_vector(
+        "v20_host_security_hardening_apply",
+        "stage10",
+        ACTION_HOST_SECURITY_HARDENING,
+        &node_1.to_string(),
+        "crates/control-plane/src/approvals/stage10_payloads.rs::build_host_security_hardening_approval_payload",
+        "buildHostSecurityHardeningApprovalPayload",
+        json!({
+            "node_id": node_1,
+            "dry_run": hardening_req.dry_run,
+            "close_docker_tcp_2375": hardening_req.close_docker_tcp_2375,
+            "restrict_redis_6379_to_local_and_lan": hardening_req.restrict_redis_6379_to_local_and_lan,
+            "ensure_lan_safe_host_firewall": hardening_req.ensure_lan_safe_host_firewall,
+        }),
+        v20_payload,
+    );
+
     json!({
         "schema_version": 1,
         "canonicalization_rules": {
@@ -714,7 +789,7 @@ fn build_canonical_golden_fixture() -> Value {
         },
         "vectors": [
             v01, v02, v03, v04, v05, v06, v07, v08, v09, v10, v11, v12,
-            v13, v14, v15, v16, v17
+            v13, v14, v15, v16, v17, v18, v19, v20
         ],
     })
 }
@@ -736,7 +811,7 @@ fn stage7_wire_golden_fixture_matches_canonical_rust_digests() {
     let vectors = on_disk["vectors"]
         .as_array()
         .expect("vectors must be an array");
-    assert_eq!(vectors.len(), 17, "expected exactly 17 golden vectors");
+    assert_eq!(vectors.len(), 20, "expected exactly 20 golden vectors");
 
     for vec_entry in vectors {
         let id = vec_entry["id"].as_str().unwrap();
@@ -772,7 +847,7 @@ async fn stage7_wire_golden_pg16_create_approve_consume_tamper_rls_and_concurren
         serde_json::from_str(&fs::read_to_string(&path).expect("golden fixture must exist"))
             .expect("valid golden fixture JSON");
     let vectors = fixture["vectors"].as_array().unwrap();
-    assert_eq!(vectors.len(), 17);
+    assert_eq!(vectors.len(), 20);
 
     let ws_a = WorkspaceId::new_v4();
     let ws_b = WorkspaceId::new_v4();

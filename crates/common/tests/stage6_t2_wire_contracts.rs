@@ -15,19 +15,19 @@ use common::{
     DockerImageDto, DockerNetworkDetailDto, DockerNetworkDto, DockerPruneReport,
     DockerStackInspectReport, DockerVolumeDto, DockerVolumeUsageReport, ErrorCode, FirewallBackend,
     FirewallRuleMutated, GitDeployOutcome, GitDeployRollbackRequest, GitDeployTeardownResult,
-    GitManifestFetchedResult, HostArchiveExtractedResult, HostArchiveResult, HostBaselineSnapshot,
-    HostDeepTelemetrySnapshot, HostDirListing, HostDiskInfo, HostFileChunk, HostFileEntryKind,
-    HostFileSearchResult, HostFileWriteResult, HostFileWriteStaged, HostFirewallSnapshot,
-    HostInspectInfo, HostListeningPortDto, HostNginxLogsResult, HostNginxSnapshot,
-    HostNginxTrafficSnapshot, HostNginxTrafficSummaryDto, HostNginxVhostApplied,
+    GitManifestFetchedResult, HardeningStepOutcome, HostArchiveExtractedResult, HostArchiveResult,
+    HostBaselineSnapshot, HostDeepTelemetrySnapshot, HostDirListing, HostDiskInfo, HostFileChunk,
+    HostFileEntryKind, HostFileSearchResult, HostFileWriteResult, HostFileWriteStaged,
+    HostFirewallSnapshot, HostInspectInfo, HostListeningPortDto, HostNginxLogsResult,
+    HostNginxSnapshot, HostNginxTrafficSnapshot, HostNginxTrafficSummaryDto, HostNginxVhostApplied,
     HostNginxVhostContent, HostNginxVhostDeleted, HostPackagesOpResult, HostPackagesSnapshot,
     HostProcessInfo, HostProcessSignal, HostProcessSignaled, HostSchedulesSnapshot,
-    HostScriptOutcome, HostSshPostureReport, InspectSysctlResponse, IssueNginxTlsCertResult,
-    K8sApiProxyResponse, K8sClusterDiscoverySnapshot, K8sNodeHealthSnapshot,
-    K8sNodeRemediationResult, K8sRemediationAction, ListeningProto, LogArchiveCodec,
-    LogArchiveManifestFrame, LogBatchItem, LogHistogramBucket, LogLevel, LogSourceInfoDto,
-    MANAGED_SYSCTL_FILENAME, ManagedCronJobDto, MoveHostPathResult, NetProbeKind, NetProbeResult,
-    NginxConfigTestFailed, NginxLogKind, NginxRevisionChangeKind, NginxVhostLayout,
+    HostScriptOutcome, HostSecurityHardeningReport, HostSshPostureReport, InspectSysctlResponse,
+    IssueNginxTlsCertResult, K8sApiProxyResponse, K8sClusterDiscoverySnapshot,
+    K8sNodeHealthSnapshot, K8sNodeRemediationResult, K8sRemediationAction, ListeningProto,
+    LogArchiveCodec, LogArchiveManifestFrame, LogBatchItem, LogHistogramBucket, LogLevel,
+    LogSourceInfoDto, MANAGED_SYSCTL_FILENAME, ManagedCronJobDto, MoveHostPathResult, NetProbeKind,
+    NetProbeResult, NginxConfigTestFailed, NginxLogKind, NginxRevisionChangeKind, NginxVhostLayout,
     PgReplicationSnapshot, PgSessionSignalKind, PromotePgStandbyResult, RecreateContainerResult,
     RedisBrowseKeysResult, RedisDiagnosticsResult, RedisGetKeyResult, RedisKeyType,
     RedisMutateAction, RedisMutateKeyResult, ResolvedDockerVolumeMount, RpcRequest, RpcResponse,
@@ -146,6 +146,7 @@ fn agent_response_variant_name(resp: &AgentResponse) -> &'static str {
         AgentResponse::SwarmTasks { .. } => "swarm_tasks",
         AgentResponse::SwarmServiceUpdated { .. } => "swarm_service_updated",
         AgentResponse::DockerVolumeMountResolved(_) => "docker_volume_mount_resolved",
+        AgentResponse::HostSecurityHardeningResult(_) => "host_security_hardening_result",
         AgentResponse::Error { .. } => "error",
     }
 }
@@ -447,6 +448,8 @@ fn all_agent_response_samples() -> Vec<AgentResponse> {
             pki_dir_present: true,
             journal_tails: Vec::new(),
             findings: Vec::new(),
+            static_pod_diagnostics: Vec::new(),
+            etcd_corruption_detail: None,
         }),
         AgentResponse::K8sNodeRemediation(K8sNodeRemediationResult {
             action: K8sRemediationAction::RestartKubelet,
@@ -1054,6 +1057,18 @@ fn all_agent_response_samples() -> Vec<AgentResponse> {
             driver: "local".to_owned(),
             scope: Some("local".to_owned()),
         }),
+        AgentResponse::HostSecurityHardeningResult(HostSecurityHardeningReport {
+            dry_run: true,
+            docker_tcp_2375_closed: true,
+            redis_6379_restricted: true,
+            firewall_safe_active: true,
+            preserved_ports: vec!["22/tcp".to_owned(), "6443/tcp".to_owned()],
+            steps: vec![HardeningStepOutcome {
+                step: "close_docker_tcp_2375".to_owned(),
+                status: "planned".to_owned(),
+                detail: "would remove tcp://0.0.0.0:2375".to_owned(),
+            }],
+        }),
         AgentResponse::Error {
             code: ErrorCode::InternalError,
             message: "synthetic error".to_owned(),
@@ -1094,7 +1109,7 @@ fn exhaustive_agent_response_wire_roundtrip_covers_every_variant() {
 
     assert_eq!(
         seen.len(),
-        101,
+        102,
         "update all_agent_response_samples() whenever an AgentResponse variant is added"
     );
 }
@@ -1198,6 +1213,7 @@ fn a3_git_deploy_rollback_enforces_and_roundtrips_allow_privileged_ports() {
     let frame = TunnelFrame::encode_rpc_request(&RpcRequest {
         id: Uuid::new_v4(),
         cmd,
+        auth: None,
     })
     .unwrap();
     let decoded = frame.decode_rpc_request().unwrap();

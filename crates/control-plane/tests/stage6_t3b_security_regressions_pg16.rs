@@ -234,6 +234,8 @@ async fn spawn_reg_peer(
             file_manager_enabled: true,
             sysops_enabled: true,
             health_summary: None,
+            agent_x25519_pubkey_hex: None,
+            discovered_capabilities: None,
         };
         let hb_bytes = TunnelFrame::encode_heartbeat(&hb)
             .unwrap()

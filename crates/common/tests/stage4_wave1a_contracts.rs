@@ -237,6 +237,7 @@ fn stage4_wave1a_commands_defaults_validation_and_wire_roundtrip() {
         let req = RpcRequest {
             id: Uuid::new_v4(),
             cmd,
+            auth: None,
         };
         let frame = TunnelFrame::encode_rpc_request(&req).unwrap();
         let bytes = frame.encode().unwrap();

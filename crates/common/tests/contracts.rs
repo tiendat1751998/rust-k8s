@@ -121,6 +121,7 @@ fn run_restore_redacts_default_serialize_and_roundtrips_over_tunnel_wire() {
     let req = RpcRequest {
         id: Uuid::new_v4(),
         cmd,
+        auth: None,
     };
     let req_json = serde_json::to_string(&req).unwrap();
     assert!(req_json.contains("[REDACTED]") && !req_json.contains(raw_key));
@@ -170,6 +171,8 @@ fn run_restore_redacts_default_serialize_and_roundtrips_over_tunnel_wire() {
         file_manager_enabled: true,
         sysops_enabled: false,
         health_summary: None,
+        agent_x25519_pubkey_hex: None,
+        discovered_capabilities: None,
     };
     let hb_wire = TunnelFrame::encode_heartbeat(&hb)
         .unwrap()
@@ -764,6 +767,7 @@ fn run_backup_restore_and_manifest_validate_stage3_bounds_and_preserve_legacy_co
     let req = RpcRequest {
         id: Uuid::new_v4(),
         cmd: restore_cmd,
+        auth: None,
     };
     let wire = TunnelFrame::encode_rpc_request(&req)
         .unwrap()
@@ -823,6 +827,7 @@ fn k8s_api_proxy_contracts_validate_redact_zeroize_and_ssrf_in_cluster() {
             "-----BEGIN EC PRIVATE KEY-----\nSECRET\n-----END EC PRIVATE KEY-----".to_owned(),
         )),
         use_in_cluster_sa: false,
+        use_host_local_kubeconfig: false,
     };
     // Mismatched cert/key must fail validation.
     assert!(req.validate().is_err());
@@ -842,6 +847,7 @@ fn k8s_api_proxy_contracts_validate_redact_zeroize_and_ssrf_in_cluster() {
     let rpc = RpcRequest {
         id: Uuid::new_v4(),
         cmd,
+        auth: None,
     };
     let wire = TunnelFrame::encode_rpc_request(&rpc)
         .unwrap()
@@ -875,6 +881,7 @@ fn k8s_api_proxy_contracts_validate_redact_zeroize_and_ssrf_in_cluster() {
         client_cert_pem: None,
         client_key_pem: None,
         use_in_cluster_sa: true,
+        use_host_local_kubeconfig: false,
     };
     assert!(bad_path.validate().is_err());
     bad_path.path_and_query = "api/v1/pods".into();

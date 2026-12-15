@@ -321,6 +321,8 @@ fn spawn_stage4_loopback_agent(
             file_manager_enabled: false,
             sysops_enabled: false,
             health_summary: None,
+            agent_x25519_pubkey_hex: None,
+            discovered_capabilities: None,
         })
         .unwrap();
         let _ = write
@@ -352,6 +354,8 @@ fn spawn_stage4_loopback_agent(
                                 file_manager_enabled: false,
                                 sysops_enabled: false,
                                 health_summary: None,
+                                agent_x25519_pubkey_hex: None,
+                                discovered_capabilities: None,
                             })
                             .unwrap();
                             let _ = write.send(WsMessage::Binary(pong.encode().unwrap().into())).await;
@@ -1885,6 +1889,8 @@ async fn cluster_doctor_multi_node_partial_failure_correlation() {
                 pki_dir_present: true,
                 journal_tails: Vec::new(),
                 findings: Vec::new(),
+                static_pod_diagnostics: Vec::new(),
+                etcd_corruption_detail: None,
             };
 
             let h = spawn_stage4_loopback_agent(

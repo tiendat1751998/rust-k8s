@@ -61,13 +61,14 @@ pub const DISK_PRESSURE_CRITICAL_PCT: f32 = 92.0;
 pub const MAX_CMD_ERROR_DETAIL_CHARS: usize = 1024;
 
 /// Strictly closed allowlist of Kubernetes node rescue remediation action names.
-pub const ALLOWED_K8S_REMEDIATION_NAMES: [&str; 6] = [
+pub const ALLOWED_K8S_REMEDIATION_NAMES: [&str; 7] = [
     "restart_kubelet",
     "restart_containerd",
     "restart_etcd",
     "disable_swap",
     "prune_dead_containers",
     "renew_kubeadm_certs",
+    "repair_etcd_data_dir",
 ];
 
 /// Validated agent-local Kubernetes node rescue configuration.

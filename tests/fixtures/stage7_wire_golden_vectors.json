@@ -617,6 +617,82 @@
       "stage": "stage9",
       "target_id": "11111111-1111-4111-8111-111111111101",
       "ts_builder_fn": "buildBackupPolicyEtcdUpsertApprovalPayload"
+    },
+    {
+      "action_kind": "host.capability_lease.grant",
+      "builder_inputs": {
+        "capabilities": [
+          "firewall_and_hardening",
+          "k8s_control_plane_rescue",
+          "firewall_and_hardening"
+        ],
+        "lease_mode": "jit",
+        "node_id": "11111111-1111-4111-8111-111111111101",
+        "reason": "Zero-SSH rescue & hardening window",
+        "ttl_secs": 900
+      },
+      "expected_canonical_json": "{\"capabilities\":[\"firewall_and_hardening\",\"k8s_control_plane_rescue\"],\"lease_mode\":\"jit\",\"node_id\":\"11111111-1111-4111-8111-111111111101\",\"reason\":\"Zero-SSH rescue & hardening window\",\"ttl_secs\":900}",
+      "expected_payload": {
+        "capabilities": [
+          "firewall_and_hardening",
+          "k8s_control_plane_rescue"
+        ],
+        "lease_mode": "jit",
+        "node_id": "11111111-1111-4111-8111-111111111101",
+        "reason": "Zero-SSH rescue & hardening window",
+        "ttl_secs": 900
+      },
+      "expected_sha256_hex": "f37c6effb3c1dbcaca3105255261b5d53bcee696383b371f2d47e095faa326b5",
+      "id": "v18_node_capability_lease_grant",
+      "rust_handler_ref": "crates/control-plane/src/approvals/stage10_payloads.rs::build_node_capability_lease_grant_approval_payload",
+      "stage": "stage10",
+      "target_id": "11111111-1111-4111-8111-111111111101",
+      "ts_builder_fn": "buildNodeCapabilityLeaseGrantApprovalPayload"
+    },
+    {
+      "action_kind": "host.k8s_rescue.etcd_recover",
+      "builder_inputs": {
+        "allow_clean_rebootstrap_on_unrecoverable": true,
+        "node_id": "11111111-1111-4111-8111-111111111101"
+      },
+      "expected_canonical_json": "{\"action\":{\"allow_clean_rebootstrap_on_unrecoverable\":true,\"kind\":\"repair_etcd_data_dir\"},\"node_id\":\"11111111-1111-4111-8111-111111111101\"}",
+      "expected_payload": {
+        "action": {
+          "allow_clean_rebootstrap_on_unrecoverable": true,
+          "kind": "repair_etcd_data_dir"
+        },
+        "node_id": "11111111-1111-4111-8111-111111111101"
+      },
+      "expected_sha256_hex": "c68ca7d84a422a7055d013676dd7e803528894c9509b7c4488373b4bc5070a36",
+      "id": "v19_k8s_etcd_corrupt_recovery",
+      "rust_handler_ref": "crates/control-plane/src/approvals/stage10_payloads.rs::build_k8s_etcd_recover_approval_payload",
+      "stage": "stage10",
+      "target_id": "11111111-1111-4111-8111-111111111101",
+      "ts_builder_fn": "buildK8sEtcdRecoverApprovalPayload"
+    },
+    {
+      "action_kind": "host.security_hardening.apply",
+      "builder_inputs": {
+        "close_docker_tcp_2375": true,
+        "dry_run": false,
+        "ensure_lan_safe_host_firewall": true,
+        "node_id": "11111111-1111-4111-8111-111111111101",
+        "restrict_redis_6379_to_local_and_lan": true
+      },
+      "expected_canonical_json": "{\"close_docker_tcp_2375\":true,\"dry_run\":false,\"ensure_lan_safe_host_firewall\":true,\"node_id\":\"11111111-1111-4111-8111-111111111101\",\"restrict_redis_6379_to_local_and_lan\":true}",
+      "expected_payload": {
+        "close_docker_tcp_2375": true,
+        "dry_run": false,
+        "ensure_lan_safe_host_firewall": true,
+        "node_id": "11111111-1111-4111-8111-111111111101",
+        "restrict_redis_6379_to_local_and_lan": true
+      },
+      "expected_sha256_hex": "d70a197a1fbd4113a148384b691bf282f8b5ed8d4556531b36f2a06317766d89",
+      "id": "v20_host_security_hardening_apply",
+      "rust_handler_ref": "crates/control-plane/src/approvals/stage10_payloads.rs::build_host_security_hardening_approval_payload",
+      "stage": "stage10",
+      "target_id": "11111111-1111-4111-8111-111111111101",
+      "ts_builder_fn": "buildHostSecurityHardeningApprovalPayload"
     }
   ]
 }

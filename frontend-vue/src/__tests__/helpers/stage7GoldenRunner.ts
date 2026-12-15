@@ -1,13 +1,18 @@
 import {
   buildBackupPolicyEtcdUpsertApprovalPayload,
+  buildHostSecurityHardeningApprovalPayload,
   buildHostSysctlApplyApprovalPayload,
+  buildK8sEtcdRecoverApprovalPayload,
   buildK8sSecretCreateApprovalPayload,
+  buildNodeCapabilityLeaseGrantApprovalPayload,
   buildScriptScheduleMutateApprovalPayload,
   buildSwarmNodeAvailabilityApprovalPayload,
   canonicalJsonStringify,
   computeCanonicalSha256Hex,
   K8S_SECRET_CREATE_MODE,
   type K8sSecretCreateEntryInput,
+  type NodeLeaseCapability,
+  type NodeLeaseMode,
   type Stage9BackupDestKind,
   type Stage9BackupDriver,
   type SwarmNodeAvailability,
@@ -65,7 +70,7 @@ export interface GoldenVectorsFile {
 
 export interface GoldenVector {
   id: string;
-  stage: 'stage3' | 'stage5' | 'stage6' | 'stage8' | 'stage9';
+  stage: 'stage3' | 'stage5' | 'stage6' | 'stage8' | 'stage9' | 'stage10';
   action_kind: string;
   target_id: string;
   rust_handler_ref: string;
@@ -100,6 +105,9 @@ export const STAGE7_GOLDEN_VECTOR_IDS = [
   'v15_script_schedule_enable',
   'v16_k8s_secret_create_tls',
   'v17_backup_policy_etcd_upsert',
+  'v18_node_capability_lease_grant',
+  'v19_k8s_etcd_corrupt_recovery',
+  'v20_host_security_hardening_apply',
 ] as const;
 
 export type Stage7GoldenVectorId = (typeof STAGE7_GOLDEN_VECTOR_IDS)[number];
@@ -513,6 +521,45 @@ async function buildPayloadForVector(v: GoldenVector): Promise<Record<string, un
         dest_kind: reqStr(inp, 'dest_kind', 'destKind') as Stage9BackupDestKind,
         dest_uri: reqStr(inp, 'dest_uri', 'destUri'),
         cron_expr: reqStr(inp, 'cron_expr', 'cronExpr'),
+      });
+    }
+
+    case 'v18_node_capability_lease_grant': {
+      return buildNodeCapabilityLeaseGrantApprovalPayload({
+        node_id: reqStr(inp, 'node_id', 'nodeId'),
+        capabilities: reqStrArray(inp, 'capabilities') as NodeLeaseCapability[],
+        lease_mode: reqStr(inp, 'lease_mode', 'leaseMode') as NodeLeaseMode,
+        ttl_secs: reqNum(inp, 'ttl_secs', 'ttlSecs'),
+        reason: optStr(inp, 'reason'),
+      });
+    }
+
+    case 'v19_k8s_etcd_corrupt_recovery': {
+      return buildK8sEtcdRecoverApprovalPayload({
+        node_id: reqStr(inp, 'node_id', 'nodeId'),
+        allow_clean_rebootstrap_on_unrecoverable: reqBool(
+          inp,
+          'allow_clean_rebootstrap_on_unrecoverable',
+          'allowCleanRebootstrapOnUnrecoverable',
+        ),
+      });
+    }
+
+    case 'v20_host_security_hardening_apply': {
+      return buildHostSecurityHardeningApprovalPayload({
+        node_id: reqStr(inp, 'node_id', 'nodeId'),
+        dry_run: reqBool(inp, 'dry_run', 'dryRun'),
+        close_docker_tcp_2375: reqBool(inp, 'close_docker_tcp_2375', 'closeDockerTcp2375'),
+        restrict_redis_6379_to_local_and_lan: reqBool(
+          inp,
+          'restrict_redis_6379_to_local_and_lan',
+          'restrictRedis6379ToLocalAndLan',
+        ),
+        ensure_lan_safe_host_firewall: reqBool(
+          inp,
+          'ensure_lan_safe_host_firewall',
+          'ensureLanSafeHostFirewall',
+        ),
       });
     }
 

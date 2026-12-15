@@ -163,6 +163,7 @@ fn wire_cmd_redacts_create_container_secrets_in_debug_and_json_yet_roundtrips_tu
     let rpc = RpcRequest {
         id: Uuid::new_v4(),
         cmd,
+        auth: None,
     };
     let frame = TunnelFrame::encode_rpc_request(&rpc).unwrap();
     let wire_bytes = frame.encode().unwrap();
@@ -230,6 +231,7 @@ volumes:
     let frame = TunnelFrame::encode_rpc_request(&RpcRequest {
         id: Uuid::new_v4(),
         cmd: compose_cmd,
+        auth: None,
     })
     .unwrap();
     let decoded = frame.decode_rpc_request().unwrap();
@@ -271,6 +273,7 @@ volumes:
     let rec_frame = TunnelFrame::encode_rpc_request(&RpcRequest {
         id: Uuid::new_v4(),
         cmd: recreate_cmd,
+        auth: None,
     })
     .unwrap();
     match rec_frame.decode_rpc_request().unwrap().cmd {

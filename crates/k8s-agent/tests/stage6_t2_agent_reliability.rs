@@ -135,6 +135,7 @@ async fn a1_zero_silent_drop_sends_bounded_fallback_error_frame_over_real_ws_und
         let mut req_frame = TunnelFrame::encode_rpc_request(&RpcRequest {
             id: req_id,
             cmd: AgentCommand::InspectHost {},
+            auth: None,
         })
         .unwrap();
         req_frame.stream_id = target_stream_id;

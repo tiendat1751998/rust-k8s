@@ -80,6 +80,7 @@ fn base_proxy_req(api_server_url: &str, path_and_query: &str) -> K8sApiProxyRequ
         client_cert_pem: None,
         client_key_pem: None,
         use_in_cluster_sa: false,
+        use_host_local_kubeconfig: false,
     }
 }
 
@@ -718,6 +719,7 @@ async fn class3_loopback_patch_gzip_oversize_abort_and_semaphore_concurrency() {
         client_cert_pem: None,
         client_key_pem: None,
         use_in_cluster_sa: false,
+        use_host_local_kubeconfig: false,
     };
     match dispatch_proxy(&disp, patch_req).await {
         AgentResponse::K8sApiProxied(p) => {

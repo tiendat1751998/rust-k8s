@@ -343,6 +343,8 @@ async fn spawn_swarm_agent_peer(
             file_manager_enabled: false,
             sysops_enabled: false,
             health_summary: None,
+            agent_x25519_pubkey_hex: None,
+            discovered_capabilities: None,
         };
         let hb_frame = TunnelFrame::encode_heartbeat(&hb).unwrap();
         sink.send(Message::Binary(hb_frame.encode().unwrap().into()))

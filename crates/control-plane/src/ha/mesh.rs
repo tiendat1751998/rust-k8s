@@ -97,6 +97,7 @@ pub(crate) fn encode_wire_cmd_b64(cmd: &AgentCommand) -> Result<String, AppError
     let frame = TunnelFrame::encode_rpc_request(&RpcRequest {
         id: Uuid::nil(),
         cmd: cmd.clone(),
+        auth: None,
     })?;
     let raw = frame.encode()?;
     Ok(BASE64_STANDARD.encode(raw))

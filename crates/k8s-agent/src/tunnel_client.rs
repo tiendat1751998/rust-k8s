@@ -64,6 +64,8 @@ fn build_heartbeat_frame(
         file_manager_enabled: config.host_files.is_enabled(),
         sysops_enabled: config.sysops.is_any_enabled(),
         health_summary: telemetry.health_summary(),
+        agent_x25519_pubkey_hex: None,
+        discovered_capabilities: None,
     };
     match TunnelFrame::encode_heartbeat(&hb) {
         Ok(frame) => Some(frame),

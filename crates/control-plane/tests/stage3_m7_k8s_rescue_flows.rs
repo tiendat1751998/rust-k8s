@@ -248,6 +248,8 @@ fn sample_health_snapshot(secret_line: &str) -> K8sNodeHealthSnapshot {
             detail: Some("/swapfile enabled".to_owned()),
             suggested_action: Some(K8sRemediationAction::DisableSwap),
         }],
+        static_pod_diagnostics: Vec::new(),
+        etcd_corruption_detail: None,
     }
 }
 
@@ -279,6 +281,8 @@ fn spawn_loopback_rescue_agent(
             file_manager_enabled: false,
             sysops_enabled: false,
             health_summary: None,
+            agent_x25519_pubkey_hex: None,
+            discovered_capabilities: None,
         })
         .unwrap();
         let _ = write
@@ -310,6 +314,8 @@ fn spawn_loopback_rescue_agent(
                                 file_manager_enabled: false,
                                 sysops_enabled: false,
                                 health_summary: None,
+                                agent_x25519_pubkey_hex: None,
+                                discovered_capabilities: None,
                             }).unwrap();
                             let _ = write.send(WsMessage::Binary(pong.encode().unwrap().into())).await;
                         }

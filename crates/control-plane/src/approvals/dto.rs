@@ -85,6 +85,9 @@ pub const ACTION_HOST_SYSCTL_WRITE: &str = "host.sysctl_mutate";
 pub const ACTION_SWARM_NODE_AVAILABILITY: &str = "swarm.node.availability";
 pub const ACTION_SCRIPT_SCHEDULE_MUTATE: &str = "automation.script_schedule.mutate";
 pub const ACTION_BACKUP_ETCD_POLICY_MUTATE: &str = "backup_policy.etcd_mutate";
+pub const ACTION_HOST_CAPABILITY_LEASE_GRANT: &str = "host.capability_lease.grant";
+pub const ACTION_HOST_K8S_ETCD_RECOVER: &str = "host.k8s_rescue.etcd_recover";
+pub const ACTION_HOST_SECURITY_HARDENING: &str = "host.security_hardening.apply";
 
 const MIN_APPROVAL_TTL_SECS: i64 = 60;
 const MAX_APPROVAL_TTL_SECS: i64 = 86_400;
@@ -426,6 +429,9 @@ mod tests {
             ACTION_IAM_MEMBER_POLICY_UPDATE,
             ACTION_GIT_PROVIDER_MUTATE,
             ACTION_GIT_PROVIDER_DELETE,
+            ACTION_HOST_CAPABILITY_LEASE_GRANT,
+            ACTION_HOST_K8S_ETCD_RECOVER,
+            ACTION_HOST_SECURITY_HARDENING,
         ] {
             assert_eq!(validate_action_kind(sysops_action).unwrap(), sysops_action);
         }

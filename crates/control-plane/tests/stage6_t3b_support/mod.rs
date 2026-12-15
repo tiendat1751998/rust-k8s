@@ -219,6 +219,8 @@ pub async fn spawn_workbench_agent_peer(
             file_manager_enabled: true,
             sysops_enabled: true,
             health_summary,
+            agent_x25519_pubkey_hex: None,
+            discovered_capabilities: None,
         };
         let hb_frame = TunnelFrame::encode_heartbeat(&hb).unwrap();
         sink.send(Message::Binary(hb_frame.encode().unwrap().into()))

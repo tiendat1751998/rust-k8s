@@ -9,6 +9,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::Serialize;
 use uuid::Uuid;
 
+use crate::agent_lease::SignedRpcAuth;
 use crate::backup_contracts::{BackupDriver, BackupDriverOptions, validate_backup_exec_params};
 use crate::db_ops::{
     DbDumpDestination, DbEngine, serialize_wire_db_dump_prepare, serialize_wire_db_inspect,
@@ -51,9 +52,19 @@ use super::dtos::{
 pub(super) struct WireRpcRequest<'a> {
     pub(super) id: Uuid,
     pub(super) cmd: WireCmd<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) auth: Option<&'a SignedRpcAuth>,
 }
 
 pub(super) struct WireCmd<'a>(pub(super) &'a AgentCommand);
+
+/// Serializes `cmd` through wire-level [`WireCmd`] into a canonical sorted [`serde_json::Value`].
+pub(crate) fn serialize_wire_command_value(
+    cmd: &AgentCommand,
+) -> Result<serde_json::Value, DomainError> {
+    serde_json::to_value(WireCmd(cmd))
+        .map_err(|err| DomainError::Internal(format!("wire command serialization failed: {err}")))
+}
 
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -590,6 +601,7 @@ pub(super) fn validate_agent_command(cmd: &AgentCommand) -> Result<(), DomainErr
         {
             "invalid volume_name"
         }
+        AgentCommand::ApplyHostSecurityHardening(r) => return r.validate(),
         AgentCommand::ShipLogArchives { s3_uri } => {
             crate::s3::parse_s3_uri_parts(s3_uri, false).map_err(bad_in)?;
             return Ok(());

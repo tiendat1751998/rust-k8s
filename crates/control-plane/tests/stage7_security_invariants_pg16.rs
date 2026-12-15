@@ -1,11 +1,11 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-//! Stage 7/8/9 Permanent Security Gate — PG16 49-Table Auto-RLS Invariant Suite & Red-Team Regressions.
+//! Stage 7/8/9/10 Permanent Security Gate — PG16 51-Table Auto-RLS Invariant Suite & Red-Team Regressions.
 //!
 //! Zero internal mocks, zero silent `DATABASE_URL` skips, zero raw secret literals:
-//! 1. Verifies exact 49 logical public tables = 40 `ENABLE+FORCE` RLS tenant tables (with active
-//!    non-permissive policies, including `alert_maintenance_windows`) + 9 allowlisted global tables,
-//!    and `app_user` `NOBYPASSRLS`/`NOSUPERUSER`.
+//! 1. Verifies exact 51 logical public tables = 42 `ENABLE+FORCE` RLS tenant tables (with active
+//!    non-permissive policies, including `alert_maintenance_windows`, `node_capability_leases`,
+//!    and `vault_secrets`) + 9 allowlisted global tables, and `app_user` `NOBYPASSRLS`/`NOSUPERUSER`.
 //! 2. Verifies systemic `MemberRbacScope` (`allowed_cluster_ids`) `403` enforcement across all 5
 //!    per-node endpoint families (Host PTY, Script Runner, Host File Manager, Linux SysOps, K8s Rescue/Journal).
 //! 3. Verifies Stage 6 DB Workbench 4-Eyes target-substitution rejection (`staging` approval CANNOT
@@ -63,8 +63,34 @@ const EXPECTED_GLOBAL_NON_RLS_TABLES: &[&str] = &[
 ];
 
 // =============================================================================
-// 1. Live PG16 49-Table Auto-RLS & `app_user` `NOBYPASSRLS` Catalog Gate
+// 1. Live PG16 51-Table Auto-RLS & `app_user` `NOBYPASSRLS` Catalog Gate
 // =============================================================================
+
+#[test]
+fn stage10_test_db_guard_rewrites_prod_db_and_rejects_non_test_db() {
+    let syn_pw = format!("{}pw", concat!("syn_", "pg_"));
+    let prod_url = format!("postgres://app_user:{syn_pw}@127.0.0.1:5432/k8sagents?sslmode=require");
+    let rewritten = pg_test_helpers::enforce_test_database_url("DATABASE_URL", &prod_url);
+    assert!(
+        rewritten.ends_with("/k8sagents_test?sslmode=require"),
+        "expected /k8sagents rewrite to preserve query params, got path mismatch"
+    );
+
+    let already_test = format!("postgres://app_user:{syn_pw}@127.0.0.1:5432/k8sagents_test");
+    assert_eq!(
+        pg_test_helpers::enforce_test_database_url("DATABASE_URL", &already_test),
+        already_test
+    );
+
+    let non_test = format!("postgres://app_user:{syn_pw}@127.0.0.1:5432/production_db");
+    let panic_res = std::panic::catch_unwind(|| {
+        let _ = pg_test_helpers::enforce_test_database_url("DATABASE_URL", &non_test);
+    });
+    assert!(
+        panic_res.is_err(),
+        "enforce_test_database_url MUST panic on non-*_test database"
+    );
+}
 
 #[tokio::test]
 async fn stage7_pg16_43_table_auto_rls_and_app_user_invariants() {
@@ -133,8 +159,8 @@ async fn stage7_pg16_43_table_auto_rls_and_app_user_invariants() {
 
     assert_eq!(
         table_rows.len(),
-        49,
-        "expected exactly 49 logical public tables (40 FORCE-RLS tenant + 9 global); found {}: {:?}",
+        51,
+        "expected exactly 51 logical public tables (42 FORCE-RLS tenant + 9 global); found {}: {:?}",
         table_rows.len(),
         table_rows
             .iter()
@@ -148,16 +174,20 @@ async fn stage7_pg16_43_table_auto_rls_and_app_user_invariants() {
     );
     assert_eq!(
         tenant_tables.len(),
-        40,
-        "expected exactly 40 tenant tables with ENABLE+FORCE RLS, found {}: {tenant_tables:?}",
+        42,
+        "expected exactly 42 tenant tables with ENABLE+FORCE RLS, found {}: {tenant_tables:?}",
         tenant_tables.len()
     );
-    assert!(
-        tenant_tables
-            .iter()
-            .any(|t| t == "alert_maintenance_windows"),
-        "alert_maintenance_windows MUST be in the 40 FORCE-RLS tenant tables"
-    );
+    for required_tbl in [
+        "alert_maintenance_windows",
+        "node_capability_leases",
+        "vault_secrets",
+    ] {
+        assert!(
+            tenant_tables.iter().any(|t| t == required_tbl),
+            "{required_tbl} MUST be in the 42 FORCE-RLS tenant tables"
+        );
+    }
     assert!(
         rls_violations.is_empty(),
         "tenant tables missing ENABLE+FORCE ROW LEVEL SECURITY: {rls_violations:?}"
@@ -202,6 +232,62 @@ async fn stage7_pg16_43_table_auto_rls_and_app_user_invariants() {
             "FORCE-RLS tenant table '{tbl}' has zero active policies in pg_policies"
         );
     }
+
+    // 1d. Verify Stage 10 migration 0026 structural security invariants on live PG16 catalog:
+    // - vault_secrets.scoped_node_id FK MUST use ON DELETE CASCADE (confdeltype = 'c') so node deletion never widens scope to NULL
+    // - idx_vault_secrets_scoped_node partial index exists
+    // - node_capability_leases enforces UNIQUE (workspace_id, node_id, lease_seq)
+    let vault_fk_deltype: String = sqlx::query_scalar(
+        "SELECT c.confdeltype::text \
+         FROM pg_constraint c \
+         JOIN pg_attribute a ON a.attrelid = c.conrelid AND c.conkey = ARRAY[a.attnum] \
+         WHERE c.conrelid = 'vault_secrets'::regclass \
+           AND c.contype = 'f' \
+           AND a.attname = 'scoped_node_id'",
+    )
+    .fetch_one(&app_pool)
+    .await
+    .expect("vault_secrets.scoped_node_id FK must exist");
+    assert_eq!(
+        vault_fk_deltype, "c",
+        "vault_secrets.scoped_node_id FK MUST be ON DELETE CASCADE (confdeltype='c')"
+    );
+
+    let scoped_idx_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS( \
+            SELECT 1 FROM pg_indexes \
+            WHERE schemaname = 'public' \
+              AND tablename = 'vault_secrets' \
+              AND indexname = 'idx_vault_secrets_scoped_node' \
+         )",
+    )
+    .fetch_one(&app_pool)
+    .await
+    .expect("pg_indexes check for idx_vault_secrets_scoped_node must succeed");
+    assert!(
+        scoped_idx_exists,
+        "idx_vault_secrets_scoped_node partial index MUST exist on vault_secrets"
+    );
+
+    let lease_seq_unique_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS( \
+            SELECT 1 FROM pg_constraint c \
+            WHERE c.conrelid = 'node_capability_leases'::regclass \
+              AND c.contype = 'u' \
+              AND ( \
+                SELECT array_agg(a.attname::text ORDER BY u.ord) \
+                FROM unnest(c.conkey) WITH ORDINALITY AS u(attnum, ord) \
+                JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = u.attnum \
+              ) = ARRAY['workspace_id', 'node_id', 'lease_seq'] \
+         )",
+    )
+    .fetch_one(&app_pool)
+    .await
+    .expect("pg_constraint check for node_capability_leases unique seq must succeed");
+    assert!(
+        lease_seq_unique_exists,
+        "node_capability_leases MUST enforce UNIQUE (workspace_id, node_id, lease_seq)"
+    );
 }
 
 // =============================================================================

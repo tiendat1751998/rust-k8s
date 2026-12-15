@@ -191,6 +191,8 @@ async fn gather_snapshot(
         swap_entries,
         disk_checks,
         static_pods,
+        static_pod_diagnostics: Vec::new(),
+        etcd_corruption_detail: None,
         crictl_available,
         crictl_error,
         pki_certs,

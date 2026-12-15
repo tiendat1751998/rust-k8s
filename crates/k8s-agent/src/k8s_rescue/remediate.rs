@@ -125,6 +125,10 @@ async fn remediate_k8s_node_inner(
                 .unwrap_or(DEFAULT_K8S_RESCUE_KUBEADM_TIMEOUT);
             exec_renew_kubeadm_certs(opts.kubeadm_bin.unwrap_or("kubeadm"), dry_run, timeout).await
         }
+        K8sRemediationAction::RepairEtcdDataDir { .. } => Err((
+            ErrorCode::InvalidInput,
+            "repair_etcd_data_dir remediation is not yet enabled on this agent build".to_owned(),
+        )),
     };
 
     let (dry_run, summary, output) = match outcome {
@@ -359,6 +363,7 @@ fn restart_unit_for_action(action: K8sRemediationAction) -> Option<&'static str>
         K8sRemediationAction::RestartEtcd => Some("etcd.service"),
         K8sRemediationAction::DisableSwap
         | K8sRemediationAction::PruneDeadContainers { .. }
-        | K8sRemediationAction::RenewKubeadmCerts { .. } => None,
+        | K8sRemediationAction::RenewKubeadmCerts { .. }
+        | K8sRemediationAction::RepairEtcdDataDir { .. } => None,
     }
 }

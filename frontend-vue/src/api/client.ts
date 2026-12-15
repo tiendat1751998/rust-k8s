@@ -207,12 +207,16 @@ function shouldAttemptTokenRefresh(path: string, apiErr: ApiError): boolean {
   if (
     path.includes('/api/v1/auth/login') ||
     path.includes('/api/v1/auth/refresh') ||
+    path.includes('/api/v1/auth/logout') ||
     path.includes('/healthz') ||
     path.includes('/readyz')
   ) {
     return false;
   }
-  if (path.includes('/api/v1/auth/step-up')) {
+  if (
+    path.includes('/api/v1/auth/step-up') ||
+    path.includes('/api/v1/auth/totp/')
+  ) {
     return apiErr.code === 'TOKEN_EXPIRED';
   }
   return apiErr.code === 'TOKEN_EXPIRED' || apiErr.code === 'UNAUTHORIZED';
@@ -227,13 +231,15 @@ async function refreshAccessTokenSingleFlight(): Promise<string | null> {
     const auth = useAuthStore();
     try {
       const wsId = auth.workspaceId.trim();
-      const headers: Record<string, string> = {};
+      const headers: Record<string, string> = {
+        'X-CSRF-Protection': '1',
+      };
       if (wsId) {
         headers['X-Workspace-Id'] = wsId;
       }
       const response = await fetch('/api/v1/auth/refresh', {
         method: 'POST',
-        credentials: 'same-origin',
+        credentials: 'include',
         headers,
       });
       if (!response.ok) {
@@ -573,6 +579,10 @@ export const apiClient: ApiClient = {
   async logout(): Promise<void> {
     await this.request<unknown>('/api/v1/auth/logout', {
       method: 'POST',
+      credentials: 'include',
+      headers: {
+        'X-CSRF-Protection': '1',
+      },
       skipAuthRefresh: true,
       skipStepUp: true,
     });

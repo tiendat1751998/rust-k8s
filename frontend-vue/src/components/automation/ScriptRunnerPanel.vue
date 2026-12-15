@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, useId, watch } from 'vue';
-import { APPROVAL_UUID_REGEX } from '@/api/approvals';
+import { APPROVAL_UUID_REGEX, NODE_LEASE_CAPABILITY } from '@/api/approvals';
 import { sha256HexBytes, validateHostFilePathClient } from '@/api/hostFiles';
 import type { HostSummaryDto } from '@/api/hosts';
 import {
@@ -30,6 +30,7 @@ import {
 } from '@/api/scripts';
 import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
+import AgentLeaseQuickBar from '@/components/common/AgentLeaseQuickBar.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import EmptyState from '@/components/common/EmptyState.vue';
 import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
@@ -37,6 +38,8 @@ import StatusDot from '@/components/common/StatusDot.vue';
 import ScriptOutputCards from '@/components/automation/ScriptOutputCards.vue';
 import ScriptTemplateScheduleModal from '@/components/automation/ScriptTemplateScheduleModal.vue';
 import { formatBytes, formatRelativeTime, isAbortError, runtimeLabel } from '@/utils/format';
+
+const SCRIPT_RUNNER_REQUIRED_CAPS = [NODE_LEASE_CAPABILITY.SCRIPT_RUNNER] as const;
 
 const RUNTIME_FILTER = {
   ALL: 'all',
@@ -122,6 +125,12 @@ const readyHostsCount = computed(
     filteredHosts.value.filter(
       (h) => h.status === HOST_STATE.ONLINE && Boolean(h.script_runner_enabled),
     ).length,
+);
+
+const firstLeaseNeededHost = computed(
+  () =>
+    props.hosts.find((h) => selectedNodeIds.value.includes(h.id) && h.script_runner_enabled === false) ??
+    null,
 );
 
 const scriptByteLen = computed(() => new TextEncoder().encode(scriptBody.value).byteLength);
@@ -543,7 +552,7 @@ defineExpose({ refreshAll });
           compact
           icon="server"
           title="No matching hosts"
-          description="Enroll Linux agents with AGENT_ENABLE_SCRIPT_RUNNER=true to execute fleet scripts."
+          description="Enroll Linux agents and grant a signed Script Runner capability lease to execute fleet scripts without SSH."
         />
 
         <div v-else class="host-checklist" role="group" aria-label="Target hosts">
@@ -562,12 +571,21 @@ defineExpose({ refreshAll });
               <div class="host-check-meta font-mono">
                 <span class="badge badge-neutral">{{ runtimeLabel(h.runtime_kind) }}</span>
                 <span class="badge" :class="h.script_runner_enabled ? 'badge-agent' : 'badge-amber'">
-                  {{ h.script_runner_enabled ? 'Runner Ready' : 'Runner Disabled' }}
+                  {{ h.script_runner_enabled ? 'Runner Ready' : 'Lease Required' }}
                 </span>
               </div>
             </div>
           </label>
         </div>
+
+        <AgentLeaseQuickBar
+          v-if="firstLeaseNeededHost"
+          :node-id="firstLeaseNeededHost.id"
+          :hostname="firstLeaseNeededHost.hostname"
+          :required-capabilities="SCRIPT_RUNNER_REQUIRED_CAPS"
+          compact
+          test-id="scripts-lease-bar"
+        />
 
         <div class="tpl-section">
           <h4 class="meta-heading font-mono">SAVED TEMPLATES ({{ templates.length }})</h4>

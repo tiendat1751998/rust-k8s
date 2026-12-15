@@ -19,6 +19,11 @@ import {
   type UpdateMaintenanceWindowRequest,
 } from '@/api/alertMaintenance';
 import BaseIcon from '@/components/common/BaseIcon.vue';
+import EntityTargetSelect, {
+  ENTITY_TARGET_KIND,
+  type EntityTargetItem,
+  type EntityTargetKind,
+} from '@/components/common/EntityTargetSelect.vue';
 
 export interface MaintenanceTargetOption {
   id: string;
@@ -79,11 +84,29 @@ const useCustomEndTime = ref(false);
 const submitting = ref(false);
 const errorMessage = ref<string | null>(null);
 
-const scopeTargets = computed<MaintenanceTargetOption[]>(() => {
-  if (scopeKind.value === MAINTENANCE_SCOPE_KIND.NODE) return props.nodes;
-  if (scopeKind.value === MAINTENANCE_SCOPE_KIND.CLUSTER) return props.clusters;
-  if (scopeKind.value === MAINTENANCE_SCOPE_KIND.DEPLOY_APP) return props.deployApps;
-  return [];
+const scopeEntityKind = computed<EntityTargetKind>(() => {
+  if (scopeKind.value === MAINTENANCE_SCOPE_KIND.CLUSTER) return ENTITY_TARGET_KIND.CLUSTER;
+  if (scopeKind.value === MAINTENANCE_SCOPE_KIND.DEPLOY_APP) return ENTITY_TARGET_KIND.DEPLOY_APP;
+  return ENTITY_TARGET_KIND.NODE;
+});
+
+const scopeEntityItems = computed<readonly EntityTargetItem[] | undefined>(() => {
+  if (scopeKind.value === MAINTENANCE_SCOPE_KIND.NODE) {
+    return props.nodes.length > 0
+      ? props.nodes.map((n) => ({ id: n.id, name: n.label }))
+      : undefined;
+  }
+  if (scopeKind.value === MAINTENANCE_SCOPE_KIND.CLUSTER) {
+    return props.clusters.length > 0
+      ? props.clusters.map((c) => ({ id: c.id, name: c.label }))
+      : undefined;
+  }
+  if (scopeKind.value === MAINTENANCE_SCOPE_KIND.DEPLOY_APP) {
+    return props.deployApps.length > 0
+      ? props.deployApps.map((a) => ({ id: a.id, name: a.label }))
+      : undefined;
+  }
+  return undefined;
 });
 
 const isScheduled = computed(() => sourceKind.value === MAINTENANCE_SOURCE_KIND.SCHEDULED);
@@ -327,24 +350,14 @@ async function handleSubmit(): Promise<void> {
 
           <div v-if="needsTarget" class="field-group">
             <label :for="targetId" class="field-label">{{ maintenanceScopeLabel(scopeKind) }} Target</label>
-            <select
-              v-if="scopeTargets.length > 0"
+            <EntityTargetSelect
               :id="targetId"
               v-model="scopeTargetId"
-              class="select font-mono"
-              data-testid="mw-target-select"
-            >
-              <option value="">Select {{ maintenanceScopeLabel(scopeKind).toLowerCase() }}...</option>
-              <option v-for="opt in scopeTargets" :key="opt.id" :value="opt.id">{{ opt.label }}</option>
-            </select>
-            <input
-              v-else
-              :id="targetId"
-              v-model="scopeTargetId"
-              type="text"
-              class="input font-mono"
-              placeholder="Target resource UUID"
-              data-testid="mw-target-input"
+              :entity-kind="scopeEntityKind"
+              :items="scopeEntityItems"
+              :placeholder="`Select ${maintenanceScopeLabel(scopeKind).toLowerCase()}...`"
+              :disabled="submitting"
+              test-id="mw-target-select"
             />
           </div>
 

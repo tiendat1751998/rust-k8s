@@ -565,11 +565,26 @@ export function validateUptimeProbeUrl(raw: string): string | null {
   return null;
 }
 
+export interface ApplyCoreAlertPackResponse {
+  created_count: number;
+  skipped_count: number;
+  rules: AlertRuleDto[];
+}
+
 export async function listAlertPresets(
   signal?: AbortSignal,
 ): Promise<ApiEnvelope<AlertRulePresetDto[]>> {
   return apiClient.request<AlertRulePresetDto[]>('/api/v1/alerts/presets', {
     method: 'GET',
+    signal,
+  });
+}
+
+export async function applyCoreAlertPack(
+  signal?: AbortSignal,
+): Promise<ApiEnvelope<ApplyCoreAlertPackResponse>> {
+  return apiClient.request<ApplyCoreAlertPackResponse>('/api/v1/alerts/presets/apply-pack', {
+    method: 'POST',
     signal,
   });
 }

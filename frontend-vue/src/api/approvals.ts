@@ -354,6 +354,28 @@ const K8S_SECRET_KEY_REGEX = /^[A-Za-z0-9._-]{1,253}$/;
 const STRICT_STD_BASE64_REGEX =
   /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 const SECRET_REF_ENV_REGEX = /^env:[A-Z0-9_]{1,128}$/;
+const SECRET_REF_VAULT_PREFIX = 'vault:';
+const NIL_UUID_REGEX = /^0{8}-0{4}-0{4}-0{4}-0{12}$/;
+
+function normalizeRequiredSecretRef(raw: string): string {
+  const trimmed = normalizeRequiredText(raw, 'secret_ref');
+  if (SECRET_REF_ENV_REGEX.test(trimmed)) {
+    return trimmed;
+  }
+  if (trimmed.slice(0, SECRET_REF_VAULT_PREFIX.length).toLowerCase() === SECRET_REF_VAULT_PREFIX) {
+    const uuidPart = trimmed.slice(SECRET_REF_VAULT_PREFIX.length).toLowerCase();
+    if (!APPROVAL_UUID_REGEX.test(uuidPart)) {
+      throw new Error('vault secret_ref must carry a canonical lowercase UUID');
+    }
+    if (NIL_UUID_REGEX.test(uuidPart)) {
+      throw new Error('vault secret_ref UUID must not be nil');
+    }
+    return `${SECRET_REF_VAULT_PREFIX}${uuidPart}`;
+  }
+  throw new Error(
+    'secret_ref must match ^env:[A-Z0-9_]{1,128}$ or ^vault:<canonical-lowercase-uuid>$',
+  );
+}
 const SWARM_AVAILABILITY_SET: ReadonlySet<string> = new Set(
   Object.values(SWARM_NODE_AVAILABILITY),
 );
@@ -655,10 +677,7 @@ export function buildBackupPolicyEtcdUpsertApprovalPayload(
   }
   const name = normalizeRequiredText(input.name, 'name');
   const targetPathOrDb = normalizeRequiredText(input.target_path_or_db, 'target_path_or_db');
-  const secretRef = normalizeRequiredText(input.secret_ref, 'secret_ref');
-  if (!SECRET_REF_ENV_REGEX.test(secretRef)) {
-    throw new Error(`secret_ref must match ^env:[A-Z0-9_]{1,128}$`);
-  }
+  const secretRef = normalizeRequiredSecretRef(input.secret_ref);
   const x25519PublicKey = normalizeRequiredHex64(input.x25519_public_key, 'x25519_public_key');
   if (!STAGE9_DEST_KIND_SET.has(input.dest_kind)) {
     throw new Error(`Invalid backup dest_kind '${String(input.dest_kind)}'`);

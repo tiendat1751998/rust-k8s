@@ -24,6 +24,10 @@ import {
 } from '@/api/k8sRescue';
 import { validateCronFiveFields, type BackupPolicyDto } from '@/api/backups';
 import type { HostSummaryDto } from '@/api/hosts';
+import EntityTargetSelect, {
+  ENTITY_TARGET_KIND,
+  type EntityTargetItem,
+} from '@/components/common/EntityTargetSelect.vue';
 import SlideOverDrawer from '@/components/common/SlideOverDrawer.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import { playbookCommandLabel } from '@/utils/format';
@@ -108,30 +112,18 @@ const commandItems = ALLOWED_PLAYBOOK_COMMANDS.map((cmd) => ({
   value: cmd,
 }));
 
-const filterNodeItems = computed(() => [
-  { label: 'Any Node', value: ANY_SENTINEL },
-  ...props.hosts.map((h) => ({ label: h.hostname, value: h.id })),
-]);
-
-const cmdNodeItems = computed(() =>
-  props.hosts.map((h) => ({ label: h.hostname, value: h.id })),
+const hostEntityItems = computed<readonly EntityTargetItem[]>(() =>
+  props.hosts.map((h) => ({ id: h.id, name: h.hostname, meta: `${h.runtime_kind} · ${h.status}` })),
 );
 
-const policyItems = computed(() =>
-  props.policies.map((p) => ({ label: `${p.name} (${p.driver})`, value: p.id })),
+const policyEntityItems = computed<readonly EntityTargetItem[]>(() =>
+  props.policies.map((p) => ({ id: p.id, name: p.name, meta: p.driver })),
 );
 
 const filterSeverityModel = computed({
   get: () => filterSeverity.value || ANY_SENTINEL,
   set: (val: string) => {
     filterSeverity.value = val === ANY_SENTINEL ? '' : (val as AlertSeverity);
-  },
-});
-
-const filterNodeModel = computed({
-  get: () => filterNodeId.value || ANY_SENTINEL,
-  set: (val: string) => {
-    filterNodeId.value = val === ANY_SENTINEL ? '' : val;
   },
 });
 
@@ -366,15 +358,15 @@ async function submitPlaybook(): Promise<void> {
           </div>
           <div class="field-group">
             <label :for="fNodeId" class="field-label">Node Scope</label>
-            <USelectMenu
+            <EntityTargetSelect
               :id="fNodeId"
-              v-model="filterNodeModel"
-              :items="filterNodeItems"
-              value-key="value"
-              label-key="label"
-              class="w-full"
-              :ui="{ ...FORM_SELECT_UI }"
-              aria-label="Node Scope"
+              v-model="filterNodeId"
+              :entity-kind="ENTITY_TARGET_KIND.NODE"
+              :items="hostEntityItems"
+              placeholder="Any Node"
+              allow-empty
+              :disabled="submitting"
+              test-id="playbook-scope-node-select"
             />
           </div>
         </div>
@@ -397,26 +389,25 @@ async function submitPlaybook(): Promise<void> {
           />
         </div>
 
-        <div v-if="commandKind !== 'run_backup'" class="field-group">
+        <div v-if="commandKind !== PLAYBOOK_COMMAND_KIND.RUN_BACKUP" class="field-group">
           <label :for="cmdNodeId" class="field-label">Target Node</label>
-          <USelectMenu
+          <EntityTargetSelect
             :id="cmdNodeId"
             v-model="cmdNodeIdVal"
-            :items="cmdNodeItems"
-            value-key="value"
-            label-key="label"
-            class="w-full"
-            :ui="{ ...FORM_SELECT_UI }"
-            aria-label="Target Node"
+            :entity-kind="ENTITY_TARGET_KIND.NODE"
+            :items="hostEntityItems"
+            placeholder="Select target node..."
+            :disabled="submitting"
+            test-id="playbook-target-node-select"
           />
         </div>
 
-        <div v-if="commandKind === 'restart_container'" class="field-group">
+        <div v-if="commandKind === PLAYBOOK_COMMAND_KIND.RESTART_CONTAINER" class="field-group">
           <label :for="containerIdInput" class="field-label">Container ID / Name</label>
           <input :id="containerIdInput" v-model="containerId" type="text" class="input font-mono" placeholder="nginx-proxy" />
         </div>
 
-        <template v-else-if="commandKind === 'scale_swarm_service'">
+        <template v-else-if="commandKind === PLAYBOOK_COMMAND_KIND.SCALE_SWARM_SERVICE">
           <div class="form-grid-2">
             <div class="field-group">
               <label :for="serviceIdInput" class="field-label">Swarm Service ID / Name</label>
@@ -429,20 +420,17 @@ async function submitPlaybook(): Promise<void> {
           </div>
         </template>
 
-        <div v-else-if="commandKind === 'run_backup'" class="field-group">
+        <div v-else-if="commandKind === PLAYBOOK_COMMAND_KIND.RUN_BACKUP" class="field-group">
           <label :for="policyIdInput" class="field-label">Backup Policy</label>
-          <USelectMenu
-            v-if="policies.length > 0"
+          <EntityTargetSelect
             :id="policyIdInput"
             v-model="policyIdVal"
-            :items="policyItems"
-            value-key="value"
-            label-key="label"
-            class="w-full"
-            :ui="{ ...FORM_SELECT_UI }"
-            aria-label="Backup Policy"
+            :entity-kind="ENTITY_TARGET_KIND.PLAYBOOK"
+            :items="policyEntityItems"
+            :placeholder="policyEntityItems.length > 0 ? 'Select backup policy...' : 'No backup policies configured'"
+            :disabled="submitting"
+            test-id="playbook-policy-select"
           />
-          <input v-else :id="policyIdInput" v-model="policyIdVal" type="text" class="input font-mono" placeholder="Policy UUID" />
         </div>
 
         <template v-else-if="commandKind === PLAYBOOK_COMMAND_KIND.READ_JOURNAL">

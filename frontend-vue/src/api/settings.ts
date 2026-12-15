@@ -578,8 +578,18 @@ export async function testNotificationChannel(
   });
 }
 
-export async function enrollTotp(): Promise<ApiEnvelope<TotpEnrollResponse>> {
-  return apiClient.request<TotpEnrollResponse>('/api/v1/auth/totp/enroll', { method: 'POST' });
+export interface TotpEnrollRequest {
+  password?: string;
+}
+
+export async function enrollTotp(
+  payload?: TotpEnrollRequest,
+): Promise<ApiEnvelope<TotpEnrollResponse>> {
+  const hasPassword = typeof payload?.password === 'string' && payload.password.length > 0;
+  return apiClient.request<TotpEnrollResponse>('/api/v1/auth/totp/enroll', {
+    method: 'POST',
+    ...(hasPassword ? { body: JSON.stringify({ password: payload.password }) } : {}),
+  });
 }
 
 export async function verifyTotp(payload: TotpVerifyRequest): Promise<ApiEnvelope<TotpVerifyResponse>> {

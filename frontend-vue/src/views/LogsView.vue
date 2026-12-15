@@ -15,6 +15,7 @@ import {
   type IndexedLogEntry,
 } from '@/composables/useLogStream';
 import BaseIcon from '@/components/common/BaseIcon.vue';
+import KpiTelemetryRibbon, { type KpiRibbonItem } from '@/components/common/KpiTelemetryRibbon.vue';
 import PageHeader from '@/components/common/PageHeader.vue';
 import FacetFilterRail, { FACET_TONE, type FacetGroup } from '@/components/common/FacetFilterRail.vue';
 import VirtualWindow from '@/components/logs/VirtualWindow.vue';
@@ -40,6 +41,16 @@ const LOG_SEVERITY = {
   WARN: 'WARN',
   INFO: 'INFO',
   DEBUG: 'DEBUG',
+} as const;
+
+const STREAM_CONN_STATE = {
+  LIVE: 'live',
+  RECONNECTING: 'reconnecting',
+} as const;
+
+const STREAM_MODE_KIND = {
+  LIVE: 'live',
+  HISTORY: 'history',
 } as const;
 
 function normalizeLogSeverity(raw: string): string {
@@ -319,6 +330,60 @@ const surroundingEntries = computed(() => {
   const idx = list.findIndex((e) => e.id === inspectedEntry.value?.id);
   if (idx < 0) return [];
   return list.slice(Math.max(0, idx - 20), Math.min(list.length, idx + 21));
+});
+
+const streamKpiItems = computed<KpiRibbonItem[]>(() => {
+  const total = filteredEntries.value.length;
+  const errCount = filteredEntries.value.filter(
+    (e) => normalizeLogSeverity(e.level) === LOG_SEVERITY.ERROR,
+  ).length;
+  const warnCount = filteredEntries.value.filter(
+    (e) => normalizeLogSeverity(e.level) === LOG_SEVERITY.WARN,
+  ).length;
+  const connLabel =
+    mode.value === STREAM_MODE_KIND.HISTORY
+      ? 'Ring History'
+      : stream.connectionState.value === STREAM_CONN_STATE.LIVE
+        ? 'Live Connected'
+        : stream.connectionState.value === STREAM_CONN_STATE.RECONNECTING
+          ? 'Reconnecting'
+          : 'Idle';
+  return [
+    {
+      key: 'stream-state',
+      label: 'Stream Mode',
+      value: connLabel,
+      tone:
+        mode.value === STREAM_MODE_KIND.LIVE && stream.connectionState.value === STREAM_CONN_STATE.LIVE
+          ? 'success'
+          : stream.connectionState.value === STREAM_CONN_STATE.RECONNECTING
+            ? 'warning'
+            : 'neutral',
+      icon: 'activity',
+    },
+    {
+      key: 'buffered',
+      label: 'Visible Lines',
+      value: total.toLocaleString('en-US'),
+      tone: 'neutral',
+      icon: 'terminal',
+      subtitle: `${targetNodeIds.value.length} target node${targetNodeIds.value.length === 1 ? '' : 's'}`,
+    },
+    {
+      key: 'errors',
+      label: 'Errors / Warns',
+      value: `${errCount} / ${warnCount}`,
+      tone: errCount > 0 ? 'danger' : warnCount > 0 ? 'warning' : 'neutral',
+      icon: 'alert-triangle',
+    },
+    {
+      key: 'sources',
+      label: 'Active Sources',
+      value: Math.max(discoveredSources.value.length, logSources.value.length),
+      tone: 'neutral',
+      icon: 'layers',
+    },
+  ];
 });
 
 const emptyMessage = computed(() => {
@@ -646,6 +711,8 @@ onUnmounted(() => {
     </PageHeader>
 
     <template v-if="activeWorkbenchTab === 'stream'">
+      <KpiTelemetryRibbon :items="streamKpiItems" />
+
       <LogStreamToolbar
         v-model:mode="mode"
         v-model:node-id="selectedNodeId"

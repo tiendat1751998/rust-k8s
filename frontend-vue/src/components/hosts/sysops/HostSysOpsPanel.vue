@@ -1,11 +1,13 @@
 <script setup lang="ts">
 import { computed, ref, useId, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
+import { NODE_LEASE_CAPABILITY } from '@/api/approvals';
 import { DIAGNOSTICS_SUB_PANEL, type DiagnosticsSubPanelKind } from '@/api/hostDiagnostics';
 import type { HostSummaryDto } from '@/api/hosts';
 import { CAPABILITY } from '@/api/iam';
 import { SYSOPS_PANEL, type SysOpsPanelKind } from '@/api/sysops';
 import { useAuthStore } from '@/stores/authStore';
+import AgentLeaseQuickBar from '@/components/common/AgentLeaseQuickBar.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import EmptyState from '@/components/common/EmptyState.vue';
 import HostFirewallPanel from '@/components/hosts/sysops/HostFirewallPanel.vue';
@@ -18,6 +20,11 @@ import HostSysctlPanel from '@/components/hosts/diagnostics/HostSysctlPanel.vue'
 import HostSshPosturePanel from '@/components/hosts/diagnostics/HostSshPosturePanel.vue';
 
 type CombinedSysOpsPanelKind = SysOpsPanelKind | DiagnosticsSubPanelKind;
+
+const SYSOPS_REQUIRED_CAPS = [
+  NODE_LEASE_CAPABILITY.FIREWALL_AND_HARDENING,
+  NODE_LEASE_CAPABILITY.SYSTEMD_MUTATE,
+] as const;
 
 const HOST_STATUS = {
   ONLINE: 'online',
@@ -285,12 +292,21 @@ defineExpose({ refresh });
       </span>
     </div>
 
-    <div v-if="selectedHost && selectedHost.sysops_enabled === false" class="warn-banner" role="status">
-      <BaseIcon name="alert-triangle" :size="15" />
-      <span>
-        <code>AGENT_ENABLE_SYSOPS=true</code> is not active on
-        <strong class="font-mono">{{ selectedHost.hostname }}</strong>. Inspection or mutations may return 403 Forbidden until enabled in the node agent config.
-      </span>
+    <div v-if="selectedHost && selectedHost.sysops_enabled === false" class="sysops-lease-stack" role="status">
+      <div class="warn-banner">
+        <BaseIcon name="alert-triangle" :size="15" />
+        <span>
+          Zero-SSH System Ops guard: grant a signed capability lease on
+          <strong class="font-mono">{{ selectedHost.hostname }}</strong> to unlock Firewall, APT, Cron, and Systemd mutations without SSH.
+        </span>
+      </div>
+      <AgentLeaseQuickBar
+        :node-id="selectedHost.id"
+        :hostname="selectedHost.hostname"
+        :required-capabilities="SYSOPS_REQUIRED_CAPS"
+        compact
+        test-id="sysops-lease-bar"
+      />
     </div>
 
     <EmptyState
@@ -372,5 +388,6 @@ defineExpose({ refresh });
 .sub-tabs { max-width: 100%; overflow-x: auto; }
 .sub-tab-btn { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
 .readonly-banner { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-radius: var(--rounded-md); background-color: var(--bg-pill-sky); border: 1px solid var(--border-pill-sky); color: var(--fg-pill-sky); font-size: var(--text-caption); }
+.sysops-lease-stack { display: flex; flex-direction: column; gap: 8px; }
 .warn-banner { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-radius: var(--rounded-md); background-color: var(--color-status-warning-bg); border: 1px solid var(--color-status-warning-border); color: var(--color-status-warning); font-size: var(--text-caption); }
 </style>

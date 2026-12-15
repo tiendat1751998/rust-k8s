@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue';
-import { APPROVAL_UUID_REGEX } from '@/api/approvals';
+import { APPROVAL_UUID_REGEX, NODE_LEASE_CAPABILITY } from '@/api/approvals';
 import {
   ACTION_DB_SESSION_SIGNAL,
   PG_SESSION_SIGNAL,
@@ -15,6 +15,7 @@ import {
   type PgSessionActivityDto,
   type PgSessionSignalKind,
 } from '@/api/dbOps';
+import AgentLeaseQuickBar from '@/components/common/AgentLeaseQuickBar.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
 import { useAppStore } from '@/stores/appStore';
@@ -26,6 +27,8 @@ const PG_STATE = {
   IDLE: 'idle',
   IDLE_IN_TX: 'idle in transaction',
 } as const;
+
+const DB_MUTATION_REQUIRED_CAPS = [NODE_LEASE_CAPABILITY.DB_MUTATIONS] as const;
 
 const props = defineProps<{
   connection: DbConnectionDto;
@@ -264,12 +267,17 @@ onBeforeUnmount(() => abortAll());
       role="status"
       data-testid="db-mutations-disabled-hint"
     >
-      <strong class="guidance-title">Agent DB Mutations Disabled (Fail-Closed)</strong>
+      <strong class="guidance-title">Agent DB Mutations Lease Required</strong>
       <p class="sub-copy">
-        This node runs with <code>AGENT_ALLOW_DB_MUTATIONS=false</code>. To permit Admin session signaling,
-        chunked restores, or Redis writes, set <code>AGENT_ALLOW_DB_MUTATIONS=true</code> in the host agent
-        environment and restart <code>k8s-agent</code>.
+        Zero-SSH fail-closed guard: grant a signed <strong>DB Mutations</strong> capability lease on this node
+        to permit Admin session signaling, chunked restores, or Redis writes.
       </p>
+      <AgentLeaseQuickBar
+        :node-id="connection.node_id"
+        :required-capabilities="DB_MUTATION_REQUIRED_CAPS"
+        compact
+        test-id="pg-activity-lease-bar"
+      />
     </div>
 
     <div v-if="pendingSignal && isAdmin" class="card approval-box">

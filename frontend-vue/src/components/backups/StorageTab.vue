@@ -8,10 +8,10 @@ import {
 import type { WorkspaceSettingsDto } from '@/api/settings';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import CopyButton from '@/components/common/CopyButton.vue';
-import CompactSummaryStrip, { type SummaryStripItem } from '@/components/common/CompactSummaryStrip.vue';
+import KpiTelemetryRibbon, { type KpiRibbonItem } from '@/components/common/KpiTelemetryRibbon.vue';
 import EmptyState from '@/components/common/EmptyState.vue';
 import OperationalTable, { type TableColumn } from '@/components/common/OperationalTable.vue';
-import { computeRatioPct, formatBytes, formatRelativeTime, formatUtcTimestamp } from '@/utils/format';
+import { formatBytes, formatRelativeTime, formatUtcTimestamp } from '@/utils/format';
 
 const props = withDefaults(
   defineProps<{
@@ -32,10 +32,9 @@ const emit = defineEmits<{
   retry: [];
 }>();
 
-const summaryStripItems = computed<SummaryStripItem[]>(() => {
+const summaryStripItems = computed<KpiRibbonItem[]>(() => {
   const s = props.summary;
   const failedCount = s?.failed_24h ?? null;
-  const verifiedRatio = s && s.total_snapshots > 0 ? computeRatioPct(s.verified_count, s.total_snapshots) : undefined;
   return [
     {
       key: 'bytes',
@@ -59,15 +58,12 @@ const summaryStripItems = computed<SummaryStripItem[]>(() => {
       tone: s && s.verified_count > 0 ? 'success' : 'neutral',
       icon: 'shield',
       ...(s && s.total_snapshots > 0 ? { subtitle: `${s.verified_count} / ${s.total_snapshots} verified` } : {}),
-      ratioTone: 'emerald',
-      ...(verifiedRatio !== undefined ? { ratio: verifiedRatio } : {}),
     },
     {
       key: 'failed',
       label: 'Failures (24h)',
       value: s ? s.failed_24h : '--',
       tone: failedCount !== null && failedCount > 0 ? 'danger' : 'neutral',
-      pill: failedCount !== null && failedCount > 0,
       icon: 'alert-triangle',
       ...(failedCount && failedCount > 0 ? { subtitle: `${failedCount} failed` } : {}),
     },
@@ -125,7 +121,7 @@ function formatFingerprint(pubKey: string): string {
 
 <template>
   <div class="storage-stack">
-    <CompactSummaryStrip :items="summaryStripItems" />
+    <KpiTelemetryRibbon :items="summaryStripItems" />
 
     <OperationalTable
       :columns="destColumns"

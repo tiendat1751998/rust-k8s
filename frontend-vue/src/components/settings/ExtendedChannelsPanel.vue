@@ -18,17 +18,26 @@ import {
 } from '@/api/settings';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
+import { useAuthStore } from '@/stores/authStore';
 
 const DEFAULT_STARTTLS_PORT = 587;
 const DEFAULT_SMTPS_PORT = 465;
 
-const props = defineProps<{
-  settings: WorkspaceSettingsDto;
-}>();
+const props = withDefaults(
+  defineProps<{
+    settings: WorkspaceSettingsDto;
+    embedded?: boolean;
+  }>(),
+  {
+    embedded: false,
+  },
+);
 
 const emit = defineEmits<{
   updated: [settings: WorkspaceSettingsDto];
 }>();
+
+const auth = useAuthStore();
 
 const uid = useId();
 const slackUrlId = `ext-slack-${uid}`;
@@ -124,11 +133,28 @@ watch(
   { immediate: true },
 );
 
-onUnmounted(() => {
+function wipeSecretDrafts(): void {
   slackUrlDraft.value = '';
   discordUrlDraft.value = '';
   pagerdutyKeyDraft.value = '';
   smtpPasswordDraft.value = '';
+  clearSlack.value = false;
+  clearDiscord.value = false;
+  clearPagerDuty.value = false;
+}
+
+watch(
+  () => auth.workspaceId,
+  () => {
+    wipeSecretDrafts();
+    errorMessage.value = null;
+    noticeMessage.value = null;
+    lastTest.value = null;
+  },
+);
+
+onUnmounted(() => {
+  wipeSecretDrafts();
 });
 
 function handleTlsModeChange(): void {
@@ -140,12 +166,7 @@ function handleTlsModeChange(): void {
   }
 }
 
-async function handleSaveExtended(): Promise<void> {
-  if (saving.value || validationError.value) return;
-  saving.value = true;
-  errorMessage.value = null;
-  noticeMessage.value = null;
-
+function buildUpdatePayload(): UpdateWorkspaceSettingsRequest {
   const payload: UpdateWorkspaceSettingsRequest = {};
   if (clearSlack.value) {
     payload.slack_webhook_url = null;
@@ -185,17 +206,21 @@ async function handleSaveExtended(): Promise<void> {
     payload.smtp_from_email = null;
     payload.smtp_to_emails = null;
   }
+  return payload;
+}
+
+async function handleSaveExtended(): Promise<void> {
+  if (saving.value || validationError.value) return;
+  saving.value = true;
+  errorMessage.value = null;
+  noticeMessage.value = null;
+
+  const payload = buildUpdatePayload();
 
   try {
     const res = await updateWorkspaceSettings(payload);
     // Wipe raw secret inputs immediately after save so secrets are never echoed in DOM
-    slackUrlDraft.value = '';
-    discordUrlDraft.value = '';
-    pagerdutyKeyDraft.value = '';
-    smtpPasswordDraft.value = '';
-    clearSlack.value = false;
-    clearDiscord.value = false;
-    clearPagerDuty.value = false;
+    wipeSecretDrafts();
     emit('updated', res.data);
     noticeMessage.value = 'Slack, Discord, PagerDuty & SMTP channel settings saved (credentials encrypted at rest).';
   } catch (err) {
@@ -204,6 +229,12 @@ async function handleSaveExtended(): Promise<void> {
     saving.value = false;
   }
 }
+
+defineExpose({
+  buildUpdatePayload,
+  wipeSecretDrafts,
+  validationError,
+});
 
 async function runExtendedTest(channel: ChannelKind): Promise<void> {
   if (testing.value) return;
@@ -517,7 +548,7 @@ async function runExtendedTest(channel: ChannelKind): Promise<void> {
       {{ validationError }}
     </p>
 
-    <div class="save-row">
+    <div v-if="!embedded" class="save-row">
       <button
         type="button"
         class="btn btn-primary"

@@ -771,8 +771,10 @@ describe('Stage 3 M6-C GitOps Webhooks & AutomationView UI v3', () => {
     expect(dockerOpt).toBeDefined();
     dockerOpt?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
     await flushPromises();
-    const targetInput = document.body.querySelector<HTMLInputElement>('[data-testid="gitops-target-id-input"]')!;
-    expect(targetInput.value).toBe('');
+    const targetSelect = document.body.querySelector<HTMLSelectElement>('[data-testid="gitops-target-select"]')!;
+    expect(targetSelect).not.toBeNull();
+    expect(targetSelect.value).toBe('');
+    expect(document.body.querySelector('[data-testid="gitops-target-id-input"]')).toBeNull();
 
     // Switch back to Typed Playbook (catalog has TARGET_PB)
     kindTrigger.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
@@ -786,8 +788,9 @@ describe('Stage 3 M6-C GitOps Webhooks & AutomationView UI v3', () => {
     const nameInput = document.body.querySelector<HTMLInputElement>('[data-testid="gitops-name-input"]')!;
     nameInput.value = 'prod-gitops-hook';
     nameInput.dispatchEvent(new Event('input'));
-    targetInput.value = TARGET_PB;
-    targetInput.dispatchEvent(new Event('input'));
+    const pbTargetSel = document.body.querySelector<HTMLSelectElement>('[data-testid="gitops-target-select"]')!;
+    pbTargetSel.value = TARGET_PB;
+    pbTargetSel.dispatchEvent(new Event('change'));
     await nextTick();
 
     // First attempt simulates 403 STEP_UP_REQUIRED? Already works directly via createGitOpsWebhook; test step-up on 403 too!

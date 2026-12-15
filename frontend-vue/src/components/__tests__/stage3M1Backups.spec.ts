@@ -287,7 +287,7 @@ describe('Stage 3 M1 Enterprise Backups Console (T021)', () => {
 
     setInput('[data-testid="policy-name-input"]', 'mysql-orders');
     setInput('[data-testid="policy-target-input"]', 'docker:mysql-ctr/orders');
-    setInput('[data-testid="policy-secret-ref-input"]', 'env:MYSQL_DSN');
+    setInput('[data-testid="policy-secret-ref-legacy-env"]', 'env:MYSQL_DSN');
     setCheck('[data-testid="policy-prefer-replica"]', true);
     setInput('[data-testid="policy-max-replica-lag"]', '30');
     setCheck('[data-testid="policy-mysql-gtid-off"]', true);
@@ -298,7 +298,7 @@ describe('Stage 3 M1 Enterprise Backups Console (T021)', () => {
     setInput('[data-testid="policy-gfs-daily"]', '7');
     setInput('[data-testid="policy-gfs-weekly"]', '4');
     setInput('[data-testid="policy-gfs-monthly"]', '12');
-    setInput('[data-testid="policy-min-free-bytes"]', '1073741824');
+    setInput('[data-testid="policy-min-free-value"]', '1');
     await nextTick();
 
     document.body.querySelector('#backup-policy-form')?.dispatchEvent(new Event('submit', { cancelable: true }));

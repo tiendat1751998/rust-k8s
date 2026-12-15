@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onUnmounted, ref, useId, watch } from 'vue';
-import { APPROVAL_UUID_REGEX } from '@/api/approvals';
+import { APPROVAL_UUID_REGEX, NODE_LEASE_CAPABILITY } from '@/api/approvals';
 import {
   ACTION_DB_RESTORE_COMMIT,
   DB_RESTORE_CHUNK_BYTES,
@@ -19,6 +19,7 @@ import {
   type DbConnectionDto,
   type DbRestoreCommittedResult,
 } from '@/api/dbOps';
+import AgentLeaseQuickBar from '@/components/common/AgentLeaseQuickBar.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import CopyButton from '@/components/common/CopyButton.vue';
 import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
@@ -26,6 +27,8 @@ import MetricBar from '@/components/common/MetricBar.vue';
 import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
 import { formatBytes, isAbortError } from '@/utils/format';
+
+const DB_MUTATION_REQUIRED_CAPS = [NODE_LEASE_CAPABILITY.DB_MUTATIONS] as const;
 
 const RESTORE_PHASE = {
   IDLE: 'idle',
@@ -482,11 +485,17 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown));
             role="status"
             data-testid="pg-restore-mutations-disabled"
           >
-            <strong>Agent DB Mutations Disabled (Fail-Closed)</strong>
+            <strong>Agent DB Mutations Lease Required</strong>
             <p class="sub-copy">
-              Set <code>AGENT_ALLOW_DB_MUTATIONS=true</code> in the host agent environment and restart
-              <code>k8s-agent</code> to enable chunked `.sql.gz` restores.
+              Zero-SSH fail-closed guard: grant a signed <strong>DB Mutations</strong> capability lease on this node
+              to enable chunked `.sql.gz` restores.
             </p>
+            <AgentLeaseQuickBar
+              :node-id="connection.node_id"
+              :required-capabilities="DB_MUTATION_REQUIRED_CAPS"
+              compact
+              test-id="pg-restore-lease-bar"
+            />
           </div>
 
           <div class="field-group">

@@ -15,9 +15,9 @@ import { CAPABILITY } from '@/api/iam';
 import { invalidateSwrKey, useSwrQuery } from '@/composables/useSwrQuery';
 import { useAuthStore } from '@/stores/authStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
-import CompactSummaryStrip, {
-  type SummaryStripItem,
-} from '@/components/common/CompactSummaryStrip.vue';
+import KpiTelemetryRibbon, {
+  type KpiRibbonItem,
+} from '@/components/common/KpiTelemetryRibbon.vue';
 import PageHeader from '@/components/common/PageHeader.vue';
 import UnderlineTabs, { type TabOption } from '@/components/common/UnderlineTabs.vue';
 import GitDeliveriesTab from '@/components/github/GitDeliveriesTab.vue';
@@ -26,7 +26,6 @@ import GitProvidersTab from '@/components/github/GitProvidersTab.vue';
 import GitPullRequestsTab from '@/components/github/GitPullRequestsTab.vue';
 import GitRepositoriesTab from '@/components/github/GitRepositoriesTab.vue';
 import GitTraceabilityTab from '@/components/github/GitTraceabilityTab.vue';
-import { computeRatioPct } from '@/utils/format';
 
 const GITHUB_HUB_TAB = {
   PROVIDERS: 'providers',
@@ -157,8 +156,8 @@ watch(
   },
 );
 
-const summaryItems = computed<SummaryStripItem[]>(() => {
-  const items: SummaryStripItem[] = [];
+const summaryItems = computed<KpiRibbonItem[]>(() => {
+  const items: KpiRibbonItem[] = [];
   if (canManageGitHub.value) {
     const total = providers.value.length;
     const verified = providers.value.filter((p) => Boolean(p.last_verified_at) && !p.last_error).length;
@@ -170,8 +169,6 @@ const summaryItems = computed<SummaryStripItem[]>(() => {
       tone: errored > 0 ? 'warning' : verified > 0 ? 'success' : 'neutral',
       icon: 'git-branch',
       ...(total > 0 ? { subtitle: `${verified} verified${errored > 0 ? ` · ${errored} error` : ''}` } : {}),
-      ratioTone: 'sky',
-      ...(total > 0 ? { ratio: computeRatioPct(verified, total) } : {}),
     });
   }
   if (canReadDeploy.value) {
@@ -193,15 +190,12 @@ const summaryItems = computed<SummaryStripItem[]>(() => {
         tone: 'neutral',
         icon: 'layers',
         ...(totalApps > 0 ? { subtitle: `${inSync} in sync` } : {}),
-        ratioTone: 'emerald',
-        ...(totalApps > 0 ? { ratio: computeRatioPct(inSync, totalApps) } : {}),
       },
       {
         key: 'behind-apps',
         label: 'Behind Commit',
         value: behind,
         tone: behind > 0 ? 'warning' : 'neutral',
-        pill: behind > 0,
         icon: 'git-commit',
       },
       {
@@ -209,7 +203,6 @@ const summaryItems = computed<SummaryStripItem[]>(() => {
         label: 'Failed Deploys',
         value: failed,
         tone: failed > 0 ? 'danger' : 'neutral',
-        pill: failed > 0,
         icon: 'alert-triangle',
       },
     );
@@ -324,7 +317,7 @@ onUnmounted(() => {
       </template>
     </PageHeader>
 
-    <CompactSummaryStrip v-if="summaryItems.length > 0" :items="summaryItems" />
+    <KpiTelemetryRibbon v-if="summaryItems.length > 0" :items="summaryItems" />
 
     <UnderlineTabs
       :model-value="activeTab"

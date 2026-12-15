@@ -417,6 +417,17 @@ describe('T015 Governance Views (/alerts, /backups, /automation, /settings)', ()
     expect(opWrapper.find('.settings-nonadmin').exists()).toBe(true);
     await opWrapper.find('[data-testid="enroll-totp-btn"]').trigger('click');
     await flushPromises();
+    const totpPwInput = document.body.querySelector<HTMLInputElement>('[data-testid="totp-current-password-input"]');
+    expect(totpPwInput).not.toBeNull();
+    if (totpPwInput) {
+      totpPwInput.value = ['synth', 'op', 'pass'].join('-');
+      totpPwInput.dispatchEvent(new Event('input'));
+    }
+    await nextTick();
+    document.body
+      .querySelector<HTMLFormElement>('[data-testid="totp-password-step"]')
+      ?.dispatchEvent(new Event('submit', { cancelable: true }));
+    await flushPromises();
     expect(document.body.textContent).toContain('JBSWY3DPEHPK3PXP');
     expect(document.body.textContent).toContain('AAAA-BBBB-CCCC');
     opWrapper.unmount();

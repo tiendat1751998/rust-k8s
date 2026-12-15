@@ -36,7 +36,7 @@ import {
 import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
-import CompactSummaryStrip, { type SummaryStripItem } from '@/components/common/CompactSummaryStrip.vue';
+import KpiTelemetryRibbon, { type KpiRibbonItem } from '@/components/common/KpiTelemetryRibbon.vue';
 import EmptyState from '@/components/common/EmptyState.vue';
 import FilterToolbar from '@/components/common/FilterToolbar.vue';
 import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
@@ -181,7 +181,7 @@ const filteredItems = computed<FleetScheduleItemDto[]>(() => {
   });
 });
 
-const summaryItems = computed<SummaryStripItem[]>(() => {
+const summaryItems = computed<KpiRibbonItem[]>(() => {
   const c = matrix.value?.counts;
   const enabledCount = (matrix.value?.items ?? []).filter((i) => i.enabled).length;
   return [
@@ -190,7 +190,6 @@ const summaryItems = computed<SummaryStripItem[]>(() => {
       label: 'Scheduled Jobs',
       value: c?.total ?? 0,
       tone: 'neutral',
-      accent: 'sky',
       icon: 'lucide:clock',
       subtitle: `${enabledCount} enabled`,
     },
@@ -199,7 +198,6 @@ const summaryItems = computed<SummaryStripItem[]>(() => {
       label: 'Backup Policies',
       value: c?.backup_policy ?? 0,
       tone: 'neutral',
-      accent: 'teal',
       icon: 'database',
     },
     {
@@ -207,7 +205,6 @@ const summaryItems = computed<SummaryStripItem[]>(() => {
       label: 'Playbooks & Scripts',
       value: (c?.cron_playbook ?? 0) + (c?.scheduled_script ?? 0),
       tone: 'neutral',
-      accent: 'emerald',
       icon: 'zap',
       subtitle: `${c?.cron_playbook ?? 0} playbooks · ${c?.scheduled_script ?? 0} scripts`,
     },
@@ -216,7 +213,6 @@ const summaryItems = computed<SummaryStripItem[]>(() => {
       label: 'Probes & Host Crons',
       value: (c?.uptime_probe ?? 0) + (c?.host_cron ?? 0),
       tone: 'neutral',
-      accent: 'amber',
       icon: 'activity',
       subtitle: `${c?.uptime_probe ?? 0} probes · ${c?.host_cron ?? 0} host crons`,
     },
@@ -674,7 +670,7 @@ defineExpose({ refresh });
 
 <template>
   <div class="schedule-matrix-tab" data-testid="fleet-schedule-matrix-tab">
-    <CompactSummaryStrip :items="summaryItems" />
+    <KpiTelemetryRibbon :items="summaryItems" />
 
     <div v-if="matrix?.truncated" class="warn-banner" role="status" data-testid="schedule-matrix-truncated">
       <BaseIcon name="alert-triangle" :size="15" />
@@ -694,12 +690,12 @@ defineExpose({ refresh });
 
     <FilterToolbar v-model:search="search" search-placeholder="Search schedules, cron expressions, or hosts...">
       <template #filters>
-        <div class="segmented-control" role="group" aria-label="Schedule source kind filter">
+        <div class="segmented-control schedule-filter-chips" role="group" aria-label="Schedule source kind filter">
           <button
             v-for="opt in filterOptions"
             :key="opt.id"
             type="button"
-            class="segmented-btn"
+            class="segmented-btn schedule-filter-chip"
             :class="{ 'is-active': kindFilter === opt.id }"
             :aria-pressed="kindFilter === opt.id"
             :data-testid="`schedule-kind-${opt.id}`"
@@ -913,4 +909,8 @@ defineExpose({ refresh });
 .gov-actions { display: flex; justify-content: flex-end; gap: 8px; }
 .sub-copy { font-size: 11px; color: var(--text-muted); }
 .m-head, .m-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+@media (max-width: 767.98px) {
+  .schedule-filter-chips { flex-wrap: wrap; }
+  .schedule-filter-chip { min-height: 44px; padding: 0 12px; }
+}
 </style>

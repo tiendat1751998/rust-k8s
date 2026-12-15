@@ -1,11 +1,14 @@
 <script setup lang="ts">
-import { ref, useId, watch } from 'vue';
+import { computed, onUnmounted, ref, useId, watch } from 'vue';
 import {
+  CHANNEL_KIND,
   testNotificationChannel,
   updateWorkspaceSettings,
   type ChannelTestOutcome,
+  type UpdateWorkspaceSettingsRequest,
   type WorkspaceSettingsDto,
 } from '@/api/settings';
+import { useAuthStore } from '@/stores/authStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import EmptyState from '@/components/common/EmptyState.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
@@ -25,11 +28,13 @@ const emit = defineEmits<{
   updated: [settings: WorkspaceSettingsDto];
 }>();
 
+const auth = useAuthStore();
 const whUrlId = `ch-wh-url-${useId()}`;
 const whSecId = `ch-wh-sec-${useId()}`;
 const tgChatId = `ch-tg-chat-${useId()}`;
 const tgTokId = `ch-tg-tok-${useId()}`;
 
+const extendedPanelRef = ref<InstanceType<typeof ExtendedChannelsPanel> | null>(null);
 const webhookUrl = ref('');
 const webhookSecret = ref('');
 const telegramChatId = ref('');
@@ -37,10 +42,22 @@ const telegramBotToken = ref('');
 const revealWebhookSecret = ref(false);
 const revealBotToken = ref(false);
 const saving = ref(false);
-const testingChannel = ref<'webhook' | 'telegram' | null>(null);
+const testingChannel = ref<typeof CHANNEL_KIND.WEBHOOK | typeof CHANNEL_KIND.TELEGRAM | null>(null);
 const lastTest = ref<ChannelTestOutcome | null>(null);
 const errorMessage = ref<string | null>(null);
 const noticeMessage = ref<string | null>(null);
+
+const extendedValidationError = computed<string | null>(() => {
+  const val = extendedPanelRef.value?.validationError;
+  return typeof val === 'string' && val.length > 0 ? val : null;
+});
+
+function wipeLocalSecrets(): void {
+  webhookSecret.value = '';
+  telegramBotToken.value = '';
+  revealWebhookSecret.value = false;
+  revealBotToken.value = false;
+}
 
 watch(
   () => props.settings,
@@ -54,44 +71,73 @@ watch(
   { immediate: true },
 );
 
+watch(
+  () => auth.workspaceId,
+  () => {
+    saving.value = false;
+    testingChannel.value = null;
+    wipeLocalSecrets();
+    extendedPanelRef.value?.wipeSecretDrafts();
+    errorMessage.value = null;
+    noticeMessage.value = null;
+    lastTest.value = null;
+  },
+);
+
+onUnmounted(() => {
+  wipeLocalSecrets();
+});
+
 async function saveChannels(): Promise<void> {
-  if (saving.value) return;
+  if (saving.value || extendedValidationError.value) return;
+  const wsAtStart = auth.workspaceId;
   saving.value = true;
   errorMessage.value = null;
   noticeMessage.value = null;
   try {
     const nextWebhookUrl = webhookUrl.value.trim();
     const nextTelegramChatId = telegramChatId.value.trim();
-    const res = await updateWorkspaceSettings({
+    const extendedPayload = extendedPanelRef.value?.buildUpdatePayload() ?? {};
+    const unifiedPayload: UpdateWorkspaceSettingsRequest = {
+      ...extendedPayload,
       webhook_url: nextWebhookUrl || null,
       webhook_secret: nextWebhookUrl ? (webhookSecret.value.trim() || null) : '',
       telegram_chat_id: nextTelegramChatId || null,
       telegram_bot_token: nextTelegramChatId ? (telegramBotToken.value.trim() || null) : '',
-    });
+    };
+    const res = await updateWorkspaceSettings(unifiedPayload);
+    if (auth.workspaceId !== wsAtStart) return;
+    wipeLocalSecrets();
+    extendedPanelRef.value?.wipeSecretDrafts();
     emit('updated', res.data);
-    noticeMessage.value = 'Notification channel settings saved (masked secrets preserved when unchanged).';
+    noticeMessage.value = 'All notification channel settings saved (credentials encrypted at rest).';
   } catch (err) {
+    if (auth.workspaceId !== wsAtStart) return;
     errorMessage.value = err instanceof Error ? err.message : 'Failed to save notification channels.';
   } finally {
-    saving.value = false;
+    if (auth.workspaceId === wsAtStart) {
+      saving.value = false;
+    }
   }
 }
 
-async function runChannelTest(channel: 'webhook' | 'telegram'): Promise<void> {
+async function runChannelTest(
+  channel: typeof CHANNEL_KIND.WEBHOOK | typeof CHANNEL_KIND.TELEGRAM,
+): Promise<void> {
   if (testingChannel.value) return;
   testingChannel.value = channel;
   errorMessage.value = null;
   lastTest.value = null;
   try {
     const res = await testNotificationChannel(
-      channel === 'webhook'
+      channel === CHANNEL_KIND.WEBHOOK
         ? {
-            channel: 'webhook',
+            channel: CHANNEL_KIND.WEBHOOK,
             ...(webhookUrl.value.trim() ? { webhook_url: webhookUrl.value.trim() } : {}),
             ...(webhookSecret.value.trim() ? { webhook_secret: webhookSecret.value.trim() } : {}),
           }
         : {
-            channel: 'telegram',
+            channel: CHANNEL_KIND.TELEGRAM,
             ...(telegramChatId.value.trim() ? { telegram_chat_id: telegramChatId.value.trim() } : {}),
             ...(telegramBotToken.value.trim() ? { telegram_bot_token: telegramBotToken.value.trim() } : {}),
           },
@@ -137,9 +183,9 @@ async function runChannelTest(channel: 'webhook' | 'telegram'): Promise<void> {
               type="button"
               class="btn btn-secondary btn-sm"
               :disabled="testingChannel !== null || !webhookUrl.trim()"
-              @click="runChannelTest('webhook')"
+              @click="runChannelTest(CHANNEL_KIND.WEBHOOK)"
             >
-              {{ testingChannel === 'webhook' ? 'Testing...' : 'Test Delivery' }}
+              {{ testingChannel === CHANNEL_KIND.WEBHOOK ? 'Testing...' : 'Test Delivery' }}
             </button>
           </header>
 
@@ -193,9 +239,9 @@ async function runChannelTest(channel: 'webhook' | 'telegram'): Promise<void> {
               type="button"
               class="btn btn-secondary btn-sm"
               :disabled="testingChannel !== null || !telegramChatId.trim()"
-              @click="runChannelTest('telegram')"
+              @click="runChannelTest(CHANNEL_KIND.TELEGRAM)"
             >
-              {{ testingChannel === 'telegram' ? 'Testing...' : 'Test Delivery' }}
+              {{ testingChannel === CHANNEL_KIND.TELEGRAM ? 'Testing...' : 'Test Delivery' }}
             </button>
           </header>
 
@@ -230,20 +276,28 @@ async function runChannelTest(channel: 'webhook' | 'telegram'): Promise<void> {
         </section>
       </div>
 
-      <div class="save-row">
+      <ExtendedChannelsPanel
+        ref="extendedPanelRef"
+        :settings="settings"
+        embedded
+        @updated="emit('updated', $event)"
+      />
+
+      <div class="sticky-save-bar" data-testid="channels-sticky-save-bar">
+        <span class="sticky-save-copy">
+          Saves Webhook, Telegram, Slack, Discord, PagerDuty &amp; Email channel settings atomically.
+        </span>
         <button
           type="button"
           class="btn btn-primary"
           data-testid="save-channels-btn"
-          :disabled="saving"
+          :disabled="saving || Boolean(extendedValidationError)"
           @click="saveChannels"
         >
           <span v-if="saving" class="spinner" aria-hidden="true" />
           <span>Save Channel Settings</span>
         </button>
       </div>
-
-      <ExtendedChannelsPanel :settings="settings" @updated="emit('updated', $event)" />
     </template>
   </div>
 </template>
@@ -280,7 +334,23 @@ async function runChannelTest(channel: 'webhook' | 'telegram'): Promise<void> {
 .card-title { font-size: var(--text-title-sm); font-weight: 600; color: var(--text-primary); }
 .test-banner { padding: 12px 16px; border-radius: var(--rounded-lg); background-color: var(--surface-2); box-shadow: var(--shadow-card-specular); display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .notice-banner { padding: 12px 16px; border-radius: var(--rounded-lg); background-color: var(--color-status-online-bg); border: 1px solid var(--color-border-subtle); box-shadow: var(--shadow-card-specular); font-size: var(--text-caption); }
-.save-row { display: flex; justify-content: flex-start; gap: 8px; flex-wrap: wrap; }
+.sticky-save-bar {
+  position: sticky;
+  bottom: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 16px;
+  border-radius: var(--rounded-lg);
+  background-color: var(--bg-hud-translucent);
+  border: 1px solid var(--color-border-subtle);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+}
+.sticky-save-copy { font-size: var(--text-caption); color: var(--text-secondary); }
 @media (max-width: 767.98px) {
   .channels-grid { grid-template-columns: minmax(0, 1fr); }
 }

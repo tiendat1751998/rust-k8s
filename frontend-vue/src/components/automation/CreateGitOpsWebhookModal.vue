@@ -13,8 +13,15 @@ import {
   type GitopsWebhookDto,
 } from '@/api/m6Gov';
 import { APPROVAL_UUID_REGEX } from '@/api/approvals';
+import { CAPABILITY } from '@/api/iam';
+import { useAuthStore } from '@/stores/authStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import CopyButton from '@/components/common/CopyButton.vue';
+import EntityTargetSelect, {
+  ENTITY_TARGET_KIND,
+  type EntityTargetItem,
+  type EntityTargetKind,
+} from '@/components/common/EntityTargetSelect.vue';
 import { isAbortError } from '@/utils/format';
 import { FORM_SELECT_UI } from '@/utils/selectUi';
 
@@ -35,11 +42,11 @@ const TARGET_KIND_ITEMS: { label: string; value: GitopsTargetKind }[] = [
   { label: 'Kubernetes Cluster', value: GITOPS_TARGET_KIND.K8S_CLUSTER },
 ];
 
+const auth = useAuthStore();
 const titleId = `gitops-create-title-${useId()}`;
 const nameId = `gitops-name-${useId()}`;
 const kindId = `gitops-kind-${useId()}`;
 const pickerId = `gitops-picker-${useId()}`;
-const targetIdInput = `gitops-target-${useId()}`;
 
 const name = ref('');
 const targetKind = ref<GitopsTargetKind>(GITOPS_TARGET_KIND.PLAYBOOK);
@@ -69,28 +76,49 @@ async function loadTargetCatalog(): Promise<void> {
   loadController = ctrl;
   try {
     const [clRes, stRes] = await Promise.all([
-      listClusters(100, ctrl.signal).catch(() => null),
-      listDockerStacks({ limit: 100 }, ctrl.signal).catch(() => null),
+      auth.can(CAPABILITY.K8S_READ)
+        ? listClusters(100, ctrl.signal).catch(() => null)
+        : Promise.resolve(null),
+      auth.can(CAPABILITY.DOCKER_READ)
+        ? listDockerStacks({ limit: 100 }, ctrl.signal).catch(() => null)
+        : Promise.resolve(null),
     ]);
     if (ctrl.signal.aborted) return;
-    if (clRes?.data) clusters.value = clRes.data;
-    if (stRes?.data) stacks.value = stRes.data;
+    clusters.value = clRes?.data ?? [];
+    stacks.value = stRes?.data ?? [];
   } catch (err) {
     if (!isAbortError(err)) {
-      // Optional target lookup failure falls back gracefully to manual UUID entry.
+      // Optional target lookup failure falls back gracefully.
     }
   }
 }
 
-const targetPickerItems = computed<{ label: string; value: string }[]>(() => {
-  switch (targetKind.value) {
-    case GITOPS_TARGET_KIND.PLAYBOOK:
-      return props.playbooks.map((pb) => ({ label: pb.name, value: pb.id }));
-    case GITOPS_TARGET_KIND.DOCKER_STACK:
-      return stacks.value.map((st) => ({ label: st.name, value: st.id }));
-    case GITOPS_TARGET_KIND.K8S_CLUSTER:
-      return clusters.value.map((cl) => ({ label: cl.name, value: cl.id }));
+const targetEntityKind = computed<EntityTargetKind>(() => {
+  if (targetKind.value === GITOPS_TARGET_KIND.K8S_CLUSTER) return ENTITY_TARGET_KIND.CLUSTER;
+  if (targetKind.value === GITOPS_TARGET_KIND.DOCKER_STACK) return ENTITY_TARGET_KIND.DEPLOY_APP;
+  return ENTITY_TARGET_KIND.PLAYBOOK;
+});
+
+const targetEntityItems = computed<readonly EntityTargetItem[] | undefined>(() => {
+  if (targetKind.value === GITOPS_TARGET_KIND.PLAYBOOK) {
+    return props.playbooks.length > 0
+      ? props.playbooks.map((pb) => ({ id: pb.id, name: pb.name, meta: pb.trigger_kind }))
+      : undefined;
   }
+  if (targetKind.value === GITOPS_TARGET_KIND.DOCKER_STACK) {
+    return stacks.value.map((st) => ({ id: st.id, name: st.name, meta: 'docker stack' }));
+  }
+  return clusters.value.map((cl) => ({
+    id: cl.id,
+    name: cl.name,
+    meta: `${cl.kind} · ${cl.status}`,
+  }));
+});
+
+const targetPlaceholder = computed(() => {
+  if (targetKind.value === GITOPS_TARGET_KIND.K8S_CLUSTER) return 'Select a Kubernetes cluster...';
+  if (targetKind.value === GITOPS_TARGET_KIND.DOCKER_STACK) return 'Select a Docker stack...';
+  return 'Select a typed playbook...';
 });
 
 const validationError = computed<string | null>(() => {
@@ -101,7 +129,7 @@ const validationError = computed<string | null>(() => {
   }
   const cleanTarget = targetId.value.trim();
   if (!APPROVAL_UUID_REGEX.test(cleanTarget)) {
-    return 'Target ID must be a valid UUID.';
+    return 'Select a target resource for this webhook.';
   }
   return null;
 });
@@ -164,9 +192,18 @@ watch(
 );
 
 watch(targetKind, () => {
-  const first = targetPickerItems.value[0]?.value ?? '';
+  const first = targetEntityItems.value?.[0]?.id ?? '';
   targetId.value = first;
 });
+
+watch(
+  () => auth.workspaceId,
+  () => {
+    clearTransientState();
+    clusters.value = [];
+    stacks.value = [];
+  },
+);
 
 onUnmounted(() => {
   window.removeEventListener('keydown', onKeydown);
@@ -287,30 +324,16 @@ async function submitWebhook(): Promise<void> {
             />
           </div>
 
-          <div v-if="targetPickerItems.length > 0" class="field-group">
-            <label :for="pickerId" class="field-label">Select Existing Target</label>
-            <USelectMenu
+          <div class="field-group">
+            <label :for="pickerId" class="field-label">Target Resource</label>
+            <EntityTargetSelect
               :id="pickerId"
               v-model="targetId"
-              :items="targetPickerItems"
-              value-key="value"
-              label-key="label"
-              class="w-full"
-              :ui="{ ...FORM_SELECT_UI }"
-              aria-label="Select Existing Target"
-            />
-          </div>
-
-          <div class="field-group">
-            <label :for="targetIdInput" class="field-label">Target UUID</label>
-            <input
-              :id="targetIdInput"
-              v-model="targetId"
-              data-testid="gitops-target-id-input"
-              type="text"
-              class="input font-mono"
-              placeholder="Target resource UUID"
-              required
+              :entity-kind="targetEntityKind"
+              :items="targetEntityItems"
+              :placeholder="targetPlaceholder"
+              :disabled="submitting"
+              test-id="gitops-target-select"
             />
           </div>
 

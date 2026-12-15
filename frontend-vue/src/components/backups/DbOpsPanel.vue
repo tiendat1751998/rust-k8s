@@ -21,7 +21,7 @@ import { CAPABILITY, RESOURCE_KIND } from '@/api/iam';
 import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
-import CompactSummaryStrip, { type SummaryStripItem } from '@/components/common/CompactSummaryStrip.vue';
+import KpiTelemetryRibbon, { type KpiRibbonItem } from '@/components/common/KpiTelemetryRibbon.vue';
 import EmptyState from '@/components/common/EmptyState.vue';
 import FilterToolbar from '@/components/common/FilterToolbar.vue';
 import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
@@ -128,7 +128,7 @@ const filteredConnections = computed(() => {
   });
 });
 
-const summaryItems = computed<SummaryStripItem[]>(() => {
+const summaryItems = computed<KpiRibbonItem[]>(() => {
   const total = connections.value.length;
   const pgCount = connections.value.filter((c) => c.db_engine === DB_ENGINE.POSTGRES).length;
   const redisCount = connections.value.filter((c) => c.db_engine === DB_ENGINE.REDIS).length;
@@ -278,7 +278,7 @@ defineExpose({ refreshAll });
 
 <template>
   <div class="panel-stack">
-    <CompactSummaryStrip :items="summaryItems" />
+    <KpiTelemetryRibbon :items="summaryItems" />
 
     <div v-if="actionNotice" class="notice-banner" role="status">
       <span>{{ actionNotice }}</span>
@@ -362,7 +362,9 @@ defineExpose({ refreshAll });
       <template #cell-name="{ row }">
         <div class="cell-col">
           <span class="font-semibold">{{ asConn(row).name }}</span>
-          <span class="sub-copy">Strict Read-Only</span>
+          <span class="sub-copy">
+            {{ asConn(row).read_only_only ? 'Strict Read-Only' : 'Read-Write (Governed)' }}
+          </span>
         </div>
       </template>
       <template #cell-engine="{ row }">

@@ -22,7 +22,7 @@ import {
   type GitopsWebhookDto,
 } from '@/api/m6Gov';
 import BaseIcon from '@/components/common/BaseIcon.vue';
-import CompactSummaryStrip, { type SummaryStripItem } from '@/components/common/CompactSummaryStrip.vue';
+import KpiTelemetryRibbon, { type KpiRibbonItem } from '@/components/common/KpiTelemetryRibbon.vue';
 import CopyButton from '@/components/common/CopyButton.vue';
 import EmptyState from '@/components/common/EmptyState.vue';
 import FilterToolbar from '@/components/common/FilterToolbar.vue';
@@ -30,7 +30,7 @@ import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
 import OperationalTable, { type TableColumn } from '@/components/common/OperationalTable.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
 import CreateGitOpsWebhookModal from '@/components/automation/CreateGitOpsWebhookModal.vue';
-import { computeRatioPct, formatRelativeTime, formatUtcTimestamp, isAbortError } from '@/utils/format';
+import { formatRelativeTime, formatUtcTimestamp, isAbortError } from '@/utils/format';
 import { PAGE_SELECT_UI } from '@/utils/selectUi';
 
 const props = defineProps<{
@@ -90,7 +90,7 @@ const columns: TableColumn[] = [
   { key: 'actions', label: 'Actions', align: 'right' },
 ];
 
-const summaryItems = computed<SummaryStripItem[]>(() => {
+const summaryItems = computed<KpiRibbonItem[]>(() => {
   const total = webhooks.value.length;
   const enabledCount = webhooks.value.filter((w) => w.is_enabled).length;
   const disabledCount = total - enabledCount;
@@ -111,8 +111,6 @@ const summaryItems = computed<SummaryStripItem[]>(() => {
       tone: enabledCount > 0 ? 'success' : 'neutral',
       icon: 'zap',
       ...(disabledCount > 0 ? { subtitle: `${disabledCount} disabled` } : {}),
-      ratioTone: 'emerald',
-      ...(total > 0 ? { ratio: computeRatioPct(enabledCount, total) } : {}),
     },
     {
       key: 'four_eyes',
@@ -120,15 +118,12 @@ const summaryItems = computed<SummaryStripItem[]>(() => {
       value: protectedCount,
       tone: 'neutral',
       icon: 'shield',
-      ratioTone: 'sky',
-      ...(total > 0 ? { ratio: computeRatioPct(protectedCount, total) } : {}),
     },
     {
       key: 'errors',
       label: 'Delivery Errors',
       value: erroredCount,
       tone: erroredCount > 0 ? 'danger' : 'neutral',
-      pill: erroredCount > 0,
       icon: 'alert-triangle',
       ...(erroredCount > 0 ? { subtitle: `${erroredCount} delivery error${erroredCount === 1 ? '' : 's'}` } : {}),
     },
@@ -369,7 +364,7 @@ defineExpose({ loadWebhooks });
       <button type="button" class="btn btn-secondary btn-xs" @click="loadWebhooks">Retry</button>
     </div>
 
-    <CompactSummaryStrip :items="summaryItems" />
+    <KpiTelemetryRibbon :items="summaryItems" />
 
     <FilterToolbar
       v-model:search="search"

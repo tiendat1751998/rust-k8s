@@ -196,6 +196,7 @@ export interface DbConnSpecInput {
   node_id: string; name: string; db_engine: DbEngine; access_mode: DbAccessMode;
   container_name?: string | null; host?: string | null; port?: number | null;
   database_name?: string | null; username?: string | null; tls_mode?: DbTlsMode;
+  read_only_only?: boolean;
 }
 
 export const defaultPortForEngine = (engine: DbEngine): number =>
@@ -237,6 +238,7 @@ function normalizeConnSpec(input: DbConnSpecInput): Record<string, unknown> {
     host: input.host?.trim() || DEFAULT_DB_HOST, port: input.port ?? defaultPortForEngine(input.db_engine),
     database_name: input.database_name?.trim() || null, username: input.username?.trim() || null,
     tls_mode: input.tls_mode ?? DB_TLS_MODE.PREFER,
+    ...(input.read_only_only === false ? { read_only_only: false } : {}),
   };
 }
 
@@ -412,7 +414,7 @@ export function createDbConnection(
 ): Promise<ApiEnvelope<DbConnectionDto>> {
   const cleanName = payload.name.trim();
   return apiClient.request<DbConnectionDto>('/api/v1/db-ops/connections', govOpts('POST', {
-    body: { ...payload, read_only_only: true }, stepUpToken, callOpts: opts,
+    body: { ...payload, read_only_only: payload.read_only_only ?? true }, stepUpToken, callOpts: opts,
     stepUpMeta: { action: ACTION_DB_CONN_MUTATE, targetId: cleanName, summary: `Create DB Connection (${cleanName})` },
   }));
 }

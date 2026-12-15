@@ -4,7 +4,7 @@ import { ApiError } from '@/api/client';
 import { formatShortTraceId, listOtelTraces, type TraceSummaryDto } from '@/api/traces';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import CopyButton from '@/components/common/CopyButton.vue';
-import CompactSummaryStrip, { type SummaryStripItem } from '@/components/common/CompactSummaryStrip.vue';
+import KpiTelemetryRibbon, { type KpiRibbonItem } from '@/components/common/KpiTelemetryRibbon.vue';
 import EmptyState from '@/components/common/EmptyState.vue';
 import FilterToolbar from '@/components/common/FilterToolbar.vue';
 import OperationalTable, { type TableColumn } from '@/components/common/OperationalTable.vue';
@@ -66,7 +66,7 @@ const TRACE_STATUS = {
   ERROR: 'error',
 } as const;
 
-const summaryItems = computed<SummaryStripItem[]>(() => {
+const summaryItems = computed<KpiRibbonItem[]>(() => {
   const totalTraces = visibleTraces.value.length;
   const errorCount = visibleTraces.value.filter(
     (t) => t.status_code === TRACE_STATUS.ERROR || (t.http_status !== null && t.http_status >= 500),
@@ -76,7 +76,7 @@ const summaryItems = computed<SummaryStripItem[]>(() => {
     0,
   );
   const totalSpans = visibleTraces.value.reduce(
-    (acc, t) => acc + Math.max(0, t.span_count),
+    (acc, t) => Math.max(acc + Math.max(0, t.span_count), 0),
     0,
   );
   return [
@@ -87,8 +87,6 @@ const summaryItems = computed<SummaryStripItem[]>(() => {
       value: errorCount,
       tone: errorCount > 0 ? 'danger' : 'neutral',
       icon: 'alert-triangle',
-      ratio: totalTraces > 0 ? Math.round((errorCount / totalTraces) * 100) : null,
-      ratioTone: errorCount > 0 ? 'danger' : 'auto',
     },
     { key: 'max_dur', label: 'Max Duration', value: totalTraces > 0 ? formatDurationUs(maxDurationUs) : '--', tone: 'neutral', icon: 'cpu' },
     { key: 'spans', label: 'Total Spans', value: totalSpans.toLocaleString('en-US'), tone: 'neutral', icon: 'layers' },
@@ -227,7 +225,7 @@ defineExpose({ refresh: () => loadTraces(false) });
 
 <template>
   <div class="traces-tab">
-    <CompactSummaryStrip :items="summaryItems" />
+    <KpiTelemetryRibbon :items="summaryItems" />
 
     <FilterToolbar
       ref="toolbarRef"

@@ -468,12 +468,13 @@ describe('Stage 6 Track 3B Wave 3B-4 — DB Workbench, 11-Metric Alerts/Uptime/C
     });
     expect(wrapper.text()).toContain('pg_cancel_backend returned true');
 
-    // Fail-closed AGENT_ALLOW_DB_MUTATIONS=false guidance
+    // Fail-closed DB mutations disabled surfaces Zero-SSH AgentLeaseQuickBar (zero SSH env guidance)
     failMutationsDisabled = true;
     await wrapper.find('[data-testid="pg-signal-terminate-8812"]').trigger('click');
     await flushPromises();
     expect(wrapper.find('[data-testid="db-mutations-disabled-hint"]').exists()).toBe(true);
-    expect(wrapper.text()).toContain('AGENT_ALLOW_DB_MUTATIONS=true');
+    expect(wrapper.find('[data-testid="pg-activity-lease-bar"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="db-mutations-disabled-hint"]').text()).not.toContain('AGENT_ALLOW_DB_MUTATIONS=true');
 
     // Team 4-Eyes mode: verify exact action_kind, target_id, and canonical payload
     const expectedPgTargetSha = await computeDbTargetSha256(dbConnectionToTargetShaInput(makePgConn()));
@@ -1351,7 +1352,7 @@ describe('Stage 6 Track 3B Wave 3B-4 — DB Workbench, 11-Metric Alerts/Uptime/C
     await chTab.find('[data-testid="ext-smtp-to-input"]').setValue('ops@example.com');
     await chTab.find('[data-testid="ext-smtp-password-input"]').setValue(smtpPw);
 
-    await chTab.find('[data-testid="ext-channels-save-btn"]').trigger('click');
+    await chTab.find('[data-testid="save-channels-btn"]').trigger('click');
     await flushPromises();
 
     expect(savedBodies[0]).toMatchObject({

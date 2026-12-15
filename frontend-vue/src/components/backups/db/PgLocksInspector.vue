@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue';
-import { APPROVAL_UUID_REGEX } from '@/api/approvals';
+import { APPROVAL_UUID_REGEX, NODE_LEASE_CAPABILITY } from '@/api/approvals';
 import {
   ACTION_DB_SESSION_SIGNAL,
   PG_SESSION_SIGNAL,
@@ -17,6 +17,7 @@ import {
   type DbLocksResult,
   type PgLockSessionDto,
 } from '@/api/dbStudio';
+import AgentLeaseQuickBar from '@/components/common/AgentLeaseQuickBar.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
 import PgActivityPanel from '@/components/backups/db/PgActivityPanel.vue';
@@ -29,6 +30,8 @@ const LOCKS_VIEW_TAB = {
   ACTIVITY: 'activity',
 } as const;
 type LocksViewTab = (typeof LOCKS_VIEW_TAB)[keyof typeof LOCKS_VIEW_TAB];
+
+const DB_MUTATION_REQUIRED_CAPS = [NODE_LEASE_CAPABILITY.DB_MUTATIONS] as const;
 
 const props = withDefaults(
   defineProps<{
@@ -308,11 +311,17 @@ onBeforeUnmount(() => abortAll());
         role="status"
         data-testid="pg-locks-mutations-disabled-hint"
       >
-        <strong>Agent DB Mutations Disabled (Fail-Closed)</strong>
+        <strong>Agent DB Mutations Lease Required</strong>
         <p class="sub-copy">
-          Set <code>AGENT_ALLOW_DB_MUTATIONS=true</code> in the host agent environment and restart
-          <code>k8s-agent</code> to enable Cancel / Terminate PID signaling.
+          Zero-SSH fail-closed guard: grant a signed <strong>DB Mutations</strong> capability lease on this node
+          to enable Cancel / Terminate PID signaling.
         </p>
+        <AgentLeaseQuickBar
+          :node-id="connection.node_id"
+          :required-capabilities="DB_MUTATION_REQUIRED_CAPS"
+          compact
+          test-id="pg-locks-lease-bar"
+        />
       </div>
 
       <div v-if="pendingSignal && canWriteDb" class="card approval-box">

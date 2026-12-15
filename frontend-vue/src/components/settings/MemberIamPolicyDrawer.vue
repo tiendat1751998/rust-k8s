@@ -19,12 +19,16 @@ import type { DockerStackDto } from '@/api/workloads';
 import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
+import EntityTargetSelect, {
+  ENTITY_TARGET_KIND,
+  type EntityTargetItem,
+  type EntityTargetKind,
+} from '@/components/common/EntityTargetSelect.vue';
 import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
 import SlideOverDrawer from '@/components/common/SlideOverDrawer.vue';
 import { isAbortError } from '@/utils/format';
 import { MODAL_SELECT_UI } from '@/utils/selectUi';
 
-const ALL_OF_KIND_SENTINEL = '__all__';
 const EFFECT_ITEMS: { label: string; value: GrantEffect }[] = [
   { label: 'Allow', value: GRANT_EFFECT.ALLOW },
   { label: 'Deny', value: GRANT_EFFECT.DENY },
@@ -70,7 +74,7 @@ const dockerStacksList = ref<DockerStackDto[]>([]);
 const builderEffect = ref<GrantEffect>(GRANT_EFFECT.ALLOW);
 const builderCapability = ref<Capability>(CAPABILITY.HOSTS_READ);
 const builderKind = ref<ResourceKind>(RESOURCE_KIND.WILDCARD);
-const builderTargetSelect = ref<string>(ALL_OF_KIND_SENTINEL);
+const builderTargetSelect = ref<string>('');
 const builderTargetText = ref<string>('');
 
 let fetchController: AbortController | null = null;
@@ -94,21 +98,27 @@ const isSelectTargetKind = computed(
     builderKind.value === RESOURCE_KIND.DOCKER_STACK,
 );
 
-const resourceTargetOptions = computed<{ label: string; value: string }[]>(() => {
-  const base = [{ label: 'All of kind (*)', value: ALL_OF_KIND_SENTINEL }];
+const builderEntityKind = computed<EntityTargetKind>(() => {
+  if (builderKind.value === RESOURCE_KIND.CLUSTER) return ENTITY_TARGET_KIND.CLUSTER;
+  if (builderKind.value === RESOURCE_KIND.DEPLOY_APP) return ENTITY_TARGET_KIND.DEPLOY_APP;
+  if (builderKind.value === RESOURCE_KIND.DB_CONNECTION) return ENTITY_TARGET_KIND.DB_CONNECTION;
+  return ENTITY_TARGET_KIND.NODE;
+});
+
+const resourceTargetEntityItems = computed<readonly EntityTargetItem[]>(() => {
   switch (builderKind.value) {
     case RESOURCE_KIND.NODE:
-      return [...base, ...hostsList.value.map((h) => ({ label: h.hostname, value: h.id }))];
+      return hostsList.value.map((h) => ({ id: h.id, name: h.hostname, meta: h.runtime_kind }));
     case RESOURCE_KIND.CLUSTER:
-      return [...base, ...clustersList.value.map((c) => ({ label: c.name, value: c.id }))];
+      return clustersList.value.map((c) => ({ id: c.id, name: c.name, meta: c.kind }));
     case RESOURCE_KIND.DEPLOY_APP:
-      return [...base, ...deployAppsList.value.map((a) => ({ label: `${a.name} (${a.slug})`, value: a.id }))];
+      return deployAppsList.value.map((a) => ({ id: a.id, name: a.name, meta: a.slug }));
     case RESOURCE_KIND.DB_CONNECTION:
-      return [...base, ...dbConnectionsList.value.map((d) => ({ label: `${d.name} (${d.db_engine})`, value: d.id }))];
+      return dbConnectionsList.value.map((d) => ({ id: d.id, name: d.name, meta: d.db_engine }));
     case RESOURCE_KIND.DOCKER_STACK:
-      return [...base, ...dockerStacksList.value.map((s) => ({ label: s.name, value: s.id }))];
+      return dockerStacksList.value.map((s) => ({ id: s.id, name: s.name, meta: 'docker stack' }));
     default:
-      return base;
+      return [];
   }
 });
 
@@ -149,7 +159,7 @@ function resetBuilder(): void {
   builderEffect.value = GRANT_EFFECT.ALLOW;
   builderCapability.value = CAPABILITY.HOSTS_READ;
   builderKind.value = RESOURCE_KIND.WILDCARD;
-  builderTargetSelect.value = ALL_OF_KIND_SENTINEL;
+  builderTargetSelect.value = '';
   builderTargetText.value = '';
 }
 
@@ -163,7 +173,7 @@ function toggleRole(roleId: string): void {
 function addDraftGrant(): void {
   let resourceId: string | null = null;
   if (isSelectTargetKind.value) {
-    resourceId = builderTargetSelect.value === ALL_OF_KIND_SENTINEL ? null : builderTargetSelect.value;
+    resourceId = builderTargetSelect.value.trim() || null;
   } else if (isFreeTextTargetKind.value) {
     resourceId = builderTargetText.value.trim() || null;
   }
@@ -175,7 +185,7 @@ function addDraftGrant(): void {
   };
   draftGrants.value = normalizeSortedGrants([...draftGrants.value, nextItem]);
   builderTargetText.value = '';
-  builderTargetSelect.value = ALL_OF_KIND_SENTINEL;
+  builderTargetSelect.value = '';
 }
 
 function removeDraftGrant(index: number): void {
@@ -191,14 +201,29 @@ async function loadPolicyAndResources(): Promise<void> {
   loadError.value = null;
   saveError.value = null;
   try {
+    const canReadDb = auth.canAny([
+      CAPABILITY.DB_CONNECTIONS_MANAGE,
+      CAPABILITY.POSTGRES_READ,
+      CAPABILITY.REDIS_READ,
+    ]);
     const [policyRes, rolesRes, hostsRes, clustersRes, appsRes, dbsRes, stacksRes] = await Promise.all([
       getMemberIamPolicy(props.member.user_id, ctrl.signal),
       listIamRoles(ctrl.signal).catch(() => null),
-      listHosts({ limit: 100 }, ctrl.signal).catch(() => null),
-      listClusters(100, ctrl.signal).catch(() => null),
-      listDeployApps({ limit: 100 }, ctrl.signal).catch(() => null),
-      listDbConnections({ limit: 100 }, ctrl.signal).catch(() => null),
-      listDockerStacks({ limit: 100 }, ctrl.signal).catch(() => null),
+      auth.can(CAPABILITY.HOSTS_READ)
+        ? listHosts({ limit: 100 }, ctrl.signal).catch(() => null)
+        : Promise.resolve(null),
+      auth.can(CAPABILITY.K8S_READ)
+        ? listClusters(100, ctrl.signal).catch(() => null)
+        : Promise.resolve(null),
+      auth.can(CAPABILITY.DEPLOY_READ)
+        ? listDeployApps({ limit: 100 }, ctrl.signal).catch(() => null)
+        : Promise.resolve(null),
+      canReadDb
+        ? listDbConnections({ limit: 100 }, ctrl.signal).catch(() => null)
+        : Promise.resolve(null),
+      auth.can(CAPABILITY.DOCKER_READ)
+        ? listDockerStacks({ limit: 100 }, ctrl.signal).catch(() => null)
+        : Promise.resolve(null),
     ]);
     if (ctrl.signal.aborted) return;
     customPolicyOnly.value = Boolean(policyRes.data.custom_policy_only);
@@ -275,7 +300,7 @@ function handleClose(): void {
 }
 
 watch(builderKind, () => {
-  builderTargetSelect.value = ALL_OF_KIND_SENTINEL;
+  builderTargetSelect.value = '';
   builderTargetText.value = '';
 });
 
@@ -378,7 +403,17 @@ onUnmounted(() => {
               </div>
               <div class="field-group">
                 <label :for="targetId" class="field-label">Resource Target</label>
-                <USelect v-if="isSelectTargetKind" :id="targetId" v-model="builderTargetSelect" :items="resourceTargetOptions" value-key="value" label-key="label" :ui="{ ...MODAL_SELECT_UI }" aria-label="Grant resource target" data-testid="iam-grant-target-select" :disabled="saving" />
+                <EntityTargetSelect
+                  v-if="isSelectTargetKind"
+                  :id="targetId"
+                  v-model="builderTargetSelect"
+                  :entity-kind="builderEntityKind"
+                  :items="resourceTargetEntityItems"
+                  placeholder="All of kind (*)"
+                  allow-empty
+                  :disabled="saving"
+                  test-id="iam-grant-target-select"
+                />
                 <input
                   v-else-if="isFreeTextTargetKind"
                   :id="targetId"

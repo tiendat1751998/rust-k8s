@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, useId, watch } from 'vue';
-import { APPROVAL_UUID_REGEX } from '@/api/approvals';
+import { APPROVAL_UUID_REGEX, NODE_LEASE_CAPABILITY } from '@/api/approvals';
 import {
   ACTION_DB_REDIS_MUTATE, MAX_REDIS_MUTATE_VALUE_BYTES, MAX_REDIS_TTL_SECS,
   REDIS_KEY_TYPE, REDIS_MUTATE_ACTION, computeDbTargetSha256, dbConnectionToTargetShaInput,
@@ -13,6 +13,7 @@ import {
   isValidRedisDecimalScore,
   isValidRedisStreamEntryId,
 } from '@/api/dbStudio';
+import AgentLeaseQuickBar from '@/components/common/AgentLeaseQuickBar.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import CodeEditor from '@/components/common/CodeEditor.vue';
 import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
@@ -33,6 +34,7 @@ export interface RedisKeyPaginationPatch {
 
 interface ActionTabOption { value: RedisMutateAction; label: string; danger?: boolean }
 
+const DB_MUTATION_REQUIRED_CAPS = [NODE_LEASE_CAPABILITY.DB_MUTATIONS] as const;
 const STREAM_DEFAULT_ID = '*';
 const MAX_STREAM_PAIR_ROWS = 16;
 
@@ -685,8 +687,14 @@ onBeforeUnmount(() => { targetSeq += 1; payloadSeq += 1; abortAll(); wipeDrafts(
       <div v-if="mutateNotice" class="notice-banner" role="status">{{ mutateNotice }}</div>
       <div v-if="mutateError" class="alert-banner" role="alert"><BaseIcon name="alert-circle" :size="15" /><span>{{ mutateError }}</span></div>
       <div v-if="mutationsDisabled" class="card guidance-card" role="status" data-testid="redis-studio-mutations-disabled-hint">
-        <strong>Agent DB Mutations Disabled (Fail-Closed)</strong>
-        <p class="sub-copy">Set <code>AGENT_ALLOW_DB_MUTATIONS=true</code> in the host agent environment and restart <code>k8s-agent</code> to enable Redis studio mutations.</p>
+        <strong>Agent DB Mutations Lease Required</strong>
+        <p class="sub-copy">Zero-SSH fail-closed guard: grant a signed <strong>DB Mutations</strong> capability lease on this node to enable Redis studio mutations.</p>
+        <AgentLeaseQuickBar
+          :node-id="connection.node_id"
+          :required-capabilities="DB_MUTATION_REQUIRED_CAPS"
+          compact
+          test-id="redis-studio-lease-bar"
+        />
       </div>
 
       <div class="field-group">

@@ -23,7 +23,7 @@ import { getWorkspaceSettings, type WorkspaceSettingsDto } from '@/api/settings'
 import { useAuthStore } from '@/stores/authStore';
 import { useAppStore } from '@/stores/appStore';
 import PageHeader from '@/components/common/PageHeader.vue';
-import CompactSummaryStrip, { type SummaryStripItem } from '@/components/common/CompactSummaryStrip.vue';
+import KpiTelemetryRibbon, { type KpiRibbonItem } from '@/components/common/KpiTelemetryRibbon.vue';
 import UnderlineTabs from '@/components/common/UnderlineTabs.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import SnapshotsTab from '@/components/backups/SnapshotsTab.vue';
@@ -33,7 +33,7 @@ import BackupPolicyDrawer from '@/components/backups/BackupPolicyDrawer.vue';
 import BackupJobLogDrawer from '@/components/backups/BackupJobLogDrawer.vue';
 import RestoreBackupModal from '@/components/backups/RestoreBackupModal.vue';
 import DbOpsPanel from '@/components/backups/DbOpsPanel.vue';
-import { computeRatioPct, formatBytes, formatRelativeTime, isAbortError } from '@/utils/format';
+import { formatBytes, formatRelativeTime, isAbortError } from '@/utils/format';
 
 const BACKUP_STATUS = {
   SUCCEEDED: 'succeeded',
@@ -198,7 +198,7 @@ watch(hasActiveRuns, (active, prevActive) => {
   }
 });
 
-const summaryItems = computed<SummaryStripItem[]>(() => {
+const summaryItems = computed<KpiRibbonItem[]>(() => {
   const succeeded = runs.value.filter((r) => r.status === BACKUP_STATUS.SUCCEEDED).length;
   const failed = runs.value.filter((r) => r.status === BACKUP_STATUS.FAILED).length;
   const verified = runs.value.filter((r) => Boolean(r.verified_at)).length;
@@ -241,8 +241,6 @@ const summaryItems = computed<SummaryStripItem[]>(() => {
       tone: failed > 0 ? 'warning' : succeeded > 0 ? 'success' : 'neutral',
       icon: 'database',
       ...(runSubtitle ? { subtitle: runSubtitle } : {}),
-      ratioTone: 'emerald',
-      ...(runs.value.length > 0 ? { ratio: computeRatioPct(succeeded, runs.value.length) } : {}),
     },
     {
       key: 'policies',
@@ -251,8 +249,6 @@ const summaryItems = computed<SummaryStripItem[]>(() => {
       tone: enabledPols > 0 ? 'success' : 'neutral',
       icon: 'shield',
       ...(policySubtitle ? { subtitle: policySubtitle } : {}),
-      ratioTone: 'sky',
-      ...(policies.value.length > 0 ? { ratio: computeRatioPct(enabledPols, policies.value.length) } : {}),
     },
     {
       key: 'dests',
@@ -596,7 +592,7 @@ onUnmounted(() => {
       <button type="button" class="btn btn-secondary btn-xs" @click="loadAll">Retry</button>
     </div>
 
-    <CompactSummaryStrip
+    <KpiTelemetryRibbon
       v-if="activeTab === BACKUPS_TAB.SNAPSHOTS || activeTab === BACKUPS_TAB.POLICIES"
       :items="summaryItems"
     />

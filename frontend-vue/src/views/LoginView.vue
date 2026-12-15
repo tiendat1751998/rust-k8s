@@ -123,6 +123,25 @@ function probeVariant(status: string): StatusVariant {
   return 'neutral';
 }
 
+function downloadOidcRecoveryCodes(): void {
+  if (!enrollData.value || enrollData.value.recovery_codes.length === 0 || typeof document === 'undefined') return;
+  const lines = [
+    'k8sagents-rust Single-Use 2FA Recovery Codes',
+    '',
+    ...enrollData.value.recovery_codes,
+    '',
+  ];
+  const blob = new Blob([lines.join('\n')], { type: 'text/plain;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = 'k8sagents-recovery-codes.txt';
+  document.body.appendChild(anchor);
+  anchor.click();
+  document.body.removeChild(anchor);
+  URL.revokeObjectURL(url);
+}
+
 function backToCredentials(): void {
   enrollController?.abort();
   enrollController = null;
@@ -513,9 +532,9 @@ onUnmounted(() => {
       </footer>
     </aside>
 
-    <div class="flex items-center justify-center bg-[var(--bg-workspace)] p-6 sm:p-10">
+    <div class="flex items-center justify-center bg-[var(--surface-0)] p-6 sm:p-10">
       <main
-        class="card flex w-full max-w-[432px] flex-col gap-6 rounded-2xl border-[var(--color-border-strong)] bg-[var(--bg-card)] p-7 shadow-[var(--shadow-elevated)] sm:p-9"
+        class="card flex w-full max-w-[432px] flex-col gap-6 rounded-xl border border-[var(--color-border-subtle)] bg-[var(--surface-1)] p-7 shadow-[var(--shadow-card-specular)] sm:p-9"
       >
         <header>
           <span class="font-mono text-[11px] font-semibold uppercase tracking-[0.07em] text-[var(--text-muted)]">
@@ -717,51 +736,73 @@ onUnmounted(() => {
 
             <div
               v-if="!enrollConfirmed && enrollData.secret_base32"
-              class="flex flex-col gap-3 rounded-lg border border-[var(--color-border-subtle)] bg-[var(--bg-field)] p-3"
+              class="flex flex-col items-center gap-3 rounded-lg border border-[var(--color-border-subtle)] bg-[var(--surface-2)] p-4"
             >
-              <TotpQrCode
-                v-if="enrollData.otpauth_uri"
-                :uri="enrollData.otpauth_uri"
-                :size="152"
-                class="self-center"
-              />
-              <div class="flex flex-col gap-1">
-                <div class="flex items-center justify-between gap-2">
-                  <span class="field-label">Manual Secret (Base32)</span>
-                  <CopyButton :value="enrollData.secret_base32" size="xs" aria-label="Copy Base32 secret" />
-                </div>
-                <code class="break-all font-mono text-xs text-[var(--text-primary)]">
-                  {{ enrollData.secret_base32 }}
-                </code>
+              <div class="inline-flex rounded-md border border-[var(--qr-frame-border)] bg-[var(--qr-surface)] p-3">
+                <TotpQrCode
+                  v-if="enrollData.otpauth_uri"
+                  :uri="enrollData.otpauth_uri"
+                  :size="184"
+                />
               </div>
-              <div class="flex flex-col gap-1">
-                <div class="flex items-center justify-between gap-2">
-                  <span class="field-label">otpauth:// URI</span>
-                  <CopyButton
-                    v-if="enrollData.otpauth_uri"
-                    :value="enrollData.otpauth_uri"
-                    size="xs"
-                    aria-label="Copy otpauth URI"
-                  />
+              <p class="m-0 text-center text-xs text-[var(--text-secondary)]">
+                Scan with your authenticator app (1Password, Bitwarden, Authy, or Google Authenticator).
+              </p>
+              <details class="w-full border-t border-[var(--color-border-subtle)] pt-2.5" data-testid="login-totp-manual-disclosure">
+                <summary class="cursor-pointer select-none text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]">
+                  Can't scan QR? Show manual setup key
+                </summary>
+                <div class="mt-2.5 flex flex-col gap-2.5">
+                  <div class="flex flex-col gap-1">
+                    <div class="flex items-center justify-between gap-2">
+                      <span class="field-label">Manual Secret (Base32)</span>
+                      <CopyButton :value="enrollData.secret_base32" size="xs" aria-label="Copy Base32 secret" />
+                    </div>
+                    <code class="break-all font-mono text-xs text-[var(--text-primary)]">
+                      {{ enrollData.secret_base32 }}
+                    </code>
+                  </div>
+                  <div class="flex flex-col gap-1">
+                    <div class="flex items-center justify-between gap-2">
+                      <span class="field-label">otpauth:// URI</span>
+                      <CopyButton
+                        v-if="enrollData.otpauth_uri"
+                        :value="enrollData.otpauth_uri"
+                        size="xs"
+                        aria-label="Copy otpauth URI"
+                      />
+                    </div>
+                    <code class="break-all font-mono text-[11px] text-[var(--text-secondary)]">
+                      {{ enrollData.otpauth_uri }}
+                    </code>
+                  </div>
                 </div>
-                <code class="break-all font-mono text-[11px] text-[var(--text-secondary)]">
-                  {{ enrollData.otpauth_uri }}
-                </code>
-              </div>
+              </details>
             </div>
 
             <div
               v-if="enrollData.recovery_codes.length > 0"
-              class="flex flex-col gap-3 rounded-lg border border-[var(--color-border-subtle)] bg-[var(--bg-field)] p-3"
+              class="flex flex-col gap-3 rounded-lg border border-[var(--color-border-subtle)] bg-[var(--surface-2)] p-3"
             >
-              <div class="flex items-center justify-between gap-2">
+              <div class="flex flex-wrap items-center justify-between gap-2">
                 <span class="field-label">Recovery Codes (shown once)</span>
-                <CopyButton
-                  :value="enrollData.recovery_codes.join('\n')"
-                  label="Copy All"
-                  size="xs"
-                  aria-label="Copy all recovery codes"
-                />
+                <div class="flex items-center gap-2">
+                  <button
+                    type="button"
+                    class="btn btn-secondary btn-xs"
+                    data-testid="login-download-codes-btn"
+                    @click="downloadOidcRecoveryCodes"
+                  >
+                    <BaseIcon name="download" :size="13" />
+                    <span>Download .txt</span>
+                  </button>
+                  <CopyButton
+                    :value="enrollData.recovery_codes.join('\n')"
+                    label="Copy All"
+                    size="xs"
+                    aria-label="Copy all recovery codes"
+                  />
+                </div>
               </div>
               <div class="grid grid-cols-2 gap-2 font-mono">
                 <span

@@ -437,6 +437,13 @@ watch(
   },
 );
 
+watch(
+  () => auth.workspaceId,
+  () => {
+    cleanup();
+  },
+);
+
 function cleanup(): void {
   tabEpoch += 1;
   clearDebounceTimer();
@@ -473,13 +480,15 @@ onUnmounted(cleanup);
         <button
           v-if="canMutateEnv"
           type="button"
-          class="btn btn-primary btn-xs"
+          class="btn btn-xs"
+          :class="bulkOpen ? 'btn-secondary' : 'btn-primary'"
+          :data-icon="bulkOpen ? 'x' : 'plus'"
           data-testid="env-bulk-import-open-btn"
           :disabled="bulkSaving"
           @click="bulkOpen ? closeBulkModal() : (bulkOpen = true)"
         >
-          <BaseIcon name="plus" :size="13" />
-          <span>{{ bulkOpen ? 'Close Bulk Studio' : 'Bulk .env Import' }}</span>
+          <BaseIcon :name="bulkOpen ? 'x' : 'plus'" :size="13" />
+          <span>{{ bulkOpen ? 'Close Studio' : 'Bulk .env Import' }}</span>
         </button>
       </div>
     </div>
@@ -609,9 +618,6 @@ onUnmounted(cleanup);
       />
 
       <div class="btn-row-end">
-        <button type="button" class="btn btn-secondary btn-xs" :disabled="bulkSaving" @click="closeBulkModal">
-          Cancel
-        </button>
         <button
           type="button"
           class="btn btn-primary btn-xs"

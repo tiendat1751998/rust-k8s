@@ -17,7 +17,7 @@ import { CAPABILITY } from '@/api/iam';
 import { listAuditEvents, type AuditEventDto } from '@/api/settings';
 import { useAuthStore } from '@/stores/authStore';
 import PageHeader from '@/components/common/PageHeader.vue';
-import CompactSummaryStrip, { type SummaryStripItem } from '@/components/common/CompactSummaryStrip.vue';
+import KpiTelemetryRibbon, { type KpiRibbonItem } from '@/components/common/KpiTelemetryRibbon.vue';
 import EmptyState from '@/components/common/EmptyState.vue';
 import UnderlineTabs from '@/components/common/UnderlineTabs.vue';
 import FilterToolbar from '@/components/common/FilterToolbar.vue';
@@ -30,7 +30,7 @@ import GitOpsWebhooksTab from '@/components/automation/GitOpsWebhooksTab.vue';
 import ScriptRunnerPanel from '@/components/automation/ScriptRunnerPanel.vue';
 import GitDeployAppsPanel from '@/components/automation/GitDeployAppsPanel.vue';
 import FleetScheduleMatrixTab from '@/components/automation/FleetScheduleMatrixTab.vue';
-import { capitalizeLabel, computeRatioPct, formatRelativeTime, isAbortError, playbookCommandLabel, triggerKindLabel } from '@/utils/format';
+import { capitalizeLabel, formatRelativeTime, isAbortError, playbookCommandLabel, triggerKindLabel } from '@/utils/format';
 
 const EXEC_STATUS = {
   SUCCEEDED: 'succeeded',
@@ -202,7 +202,7 @@ const filteredHistory = computed(() => {
   );
 });
 
-const summaryItems = computed<SummaryStripItem[]>(() => {
+const summaryItems = computed<KpiRibbonItem[]>(() => {
   const totalPlaybooks = playbooks.value.length;
   const enabledCount = playbooks.value.filter((p) => p.enabled).length;
   const preApprovedCount = playbooks.value.filter((p) => p.pre_approved).length;
@@ -228,8 +228,6 @@ const summaryItems = computed<SummaryStripItem[]>(() => {
       tone: enabledCount > 0 ? 'success' : 'neutral',
       icon: 'zap',
       ...(activeSubtitle ? { subtitle: activeSubtitle } : {}),
-      ratioTone: 'sky',
-      ...(totalPlaybooks > 0 ? { ratio: computeRatioPct(enabledCount, totalPlaybooks) } : {}),
     },
     {
       key: 'exec',
@@ -250,15 +248,12 @@ const summaryItems = computed<SummaryStripItem[]>(() => {
       tone: totalExec > 0 && failedExec === 0 ? 'success' : 'neutral',
       icon: 'check-circle',
       ...(totalExec > 0 ? { subtitle: `${okExec} of ${totalExec} runs` } : {}),
-      ratioTone: 'emerald',
-      ...(totalExec > 0 ? { ratio: computeRatioPct(okExec, totalExec) } : {}),
     },
     {
       key: 'failed',
       label: 'Failed Runs',
       value: failedExec,
       tone: failedExec > 0 ? 'danger' : 'neutral',
-      pill: failedExec > 0,
       icon: 'alert-triangle',
       ...(failedExec > 0 ? { subtitle: `${failedExec} failed` } : {}),
     },
@@ -465,7 +460,7 @@ onUnmounted(() => controller?.abort());
       <button type="button" class="btn btn-secondary btn-xs" @click="loadAll">Retry</button>
     </div>
 
-    <CompactSummaryStrip v-if="!isStandaloneTab" :items="summaryItems" />
+    <KpiTelemetryRibbon v-if="!isStandaloneTab" :items="summaryItems" />
 
     <FilterToolbar v-if="!isStandaloneTab" v-model:search="search" :search-placeholder="activeTab === AUTOMATION_TAB.PLAYBOOKS ? 'Search playbooks or commands...' : 'Search execution history...'">
       <template v-if="activeTab === AUTOMATION_TAB.PLAYBOOKS" #filters>

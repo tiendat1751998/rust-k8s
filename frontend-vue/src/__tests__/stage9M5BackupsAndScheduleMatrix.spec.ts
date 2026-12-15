@@ -374,9 +374,10 @@ describe('Stage 9 M9.5: etcd Backups, Named Docker Volumes, S3Standard, Schedule
       document.body.querySelector('[data-testid="policy-docker-volume-select"]')?.textContent,
     ).toContain('app_uploads_vol');
 
-    // Switch to etcd -> shows operator hint + v17 FourEyesApprovalBar with normalized hex64 key
+    // Switch to etcd -> shows Zero-SSH lease bar + v17 FourEyesApprovalBar with normalized hex64 key
     await selectOption('[data-testid="policy-driver-select"]', 'etcd (Kubernetes Control Plane)');
-    expect(document.body.textContent).toContain('AGENT_ALLOW_ETCD_SNAPSHOT=true');
+    expect(document.body.querySelector('[data-testid="policy-etcd-lease-bar"]')).not.toBeNull();
+    expect(document.body.textContent).not.toContain('AGENT_ALLOW_ETCD_SNAPSHOT=true');
     const approvalInput = document.body.querySelector<HTMLInputElement>(
       '[data-testid="etcd-four-eyes-approval-input"]',
     );
@@ -387,6 +388,12 @@ describe('Stage 9 M9.5: etcd Backups, Named Docker Volumes, S3Standard, Schedule
     if (nameInput) {
       nameInput.value = 'k8s-etcd-nightly';
       nameInput.dispatchEvent(new Event('input'));
+    }
+    const legacyEnvInput = document.body.querySelector<HTMLInputElement>('[data-testid="policy-secret-ref-legacy-env"]');
+    expect(legacyEnvInput).not.toBeNull();
+    if (legacyEnvInput) {
+      legacyEnvInput.value = 'env:ETCD_TLS_BUNDLE';
+      legacyEnvInput.dispatchEvent(new Event('input'));
     }
     await selectOption('[data-testid="policy-dest-kind-select"]', 'S3 Standard');
     if (approvalInput) {

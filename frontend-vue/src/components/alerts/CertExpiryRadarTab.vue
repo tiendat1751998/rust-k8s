@@ -10,7 +10,7 @@ import {
 import { useAuthStore } from '@/stores/authStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import CopyButton from '@/components/common/CopyButton.vue';
-import CompactSummaryStrip, { type SummaryStripItem } from '@/components/common/CompactSummaryStrip.vue';
+import KpiTelemetryRibbon, { type KpiRibbonItem } from '@/components/common/KpiTelemetryRibbon.vue';
 import EmptyState from '@/components/common/EmptyState.vue';
 import FilterToolbar from '@/components/common/FilterToolbar.vue';
 import OperationalTable, { type TableColumn } from '@/components/common/OperationalTable.vue';
@@ -20,7 +20,6 @@ import {
   certSourceKindLabel,
   certStatusLabel,
   certStatusTone,
-  computeRatioPct,
   formatCertDaysRemaining,
   formatRelativeTime,
   formatUtcTimestamp,
@@ -98,7 +97,7 @@ const columns: TableColumn[] = [
   { key: 'actions', label: 'Actions', align: 'right' },
 ];
 
-const summaryItems = computed<SummaryStripItem[]>(() => {
+const summaryItems = computed<KpiRibbonItem[]>(() => {
   const s = summary.value;
   return [
     {
@@ -114,7 +113,6 @@ const summaryItems = computed<SummaryStripItem[]>(() => {
       label: 'Critical (< 7d / Expired)',
       value: s.critical,
       tone: s.critical > 0 ? 'danger' : 'neutral',
-      pill: s.critical > 0,
       icon: 'alert-circle',
       ...(s.critical > 0 ? { subtitle: `${s.critical} expiring < 7d` } : {}),
     },
@@ -123,7 +121,6 @@ const summaryItems = computed<SummaryStripItem[]>(() => {
       label: 'Warning (< 30d)',
       value: s.warning,
       tone: s.warning > 0 ? 'warning' : 'neutral',
-      pill: s.warning > 0,
       icon: 'alert-triangle',
       ...(s.warning > 0 ? { subtitle: `${s.warning} expiring < 30d` } : {}),
     },
@@ -134,8 +131,6 @@ const summaryItems = computed<SummaryStripItem[]>(() => {
       tone: s.ok > 0 ? 'success' : 'neutral',
       icon: 'check-circle',
       ...(s.total > 0 ? { subtitle: `${s.ok} of ${s.total} healthy` } : {}),
-      ratioTone: 'emerald',
-      ...(s.total > 0 ? { ratio: computeRatioPct(s.ok, s.total) } : {}),
     },
   ];
 });
@@ -293,7 +288,7 @@ defineExpose({ loadRadar });
       <button type="button" class="btn btn-secondary btn-xs" @click="loadRadar">Retry</button>
     </div>
 
-    <CompactSummaryStrip :items="summaryItems" />
+    <KpiTelemetryRibbon :items="summaryItems" />
 
     <FilterToolbar
       v-model:search="search"

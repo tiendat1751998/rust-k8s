@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue';
-import { APPROVAL_UUID_REGEX } from '@/api/approvals';
+import { APPROVAL_UUID_REGEX, NODE_LEASE_CAPABILITY } from '@/api/approvals';
 import {
   ACTION_DB_REDIS_MUTATE,
   DEFAULT_REDIS_BROWSE_COUNT,
@@ -24,6 +24,7 @@ import {
   type RedisKeyPreviewDto,
   type RedisMutateAction,
 } from '@/api/dbOps';
+import AgentLeaseQuickBar from '@/components/common/AgentLeaseQuickBar.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import CopyButton from '@/components/common/CopyButton.vue';
 import EmptyState from '@/components/common/EmptyState.vue';
@@ -32,6 +33,7 @@ import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
 import { isAbortError } from '@/utils/format';
 
+const DB_MUTATION_REQUIRED_CAPS = [NODE_LEASE_CAPABILITY.DB_MUTATIONS] as const;
 const SCAN_COUNT_OPTIONS = [25, 50, 100, MAX_REDIS_BROWSE_COUNT] as const;
 
 const props = defineProps<{
@@ -589,11 +591,17 @@ onBeforeUnmount(() => abortAll());
             role="status"
             data-testid="redis-mutations-disabled-hint"
           >
-            <strong>Agent DB Mutations Disabled (Fail-Closed)</strong>
+            <strong>Agent DB Mutations Lease Required</strong>
             <p class="sub-copy">
-              Set <code>AGENT_ALLOW_DB_MUTATIONS=true</code> in the host agent environment and restart
-              <code>k8s-agent</code> to enable Redis mutations.
+              Zero-SSH fail-closed guard: grant a signed <strong>DB Mutations</strong> capability lease on this node
+              to enable Redis mutations.
             </p>
+            <AgentLeaseQuickBar
+              :node-id="connection.node_id"
+              :required-capabilities="DB_MUTATION_REQUIRED_CAPS"
+              compact
+              test-id="redis-browser-lease-bar"
+            />
           </div>
 
           <div class="field-group">

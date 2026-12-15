@@ -1,5 +1,6 @@
 import { ACTION_BACKUP_ETCD_POLICY_MUTATE } from '@/api/approvals';
 import { apiClient, type ApiEnvelope } from '@/api/client';
+import { isVaultSecretRef } from '@/api/vault';
 
 export const SECRET_REF_REGEX = /^env:[A-Z0-9_]+$/;
 export const BACKUP_UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -475,12 +476,18 @@ export function validateTargetPathOrDb(
 
 export function validateSecretRef(raw: string): string | null {
   const trimmed = raw.trim();
-  if (!trimmed) return 'Secret reference is required (e.g. env:PG_BACKUP_DSN).';
+  if (!trimmed) return 'Secret reference is required (select a Vault secret or env:VAR_NAME).';
   if (trimmed.includes('://') || trimmed.includes('@')) {
-    return 'Never paste raw DSNs or credentials here; use an env:VAR_NAME reference.';
+    return 'Never paste raw DSNs or credentials here; use a Vault secret (vault:<uuid>) or env:VAR_NAME reference.';
+  }
+  if (isVaultSecretRef(trimmed)) {
+    if (/^vault:0{8}-0{4}-0{4}-0{4}-0{12}$/i.test(trimmed)) {
+      return 'Vault secret UUID must not be nil.';
+    }
+    return null;
   }
   if (!SECRET_REF_REGEX.test(trimmed) || trimmed.length > 132) {
-    return 'Secret reference must strictly match ^env:[A-Z0-9_]+$ (e.g. env:PG_BACKUP_DSN).';
+    return 'Secret reference must be a Vault secret (vault:<uuid>) or strictly match ^env:[A-Z0-9_]+$ (e.g. env:PG_BACKUP_DSN).';
   }
   return null;
 }

@@ -24,10 +24,12 @@ import {
   type UpdateDbConnectionRequest,
 } from '@/api/dbOps';
 import type { HostSummaryDto } from '@/api/hosts';
+import { VAULT_SECRET_KIND, isVaultSecretRef } from '@/api/vault';
 import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
+import SecretVaultSelect from '@/components/common/SecretVaultSelect.vue';
 import { isAbortError } from '@/utils/format';
 
 const props = defineProps<{
@@ -55,6 +57,7 @@ const portId = `dbconn-port-${uid}`;
 const dbNameId = `dbconn-dbname-${uid}`;
 const userId = `dbconn-user-${uid}`;
 const pwId = `dbconn-pw-${uid}`;
+const vaultId = `dbconn-vault-${uid}`;
 const tlsId = `dbconn-tls-${uid}`;
 
 const closeBtnRef = ref<HTMLButtonElement | null>(null);
@@ -71,9 +74,11 @@ const clearDatabaseName = ref(false);
 const username = ref('');
 const clearUsername = ref(false);
 const dbPassword = ref('');
+const vaultSecretRef = ref('');
 const revealPassword = ref(false);
 const clearPassword = ref(false);
 const tlsMode = ref<DbTlsMode>(DB_TLS_MODE.PREFER);
+const readOnlyOnly = ref(true);
 const approvalRequestId = ref('');
 
 const submitting = ref(false);
@@ -88,6 +93,16 @@ const isEditMode = computed(() => Boolean(props.connection));
 const isRedis = computed(() => dbEngine.value === DB_ENGINE.REDIS);
 const isDockerAccess = computed(() => accessMode.value === DB_ACCESS_MODE.DOCKER_CONTAINER);
 const tlsOptions = computed(() => (isRedis.value ? REDIS_TLS_MODE_OPTIONS : PG_TLS_MODE_OPTIONS));
+const vaultSecretKind = computed(() =>
+  isRedis.value ? VAULT_SECRET_KIND.REDIS_URL : VAULT_SECRET_KIND.POSTGRES_DSN,
+);
+const resolvedPasswordDraft = computed(() => {
+  const refVal = vaultSecretRef.value.trim();
+  if (refVal) {
+    return isVaultSecretRef(refVal) ? refVal.toLowerCase() : refVal;
+  }
+  return dbPassword.value;
+});
 
 function parsePortValue(raw: string | number | null | undefined): number | null {
   const t = String(raw ?? '').trim();
@@ -116,12 +131,39 @@ const approvalPayload = computed<Record<string, unknown> | null>(() => {
     database_name: clearDatabaseName.value ? null : String(databaseName.value ?? '').trim() || ex?.database_name || null,
     username: clearUsername.value ? null : username.value.trim() || ex?.username || null,
     tls_mode: tlsMode.value,
+    read_only_only: readOnlyOnly.value,
   };
-  const pwChanged = Boolean(dbPassword.value.length > 0 || clearPassword.value);
+  const pwChanged = Boolean(resolvedPasswordDraft.value.length > 0 || clearPassword.value);
   return ex
     ? buildDbConnUpdateApprovalPayload(ex.id, spec, pwChanged)
-    : buildDbConnCreateApprovalPayload(spec, Boolean(dbPassword.value.length > 0));
+    : buildDbConnCreateApprovalPayload(spec, Boolean(resolvedPasswordDraft.value.length > 0));
 });
+
+watch(
+  [
+    nodeId,
+    name,
+    dbEngine,
+    accessMode,
+    containerName,
+    hostAddr,
+    port,
+    databaseName,
+    clearDatabaseName,
+    username,
+    clearUsername,
+    tlsMode,
+    readOnlyOnly,
+    dbPassword,
+    vaultSecretRef,
+    clearPassword,
+  ],
+  () => {
+    if (approvalRequestId.value) {
+      approvalRequestId.value = '';
+    }
+  },
+);
 
 const validationError = computed<string | null>(() => {
   if (!auth.isAdmin) return 'Workspace Admin role is required to manage database connections.';
@@ -149,6 +191,7 @@ const validationError = computed<string | null>(() => {
 
 function wipeSecrets(): void {
   dbPassword.value = '';
+  vaultSecretRef.value = '';
   revealPassword.value = false;
   approvalRequestId.value = '';
 }
@@ -183,6 +226,7 @@ function hydrateFromProps(): void {
     databaseName.value = props.connection.database_name ?? '';
     username.value = props.connection.username ?? '';
     tlsMode.value = props.connection.tls_mode;
+    readOnlyOnly.value = props.connection.read_only_only;
   } else {
     name.value = '';
     nodeId.value = props.hosts[0]?.id ?? '';
@@ -194,6 +238,7 @@ function hydrateFromProps(): void {
     databaseName.value = 'postgres';
     username.value = '';
     tlsMode.value = DB_TLS_MODE.PREFER;
+    readOnlyOnly.value = true;
   }
 }
 
@@ -242,6 +287,20 @@ watch(
   { immediate: true },
 );
 
+watch(vaultSecretRef, (next) => {
+  if (next.trim()) {
+    dbPassword.value = '';
+    clearPassword.value = false;
+  }
+});
+
+watch(dbPassword, (next) => {
+  if (next.length > 0) {
+    vaultSecretRef.value = '';
+    clearPassword.value = false;
+  }
+});
+
 watch(
   () => auth.workspaceId,
   () => {
@@ -277,7 +336,7 @@ async function handleSubmit(): Promise<void> {
   submitController = ctrl;
 
   const cleanApproval = approvalRequestId.value.trim() || undefined;
-  const pwDraft = dbPassword.value;
+  const pwDraft = resolvedPasswordDraft.value;
   const parsedPort = parsePortValue(port.value) ?? defaultPortForEngine(dbEngine.value);
   const cleanDbName = String(databaseName.value ?? '').trim();
 
@@ -308,7 +367,7 @@ async function handleSubmit(): Promise<void> {
         host: hostAddr.value.trim() || props.connection.host || DEFAULT_DB_HOST,
         port: parsedPort,
         tls_mode: tlsMode.value,
-        read_only_only: true,
+        read_only_only: readOnlyOnly.value,
         ...(clearDatabaseName.value
           ? { clear_database_name: true }
           : cleanDbName
@@ -343,7 +402,7 @@ async function handleSubmit(): Promise<void> {
         ...(username.value.trim() ? { username: username.value.trim() } : {}),
         ...(pwDraft.length > 0 ? { password: pwDraft } : {}),
         tls_mode: tlsMode.value,
-        read_only_only: true,
+        read_only_only: readOnlyOnly.value,
       };
       const res = await createDbConnection(req, stepUpToken, {
         approvalRequestId: cleanApproval,
@@ -374,10 +433,21 @@ async function handleSubmit(): Promise<void> {
               {{ isEditMode ? `Edit DB Connection · ${connection?.name}` : 'Add Database Connection' }}
             </h2>
             <div class="ro-row">
-              <span class="badge badge-emerald" data-testid="db-readonly-badge">
+              <span
+                v-if="readOnlyOnly"
+                class="badge badge-emerald"
+                data-testid="db-readonly-badge"
+              >
                 <BaseIcon name="lock" :size="12" /><span>Strict Read-Only Enforced</span>
               </span>
-              <span class="modal-sub">Encrypted credentials (EnvelopeCipher v2); zero direct SSH/SQL writes.</span>
+              <span
+                v-else
+                class="badge badge-amber"
+                data-testid="db-readwrite-badge"
+              >
+                <BaseIcon name="shield-alert" :size="12" /><span>Read-Write (Governed)</span>
+              </span>
+              <span class="modal-sub">Encrypted credentials (Vault / EnvelopeCipher v2); Zero-SSH governance.</span>
             </div>
           </div>
           <button ref="closeBtnRef" type="button" class="btn btn-ghost btn-xs icon-btn" aria-label="Close modal" :disabled="submitting" @click="handleClose">
@@ -446,6 +516,19 @@ async function handleSubmit(): Promise<void> {
             </div>
           </div>
 
+          <div class="field-group">
+            <label :for="vaultId" class="field-label">Vault Credential Secret (Recommended)</label>
+            <SecretVaultSelect
+              :id="vaultId"
+              v-model="vaultSecretRef"
+              :secret-kind="vaultSecretKind"
+              :scoped-node-id="nodeId || null"
+              placeholder="Select a Vault secret (or enter direct password below)..."
+              :disabled="submitting || clearPassword"
+              test-id="db-conn-vault-secret"
+            />
+          </div>
+
           <div class="form-grid-2">
             <div class="field-group">
               <label :for="userId" class="field-label">Username (Optional)</label>
@@ -457,11 +540,20 @@ async function handleSubmit(): Promise<void> {
             </div>
             <div class="field-group">
               <label :for="pwId" class="field-label">
-                Password {{ isEditMode && connection?.has_password ? '(Saved · Enter to Replace)' : '(Optional)' }}
+                Direct Password {{ isEditMode && connection?.has_password ? '(Saved · Enter to Replace)' : '(Optional if Vault selected)' }}
               </label>
               <div class="input-secret-group">
-                <input :id="pwId" v-model="dbPassword" :type="revealPassword ? 'text' : 'password'" class="input font-mono" autocomplete="off" placeholder="Database password" data-testid="db-conn-password-input" :disabled="submitting || clearPassword" />
-                <button type="button" class="input-secret-btn" :aria-label="revealPassword ? 'Hide password' : 'Show password'" :disabled="submitting || clearPassword" @click="revealPassword = !revealPassword">
+                <input
+                  :id="pwId"
+                  v-model="dbPassword"
+                  :type="revealPassword ? 'text' : 'password'"
+                  class="input font-mono"
+                  autocomplete="off"
+                  :placeholder="vaultSecretRef ? 'Using selected Vault secret' : 'Database password'"
+                  data-testid="db-conn-password-input"
+                  :disabled="submitting || clearPassword || Boolean(vaultSecretRef)"
+                />
+                <button type="button" class="input-secret-btn" :aria-label="revealPassword ? 'Hide password' : 'Show password'" :disabled="submitting || clearPassword || Boolean(vaultSecretRef)" @click="revealPassword = !revealPassword">
                   <BaseIcon :name="revealPassword ? 'eye-off' : 'eye'" :size="14" />
                 </button>
               </div>
@@ -472,11 +564,38 @@ async function handleSubmit(): Promise<void> {
             </div>
           </div>
 
-          <div class="field-group">
-            <label :for="tlsId" class="field-label">TLS Mode</label>
-            <select :id="tlsId" v-model="tlsMode" class="select" data-testid="db-conn-tls-select" :disabled="submitting">
-              <option v-for="opt in tlsOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
-            </select>
+          <div class="form-grid-2">
+            <div class="field-group">
+              <label :for="tlsId" class="field-label">TLS Mode</label>
+              <select :id="tlsId" v-model="tlsMode" class="select" data-testid="db-conn-tls-select" :disabled="submitting">
+                <option v-for="opt in tlsOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
+              </select>
+            </div>
+            <div class="field-group">
+              <span class="field-label">Access Policy</span>
+              <div class="segmented-control" role="group" aria-label="Database access policy">
+                <button
+                  type="button"
+                  class="segmented-btn"
+                  :class="{ 'is-active': readOnlyOnly }"
+                  data-testid="db-mode-readonly"
+                  :disabled="submitting"
+                  @click="readOnlyOnly = true"
+                >
+                  Read-Only
+                </button>
+                <button
+                  type="button"
+                  class="segmented-btn"
+                  :class="{ 'is-active': !readOnlyOnly }"
+                  data-testid="db-mode-readwrite"
+                  :disabled="submitting"
+                  @click="readOnlyOnly = false"
+                >
+                  Read-Write (Governed)
+                </button>
+              </div>
+            </div>
           </div>
 
           <FourEyesApprovalBar

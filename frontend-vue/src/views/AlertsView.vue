@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router';
 import {
   MUTE_DURATION,
   ackIncident,
+  applyCoreAlertPack,
   deleteAlertRule,
   listAlertRules,
   listIncidents,
@@ -35,7 +36,7 @@ import { useSwrQuery } from '@/composables/useSwrQuery';
 import { useAuthStore } from '@/stores/authStore';
 import { useAppStore } from '@/stores/appStore';
 import PageHeader from '@/components/common/PageHeader.vue';
-import CompactSummaryStrip, { type SummaryStripItem } from '@/components/common/CompactSummaryStrip.vue';
+import KpiTelemetryRibbon, { type KpiRibbonItem } from '@/components/common/KpiTelemetryRibbon.vue';
 import UnderlineTabs from '@/components/common/UnderlineTabs.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import IncidentsTab from '@/components/alerts/IncidentsTab.vue';
@@ -49,7 +50,6 @@ import MaintenanceWindowsPanel from '@/components/alerts/MaintenanceWindowsPanel
 import MaintenanceWindowModal, {
   type MaintenanceTargetOption,
 } from '@/components/alerts/MaintenanceWindowModal.vue';
-import { computeRatioPct } from '@/utils/format';
 
 const INCIDENT_STATE = {
   OPEN: 'open',
@@ -120,6 +120,7 @@ const canManageSettings = computed(() => auth.can(CAPABILITY.SETTINGS_MANAGE));
 const activeTab = ref<AlertsTab>(normalizeAlertsTab(route.query.tab));
 const certRadarRef = ref<InstanceType<typeof CertExpiryRadarTab> | null>(null);
 const busyId = ref<string | null>(null);
+const applyingCorePack = ref(false);
 const actionError = ref<string | null>(null);
 const actionNotice = ref<string | null>(null);
 const search = ref('');
@@ -210,6 +211,7 @@ watch(
   (nextWs, prevWs) => {
     if (!nextWs || nextWs === prevWs) return;
     busyId.value = null;
+    applyingCorePack.value = false;
     actionError.value = null;
     actionNotice.value = null;
     inspectIncident.value = null;
@@ -313,7 +315,7 @@ const configuredChannelsCount = computed(() => {
   return kinds.size;
 });
 
-const summaryItems = computed<SummaryStripItem[]>(() => {
+const summaryItems = computed<KpiRibbonItem[]>(() => {
   const enabledRules = rules.value.filter((r) => r.enabled).length;
   const totalRules = rules.value.length;
   const disabledRules = totalRules - enabledRules;
@@ -346,8 +348,6 @@ const summaryItems = computed<SummaryStripItem[]>(() => {
       tone: enabledRules > 0 ? 'success' : 'neutral',
       icon: 'shield',
       ...(disabledRules > 0 ? { subtitle: `${disabledRules} disabled` } : {}),
-      ratioTone: 'sky',
-      ...(totalRules > 0 ? { ratio: computeRatioPct(enabledRules, totalRules) } : {}),
     },
     {
       key: 'channels',
@@ -596,6 +596,30 @@ function openCreateRule(): void {
   ruleModalOpen.value = true;
 }
 
+async function handleApplyCoreAlertPack(): Promise<void> {
+  if (!canWriteAlerts.value || applyingCorePack.value) return;
+  const wsAtStart = auth.workspaceId;
+  applyingCorePack.value = true;
+  actionError.value = null;
+  try {
+    const res = await applyCoreAlertPack();
+    if (auth.workspaceId !== wsAtStart) return;
+    const created = res.data?.created_count ?? 0;
+    const skipped = res.data?.skipped_count ?? 0;
+    actionNotice.value =
+      created > 0
+        ? `Activated ${created} core fleet alert ${created === 1 ? 'rule' : 'rules'}${skipped > 0 ? ` (${skipped} already active)` : ''}.`
+        : `All ${skipped} core fleet alert rules are already active.`;
+    await loadAll();
+  } catch (err) {
+    if (auth.workspaceId !== wsAtStart) return;
+    actionError.value =
+      err instanceof Error ? err.message : 'Failed to activate Core Fleet Alert Pack.';
+  } finally {
+    if (auth.workspaceId === wsAtStart) applyingCorePack.value = false;
+  }
+}
+
 function openEditRule(rule: AlertRuleDto): void {
   editingRule.value = rule;
   ruleModalOpen.value = true;
@@ -644,6 +668,18 @@ onUnmounted(() => {
         <button
           v-if="canWriteAlerts && activeTab === ALERT_TAB.RULES"
           type="button"
+          class="btn btn-secondary btn-sm"
+          data-testid="activate-core-alert-pack-btn"
+          :disabled="applyingCorePack"
+          @click="handleApplyCoreAlertPack"
+        >
+          <span v-if="applyingCorePack" class="spinner" aria-hidden="true" />
+          <BaseIcon v-else name="zap" :size="14" />
+          <span>Activate Core Fleet Alert Pack</span>
+        </button>
+        <button
+          v-if="canWriteAlerts && activeTab === ALERT_TAB.RULES"
+          type="button"
           class="btn btn-primary btn-sm"
           @click="openCreateRule"
         >
@@ -685,7 +721,7 @@ onUnmounted(() => {
       <button type="button" class="btn btn-secondary btn-xs" @click="loadAll">Retry</button>
     </div>
 
-    <CompactSummaryStrip v-if="activeTab !== ALERT_TAB.CERTS" :items="summaryItems" />
+    <KpiTelemetryRibbon v-if="activeTab !== ALERT_TAB.CERTS" :items="summaryItems" />
 
     <IncidentsTab
       v-if="activeTab === ALERT_TAB.INCIDENTS"

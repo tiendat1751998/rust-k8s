@@ -9,7 +9,7 @@ import {
 } from '@/api/logs';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import CopyButton from '@/components/common/CopyButton.vue';
-import CompactSummaryStrip, { type SummaryStripItem } from '@/components/common/CompactSummaryStrip.vue';
+import KpiTelemetryRibbon, { type KpiRibbonItem } from '@/components/common/KpiTelemetryRibbon.vue';
 import EmptyState from '@/components/common/EmptyState.vue';
 import FilterToolbar from '@/components/common/FilterToolbar.vue';
 import OperationalTable, { type TableColumn } from '@/components/common/OperationalTable.vue';
@@ -92,7 +92,7 @@ const visibleArchives = computed(() => {
   });
 });
 
-const summaryItems = computed<SummaryStripItem[]>(() => {
+const summaryItems = computed<KpiRibbonItem[]>(() => {
   const totalLines = visibleArchives.value.reduce((acc, a) => acc + Math.max(0, a.line_count), 0);
   const totalCompressed = visibleArchives.value.reduce((acc, a) => acc + Math.max(0, a.compressed_bytes), 0);
   const totalRaw = visibleArchives.value.reduce((acc, a) => acc + Math.max(0, a.raw_bytes), 0);
@@ -244,7 +244,7 @@ defineExpose({ refresh: () => loadArchives(false) });
 
 <template>
   <div class="archives-tab">
-    <CompactSummaryStrip :items="summaryItems" />
+    <KpiTelemetryRibbon :items="summaryItems" />
 
     <FilterToolbar v-model:search="search" search-placeholder="Search source, bucket, object key, SHA-256...">
       <template #filters>

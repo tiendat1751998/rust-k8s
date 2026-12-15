@@ -23,7 +23,7 @@ import { CAPABILITY, RESOURCE_KIND, type PermissionTarget } from '@/api/iam';
 import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
-import CompactSummaryStrip, { type SummaryStripItem } from '@/components/common/CompactSummaryStrip.vue';
+import KpiTelemetryRibbon, { type KpiRibbonItem } from '@/components/common/KpiTelemetryRibbon.vue';
 import CopyButton from '@/components/common/CopyButton.vue';
 import EmptyState from '@/components/common/EmptyState.vue';
 import FilterToolbar from '@/components/common/FilterToolbar.vue';
@@ -146,7 +146,7 @@ const filteredApps = computed(() => {
   });
 });
 
-const summaryItems = computed<SummaryStripItem[]>(() => {
+const summaryItems = computed<KpiRibbonItem[]>(() => {
   const total = apps.value.length;
   const succeeded = apps.value.filter((a) => a.last_status === DEPLOY_APP_STATUS.SUCCEEDED).length;
   const active = apps.value.filter((a) => isActiveDeployReleaseStatus(a.last_status)).length;
@@ -371,7 +371,7 @@ defineExpose({ refreshAll });
 
 <template>
   <div class="panel-stack">
-    <CompactSummaryStrip :items="summaryItems" />
+    <KpiTelemetryRibbon :items="summaryItems" />
 
     <div v-if="webhookSecretOnce" class="webhook-secret-banner" role="status" data-testid="webhook-secret-once-banner">
       <div class="banner-head">

@@ -3,6 +3,7 @@ import { computed, onUnmounted, ref, useId, watch } from 'vue';
 import {
   ACTION_BACKUP_ETCD_POLICY_MUTATE,
   APPROVAL_UUID_REGEX,
+  NODE_LEASE_CAPABILITY,
   buildBackupPolicyEtcdUpsertApprovalPayload,
 } from '@/api/approvals';
 import {
@@ -10,6 +11,7 @@ import {
   BACKUP_DRIVER,
   DEFAULT_BACKUP_TIMEOUT_SECS,
   DEFAULT_ETCD_ENDPOINT_HINT,
+  MAX_MIN_FREE_BYTES,
   createBackupPolicy,
   driverSupportsReplica,
   isWormDowngrade,
@@ -34,21 +36,28 @@ import {
 import { listDockerVolumes, type DockerVolumeDto } from '@/api/dockerResources';
 import type { HostSummaryDto } from '@/api/hosts';
 import { CAPABILITY, RESOURCE_KIND } from '@/api/iam';
+import { VAULT_SECRET_KIND, isVaultSecretRef, type VaultSecretKind } from '@/api/vault';
 import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
+import AgentLeaseQuickBar from '@/components/common/AgentLeaseQuickBar.vue';
+import ByteUnitInput from '@/components/common/ByteUnitInput.vue';
 import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
+import SecretVaultSelect from '@/components/common/SecretVaultSelect.vue';
 import SlideOverDrawer from '@/components/common/SlideOverDrawer.vue';
+import X25519KeygenField from '@/components/common/X25519KeygenField.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import { formatBytes, isAbortError } from '@/utils/format';
 import { FORM_SELECT_UI } from '@/utils/selectUi';
 
-const DRIVER_DEFAULTS: Record<BackupDriver, { target: string; secret: string }> = {
-  [BACKUP_DRIVER.POSTGRES]: { target: 'app_prod', secret: 'env:PG_BACKUP_DSN' },
-  [BACKUP_DRIVER.MYSQL]: { target: 'app_prod', secret: 'env:MYSQL_BACKUP_DSN' },
-  [BACKUP_DRIVER.MONGODB]: { target: 'app_prod', secret: 'env:MONGO_BACKUP_DSN' },
-  [BACKUP_DRIVER.VALKEY]: { target: '/var/lib/valkey/dump.rdb', secret: 'env:VALKEY_BACKUP_AUTH' },
-  [BACKUP_DRIVER.VOLUME_DIR]: { target: '/var/lib/app-data', secret: 'env:VOLUME_BACKUP_KEY' },
-  [BACKUP_DRIVER.ETCD]: { target: DEFAULT_ETCD_ENDPOINT_HINT, secret: 'env:ETCD_TLS_BUNDLE' },
+const ETCD_REQUIRED_CAPS = [NODE_LEASE_CAPABILITY.ETCD_SNAPSHOT] as const;
+
+const DRIVER_DEFAULTS: Record<BackupDriver, { target: string; secretKind: VaultSecretKind }> = {
+  [BACKUP_DRIVER.POSTGRES]: { target: 'app_prod', secretKind: VAULT_SECRET_KIND.POSTGRES_DSN },
+  [BACKUP_DRIVER.MYSQL]: { target: 'app_prod', secretKind: VAULT_SECRET_KIND.GENERIC_SECRET },
+  [BACKUP_DRIVER.MONGODB]: { target: 'app_prod', secretKind: VAULT_SECRET_KIND.GENERIC_SECRET },
+  [BACKUP_DRIVER.VALKEY]: { target: '/var/lib/valkey/dump.rdb', secretKind: VAULT_SECRET_KIND.REDIS_URL },
+  [BACKUP_DRIVER.VOLUME_DIR]: { target: '/var/lib/app-data', secretKind: VAULT_SECRET_KIND.GENERIC_SECRET },
+  [BACKUP_DRIVER.ETCD]: { target: DEFAULT_ETCD_ENDPOINT_HINT, secretKind: VAULT_SECRET_KIND.GENERIC_SECRET },
 };
 
 const props = defineProps<{
@@ -78,7 +87,6 @@ const destKindId = `bp-dk-${uid}`;
 const destUriId = `bp-du-${uid}`;
 const cronId = `bp-cron-${uid}`;
 const retId = `bp-ret-${uid}`;
-const pubId = `bp-pub-${uid}`;
 const timeoutId = `bp-timeout-${uid}`;
 const bwlimitId = `bp-bwlimit-${uid}`;
 const autoVerifyId = `bp-autoverify-${uid}`;
@@ -103,7 +111,8 @@ const targetPathOrDb = ref('');
 const dockerVolumeName = ref('');
 const nodeVolumes = ref<DockerVolumeDto[]>([]);
 const loadingVolumes = ref(false);
-const secretRef = ref('env:PG_BACKUP_DSN');
+const secretRef = ref('');
+const x25519FieldRef = ref<InstanceType<typeof X25519KeygenField> | null>(null);
 const destKind = ref<BackupDestKind>(BACKUP_DEST_KIND.S3_WORM);
 const etcdApprovalId = ref('');
 const destUri = ref('s3://corp-backups/prod');
@@ -125,11 +134,10 @@ const preservePreRestoreDefault = ref<boolean | null | undefined>(undefined);
 const gfsDaily = ref('');
 const gfsWeekly = ref('');
 const gfsMonthly = ref('');
-const minFreeBytes = ref('');
+const minFreeBytes = ref<number | null>(null);
 
 const nameTouched = ref(false);
 const targetDirty = ref(false);
-const secretDirty = ref(false);
 const submitting = ref(false);
 const errorMessage = ref<string | null>(null);
 let saveController: AbortController | null = null;
@@ -202,6 +210,11 @@ async function loadDockerVolumesForNode(): Promise<void> {
   }
 }
 
+const selectedNodeHostname = computed(
+  () => props.hosts.find((h) => h.id === selectedNodeId.value)?.hostname ?? '',
+);
+const vaultSecretKind = computed<VaultSecretKind>(() => DRIVER_DEFAULTS[driver.value].secretKind);
+
 const nodeItems = computed<{ label: string; value: string }[]>(() => {
   const items = props.hosts.map((h) => ({ label: h.hostname, value: h.id }));
   if (props.policy && !props.hosts.some((h) => h.id === props.policy?.node_id)) {
@@ -226,6 +239,7 @@ watch(
       volController?.abort();
       volController = null;
       etcdApprovalId.value = '';
+      x25519FieldRef.value?.wipePrivateKey();
       if (awaitingStepUp) {
         awaitingStepUp = false;
         appStore.cancelStepUp();
@@ -234,9 +248,9 @@ watch(
     }
     errorMessage.value = null;
     etcdApprovalId.value = '';
+    x25519FieldRef.value?.wipePrivateKey();
     nameTouched.value = false;
     targetDirty.value = Boolean(pol);
-    secretDirty.value = Boolean(pol);
     if (pol) {
       name.value = pol.name;
       selectedNodeId.value = pol.node_id;
@@ -270,14 +284,14 @@ watch(
       gfsWeekly.value = ret.weekly !== null && ret.weekly !== undefined ? String(ret.weekly) : '';
       gfsMonthly.value = ret.monthly !== null && ret.monthly !== undefined ? String(ret.monthly) : '';
       minFreeBytes.value =
-        ret.min_free_bytes !== null && ret.min_free_bytes !== undefined ? String(ret.min_free_bytes) : '';
+        ret.min_free_bytes !== null && ret.min_free_bytes !== undefined ? ret.min_free_bytes : null;
     } else {
       name.value = '';
       selectedNodeId.value = props.hosts[0]?.id ?? '';
       driver.value = BACKUP_DRIVER.POSTGRES;
       targetPathOrDb.value = DRIVER_DEFAULTS[BACKUP_DRIVER.POSTGRES].target;
       dockerVolumeName.value = '';
-      secretRef.value = DRIVER_DEFAULTS[BACKUP_DRIVER.POSTGRES].secret;
+      secretRef.value = '';
       destKind.value = BACKUP_DEST_KIND.S3_WORM;
       destUri.value = 's3://corp-backups/prod';
       cronExpr.value = '0 2 * * *';
@@ -298,7 +312,7 @@ watch(
       gfsDaily.value = '';
       gfsWeekly.value = '';
       gfsMonthly.value = '';
-      minFreeBytes.value = '';
+      minFreeBytes.value = null;
     }
   },
   { immediate: true },
@@ -320,18 +334,21 @@ watch(driver, (nextDriver) => {
     dockerVolumeName.value = '';
     nodeVolumes.value = [];
   }
-  if (!props.policy) {
-    if (!targetDirty.value) {
-      targetPathOrDb.value = DRIVER_DEFAULTS[nextDriver].target;
-    }
-    if (!secretDirty.value) {
-      secretRef.value = DRIVER_DEFAULTS[nextDriver].secret;
-    }
+  if (!props.policy && !targetDirty.value) {
+    targetPathOrDb.value = DRIVER_DEFAULTS[nextDriver].target;
   }
   if (nextDriver === BACKUP_DRIVER.VOLUME_DIR && props.open) {
     void loadDockerVolumesForNode();
   }
 });
+
+watch(
+  () => auth.workspaceId,
+  () => {
+    etcdApprovalId.value = '';
+    x25519FieldRef.value?.wipePrivateKey();
+  },
+);
 
 watch(selectedNodeId, () => {
   if (driver.value === BACKUP_DRIVER.VOLUME_DIR && props.open) {
@@ -394,7 +411,10 @@ const builtRetentionPolicy = computed<RetentionPolicySpec>(() => {
   const daily = parseOptionalInt(gfsDaily.value);
   const weekly = parseOptionalInt(gfsWeekly.value);
   const monthly = parseOptionalInt(gfsMonthly.value);
-  const minFree = parseOptionalInt(minFreeBytes.value);
+  const minFree =
+    minFreeBytes.value !== null && Number.isFinite(minFreeBytes.value) && minFreeBytes.value > 0
+      ? Math.trunc(minFreeBytes.value)
+      : undefined;
   return {
     ...(daily !== undefined ? { daily } : {}),
     ...(weekly !== undefined ? { weekly } : {}),
@@ -404,13 +424,18 @@ const builtRetentionPolicy = computed<RetentionPolicySpec>(() => {
 });
 
 const minFreePreview = computed(() => {
-  const val = parseOptionalInt(minFreeBytes.value);
-  return val !== undefined && Number.isInteger(val) && val > 0 ? formatBytes(val) : null;
+  const val = minFreeBytes.value;
+  return typeof val === 'number' && Number.isInteger(val) && val > 0 ? formatBytes(val) : null;
 });
 
 const normalizedHex64PubKey = computed(() => normalizeX25519PublicKeyToHex64(x25519PublicKey.value));
 
 const etcdApprovalTargetId = computed(() => props.policy?.id ?? selectedNodeId.value);
+
+function canonicalizeSecretRef(raw: string): string {
+  const trimmed = raw.trim();
+  return isVaultSecretRef(trimmed) ? trimmed.toLowerCase() : trimmed;
+}
 
 const etcdApprovalPayload = computed<Record<string, unknown> | null>(() => {
   if (!isEtcdTransition.value || !selectedNodeId.value || !normalizedHex64PubKey.value) return null;
@@ -423,7 +448,7 @@ const etcdApprovalPayload = computed<Record<string, unknown> | null>(() => {
       name: name.value.trim(),
       driver: BACKUP_DRIVER.ETCD,
       target_path_or_db: targetPathOrDb.value.trim(),
-      secret_ref: secretRef.value.trim(),
+      secret_ref: canonicalizeSecretRef(secretRef.value),
       x25519_public_key: normalizedHex64PubKey.value,
       dest_kind: destKind.value,
       dest_uri: destUri.value.trim(),
@@ -510,13 +535,14 @@ async function submitPolicy(): Promise<void> {
     isEtcdTransition.value && normalizedHex64PubKey.value
       ? normalizedHex64PubKey.value
       : x25519PublicKey.value.trim();
+  const canonicalSecretRef = canonicalizeSecretRef(secretRef.value);
   const basePayload = {
     node_id: selectedNodeId.value,
     name: name.value.trim(),
     driver: driver.value,
     target_path_or_db: targetPathOrDb.value.trim(),
     ...(cleanDockerVol ? { docker_volume_name: cleanDockerVol } : {}),
-    secret_ref: secretRef.value.trim(),
+    secret_ref: canonicalSecretRef,
     x25519_public_key: canonicalPubKey,
     dest_kind: destKind.value,
     dest_uri: destUri.value.trim(),
@@ -574,6 +600,7 @@ async function submitPolicy(): Promise<void> {
       );
     }
     etcdApprovalId.value = '';
+    x25519FieldRef.value?.wipePrivateKey();
     emit('saved');
     emit('close');
   } catch (err) {
@@ -589,6 +616,7 @@ onUnmounted(() => {
   saveController = null;
   volController?.abort();
   volController = null;
+  x25519FieldRef.value?.wipePrivateKey();
   if (awaitingStepUp) {
     awaitingStepUp = false;
     appStore.cancelStepUp();
@@ -662,12 +690,22 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <div v-if="isEtcdDriver" class="etcd-notice" role="status" data-testid="policy-etcd-operator-hint">
-          <BaseIcon name="shield" :size="15" />
-          <span>
-            Fail-closed agent gate: target control-plane agent must set <code>AGENT_ALLOW_ETCD_SNAPSHOT=true</code>.
-            Requires unrestricted Workspace Admin + Step-Up + 4-Eyes approval.
-          </span>
+        <div v-if="isEtcdDriver" class="etcd-gate-stack" data-testid="policy-etcd-operator-hint">
+          <div class="etcd-notice" role="status">
+            <BaseIcon name="shield" :size="15" />
+            <span>
+              Zero-SSH agent gate: grant a signed <strong>Etcd Snapshot</strong> capability lease on the target control-plane node.
+              Requires unrestricted Workspace Admin + Step-Up + 4-Eyes approval.
+            </span>
+          </div>
+          <AgentLeaseQuickBar
+            v-if="selectedNodeId"
+            :node-id="selectedNodeId"
+            :hostname="selectedNodeHostname"
+            :required-capabilities="ETCD_REQUIRED_CAPS"
+            compact
+            test-id="policy-etcd-lease-bar"
+          />
         </div>
 
         <div v-if="driver === BACKUP_DRIVER.VOLUME_DIR" class="field-group">
@@ -714,17 +752,15 @@ onUnmounted(() => {
         </div>
 
         <div class="field-group">
-          <label :for="secretRefId" class="field-label">Secret Ref</label>
-          <input
+          <label :for="secretRefId" class="field-label">Credential Secret (Vault)</label>
+          <SecretVaultSelect
             :id="secretRefId"
             v-model="secretRef"
-            data-testid="policy-secret-ref-input"
-            type="text"
-            class="input font-mono"
-            placeholder="env:PG_BACKUP_DSN"
-            :aria-invalid="Boolean(secretRefError)"
-            :aria-describedby="secretRefError ? secretRefErrId : undefined"
-            @input="secretDirty = true"
+            :secret-kind="vaultSecretKind"
+            :scoped-node-id="selectedNodeId || null"
+            placeholder="Select a Vault secret..."
+            :disabled="submitting"
+            test-id="policy-secret-ref"
           />
           <span v-if="secretRefError" :id="secretRefErrId" class="field-err">{{ secretRefError }}</span>
         </div>
@@ -873,10 +909,14 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <div class="field-group">
-          <label :for="pubId" class="field-label">X25519 Public Key</label>
-          <input :id="pubId" v-model="x25519PublicKey" type="text" class="input font-mono" placeholder="32-byte hex or base64" :aria-invalid="Boolean(pubKeyError)" autocomplete="off" />
-        </div>
+        <X25519KeygenField
+          ref="x25519FieldRef"
+          v-model="x25519PublicKey"
+          label="X25519 Public Key"
+          filename-prefix="k8sagents-backup-policy-recovery"
+          :disabled="submitting"
+          test-id="policy-x25519"
+        />
 
         <div class="switch-grid-2">
           <label class="switch-card" :for="autoVerifyId">
@@ -918,20 +958,17 @@ onUnmounted(() => {
             <span v-if="minFreePreview" class="range-tag font-mono">{{ minFreePreview }}</span>
           </div>
           <div class="setting-row-control">
-            <div class="input-unit-group is-compact num-wide">
-              <input
-                :id="minFreeId"
-                v-model="minFreeBytes"
-                data-testid="policy-min-free-bytes"
-                type="number"
-                min="1"
-                max="1125899906842624"
-                step="1"
-                placeholder="1073741824"
-                class="input font-mono text-right"
-              />
-              <span class="input-unit-addon">B</span>
-            </div>
+            <ByteUnitInput
+              :id="minFreeId"
+              v-model="minFreeBytes"
+              :min-bytes="0"
+              :max-bytes="MAX_MIN_FREE_BYTES"
+              aria-label="Min Free Disk"
+              placeholder="1"
+              compact
+              :disabled="submitting"
+              test-id="policy-min-free"
+            />
           </div>
         </div>
       </fieldset>
@@ -1034,6 +1071,7 @@ onUnmounted(() => {
 .num-compact { width: 128px; }
 .num-wide { width: 172px; }
 .field-err { font-size: var(--text-caption); color: var(--color-status-offline); }
+.etcd-gate-stack { display: flex; flex-direction: column; gap: 8px; }
 .etcd-notice { display: flex; align-items: flex-start; gap: 8px; padding: 10px 12px; border-radius: var(--rounded-md); background-color: var(--color-status-warning-bg); border: 1px solid var(--color-status-warning-border); color: var(--color-status-warning); font-size: var(--text-caption); }
 @media (max-width: 767.98px) {
   .form-grid-2,

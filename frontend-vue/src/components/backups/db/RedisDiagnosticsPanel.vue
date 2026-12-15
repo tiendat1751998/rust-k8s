@@ -8,10 +8,10 @@ import {
   type RedisDiagnosticsResult,
 } from '@/api/dbStudio';
 import BaseIcon from '@/components/common/BaseIcon.vue';
-import CompactSummaryStrip, { type SummaryStripItem } from '@/components/common/CompactSummaryStrip.vue';
+import KpiTelemetryRibbon, { type KpiRibbonItem } from '@/components/common/KpiTelemetryRibbon.vue';
 import EmptyState from '@/components/common/EmptyState.vue';
 import { useAuthStore } from '@/stores/authStore';
-import { computeRatioPct, formatBytes, formatPct, formatUtcTimestamp, isAbortError } from '@/utils/format';
+import { formatBytes, formatPct, formatUtcTimestamp, isAbortError } from '@/utils/format';
 import { MODAL_SELECT_UI } from '@/utils/selectUi';
 
 const SLOWLOG_WARN_US = 10_000;
@@ -53,12 +53,8 @@ const hitRatePct = computed<number | null>(() => {
   return total > 0 ? (hits / total) * 100 : null;
 });
 
-const summaryItems = computed<SummaryStripItem[]>(() => {
+const summaryItems = computed<KpiRibbonItem[]>(() => {
   const d = diag.value;
-  const memRatio =
-    d?.used_memory_bytes && d?.maxmemory_bytes && d.maxmemory_bytes > 0
-      ? computeRatioPct(d.used_memory_bytes, d.maxmemory_bytes)
-      : undefined;
   const fragNum = d?.mem_fragmentation_ratio ? Number.parseFloat(d.mem_fragmentation_ratio) : NaN;
   const fragTone =
     Number.isFinite(fragNum) && fragNum >= 1.5
@@ -76,10 +72,8 @@ const summaryItems = computed<SummaryStripItem[]>(() => {
         ? formatBytes(d.used_memory_bytes)
         : '--',
       tone: 'neutral',
-      accent: 'sky',
       icon: 'cpu',
       ...(d?.maxmemory_bytes ? { subtitle: `Max ${formatBytes(d.maxmemory_bytes)}` } : {}),
-      ...(memRatio !== undefined ? { ratio: memRatio, ratioTone: 'sky' } : {}),
     },
     {
       key: 'peak_mem',
@@ -88,7 +82,6 @@ const summaryItems = computed<SummaryStripItem[]>(() => {
         ? formatBytes(d.used_memory_peak_bytes)
         : '--',
       tone: 'neutral',
-      accent: 'teal',
       icon: 'layers',
       ...(d?.used_memory_rss_bytes ? { subtitle: `RSS ${formatBytes(d.used_memory_rss_bytes)}` } : {}),
     },
@@ -107,7 +100,6 @@ const summaryItems = computed<SummaryStripItem[]>(() => {
           ? d.instantaneous_ops_per_sec.toLocaleString('en-US')
           : '--',
       tone: 'neutral',
-      accent: 'emerald',
       icon: 'zap',
       ...(d?.total_keys !== null && d?.total_keys !== undefined
         ? { subtitle: `${d.total_keys.toLocaleString('en-US')} total keys` }
@@ -126,7 +118,6 @@ const summaryItems = computed<SummaryStripItem[]>(() => {
               : 'danger'
           : 'neutral',
       icon: 'check-circle',
-      ...(hitRatePct.value !== null ? { ratio: hitRatePct.value, ratioTone: 'emerald' } : {}),
     },
     {
       key: 'clients',
@@ -256,7 +247,7 @@ onBeforeUnmount(() => abortAll());
       <button type="button" class="btn btn-secondary btn-xs" @click="loadDiagnostics">Retry</button>
     </div>
 
-    <CompactSummaryStrip :items="summaryItems" />
+    <KpiTelemetryRibbon :items="summaryItems" />
 
     <section class="card pad-card">
       <header class="slowlog-head">

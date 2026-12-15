@@ -1,3 +1,4 @@
+import { nextTick } from 'vue';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushPromises, mount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
@@ -531,12 +532,29 @@ describe('Offline ISO/IEC 18004 TOTP QR Code encoder & UI integration', () => {
       return jsonRes({ data: {}, meta: { request_id: 'r' } });
     });
 
+    const confirmPasswordStep = async () => {
+      const pwInput = document.body.querySelector<HTMLInputElement>('[data-testid="totp-current-password-input"]');
+      expect(pwInput).not.toBeNull();
+      if (pwInput) {
+        pwInput.value = ['synth', 'qr', 'pass'].join('-');
+        pwInput.dispatchEvent(new Event('input'));
+      }
+      await nextTick();
+      document.body
+        .querySelector<HTMLFormElement>('[data-testid="totp-password-step"]')
+        ?.dispatchEvent(new Event('submit', { cancelable: true }));
+      await flushPromises();
+    };
+
     const headStylesBefore = document.head.querySelectorAll('style').length;
     const modalWrap = mount(TotpEnrollModal, {
       props: { open: true },
       attachTo: document.body,
     });
     await flushPromises();
+    // Step 1 gates /totp/enroll until current password is confirmed
+    expect(enrollCall).toBe(0);
+    await confirmPasswordStep();
 
     const svg1 = document.body.querySelector('[data-testid="totp-qr-svg"]');
     expect(svg1).not.toBeNull();
@@ -562,9 +580,10 @@ describe('Offline ISO/IEC 18004 TOTP QR Code encoder & UI integration', () => {
     expect(document.body.textContent).not.toContain(TEST_SECRET_BASE32);
     expect(document.body.textContent).not.toContain('otpauth://');
 
-    // Re-open -> fresh deterministic QR rendered
+    // Re-open -> requires password step again, then renders fresh deterministic QR
     await modalWrap.setProps({ open: true });
     await flushPromises();
+    await confirmPasswordStep();
     const svg2 = document.body.querySelector('[data-testid="totp-qr-svg"]');
     expect(svg2).not.toBeNull();
     const pathD2 = svg2?.querySelector('path')?.getAttribute('d') ?? '';

@@ -358,9 +358,7 @@ export const useAuthStore = defineStore('auth', () => {
 
   async function logout(): Promise<void> {
     try {
-      if (accessToken.value) {
-        await apiClient.logout();
-      }
+      await apiClient.logout();
     } catch {
       // Best-effort server revocation; always clear local session state.
     } finally {

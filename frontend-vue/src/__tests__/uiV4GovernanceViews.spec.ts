@@ -253,8 +253,9 @@ describe('UI v4 Wave B2 Governance Views', () => {
     expect(tiles[1].find('.summary-subtitle').text()).toBe('1 auto-verify · 1 paused');
     expect(tiles[2].find('.summary-subtitle').exists()).toBe(false);
     expect(tiles[3].find('.summary-subtitle').exists()).toBe(true);
-    expect(tiles[0].find('[role="meter"]').attributes('aria-valuenow')).toBe('50');
-    expect(tiles[1].find('[role="meter"]').attributes('aria-valuenow')).toBe('50');
+    expect(tiles[0].find('.summary-value').text()).toBe('1 / 2');
+    expect(tiles[1].find('.summary-value').text()).toBe('1 / 2');
+    expect(wrapper.find('[data-testid="kpi-telemetry-ribbon"]').exists()).toBe(true);
 
     // Active run progress uses Wave A MetricBar (role="meter")
     const snapTab = wrapper.findComponent(SnapshotsTab);
@@ -377,9 +378,9 @@ describe('UI v4 Wave B2 Governance Views', () => {
       expect(tile.find('.summary-icon svg').exists()).toBe(true);
     }
     expect(alertsWrap.findAll('.summary-subtitle')).toHaveLength(0);
-    expect(alertTiles[2].find('[role="meter"]').attributes('aria-valuenow')).toBe('100');
-    expect(alertTiles[2].find('.metric-bar-root').classes()).toContain('tone-sky');
-    expect(alertTiles[2].find('.metric-bar-root').classes()).not.toContain('tone-danger');
+    expect(alertTiles[2].find('.summary-value').text()).toBe('1 / 1');
+    expect(alertTiles[2].classes()).not.toContain('tone-danger');
+    expect(alertsWrap.find('[data-testid="kpi-telemetry-ribbon"]').exists()).toBe(true);
 
     // Empty IncidentsTab uses Wave A EmptyState
     const incEmpty = alertsWrap.findComponent(IncidentsTab).find('.empty-panel');
@@ -730,27 +731,23 @@ describe('UI v4 Wave B2 Governance Views', () => {
 
     // AutomationView: Active Playbooks (100%) & Success Rate (9/10 = 90%, neutral tile tone) never turn red
     const autoTiles = autoWrap.findAll('.summary-item');
-    expect(autoTiles[0].find('[role="meter"]').attributes('aria-valuenow')).toBe('100');
-    expect(autoTiles[0].find('.metric-bar-root').classes()).toContain('tone-sky');
-    expect(autoTiles[0].find('.metric-bar-root').classes()).not.toContain('tone-danger');
-    expect(autoTiles[2].find('[role="meter"]').attributes('aria-valuenow')).toBe('90');
-    expect(autoTiles[2].find('.metric-bar-root').classes()).toContain('tone-emerald');
-    expect(autoTiles[2].find('.metric-bar-root').classes()).not.toContain('tone-danger');
+    expect(autoTiles[0].find('.summary-value').text()).toBe('1 / 1');
+    expect(autoTiles[0].classes()).not.toContain('tone-danger');
+    expect(autoTiles[2].find('.summary-value').text()).toBe('90%');
+    expect(autoTiles[2].classes()).not.toContain('tone-danger');
 
     // GitOpsWebhooksTab: Enabled (1/1 = 100%) and 4-Eyes Protected (1/1 = 100%) never render danger
     await autoWrap.findAll('[role="tab"]')[2].trigger('click');
     await flushPromises();
     const gitopsTab = autoWrap.findComponent(GitOpsWebhooksTab);
     const gitopsTiles = gitopsTab.findAll('.summary-item');
-    expect(gitopsTiles[1].find('.summary-label').text()).toContain('Enabled');
-    expect(gitopsTiles[1].find('[role="meter"]').attributes('aria-valuenow')).toBe('100');
-    expect(gitopsTiles[1].find('.metric-bar-root').classes()).toContain('tone-emerald');
-    expect(gitopsTiles[1].find('.metric-bar-root').classes()).not.toContain('tone-danger');
+    expect(gitopsTiles[1].find('.kpi-label').text()).toContain('Enabled');
+    expect(gitopsTiles[1].find('.summary-value').text()).toBe('1 / 1');
+    expect(gitopsTiles[1].classes()).not.toContain('tone-danger');
 
-    expect(gitopsTiles[2].find('.summary-label').text()).toContain('4-Eyes Protected');
-    expect(gitopsTiles[2].find('[role="meter"]').attributes('aria-valuenow')).toBe('100');
-    expect(gitopsTiles[2].find('.metric-bar-root').classes()).toContain('tone-sky');
-    expect(gitopsTiles[2].find('.metric-bar-root').classes()).not.toContain('tone-danger');
+    expect(gitopsTiles[2].find('.kpi-label').text()).toContain('4-Eyes Protected');
+    expect(gitopsTiles[2].find('.summary-value').text()).toBe('1');
+    expect(gitopsTiles[2].classes()).not.toContain('tone-danger');
 
     autoWrap.unmount();
   });
@@ -1008,18 +1005,25 @@ describe('UI v4 Wave B2 Governance Views', () => {
     await nextTick();
     expect(document.body.querySelectorAll('.drawer-panel [role="alert"]')).toHaveLength(0);
 
-    // Direct submit while untouched reveals error and makes zero network requests
+    // Direct submit while untouched reveals error and makes zero backup-policy POST requests
     document.body.querySelector<HTMLFormElement>('#backup-policy-form')?.dispatchEvent(new Event('submit', { cancelable: true }));
     await flushPromises();
-    expect(fetchSpy).not.toHaveBeenCalled();
+    const policyWrites = fetchSpy.mock.calls.filter(([input]) => String(input).includes('/api/v1/backups/policies'));
+    expect(policyWrites).toHaveLength(0);
     expect(document.body.querySelector('.drawer-panel [role="alert"]')?.textContent).toContain('Policy name is required.');
 
-    // Re-query input after SlideOverDrawer v-if reopen; entering valid name clears alert and enables submit
+    // Re-query inputs after SlideOverDrawer v-if reopen; entering valid name + secret ref clears alert and enables submit
     const bpNameAfterReopen = document.body.querySelector<HTMLInputElement>('[data-testid="policy-name-input"]');
     expect(bpNameAfterReopen).not.toBeNull();
     if (bpNameAfterReopen) {
       bpNameAfterReopen.value = 'pg-nightly';
       bpNameAfterReopen.dispatchEvent(new Event('input'));
+    }
+    const bpSecretAfterReopen = document.body.querySelector<HTMLInputElement>('[data-testid="policy-secret-ref-legacy-env"]');
+    expect(bpSecretAfterReopen).not.toBeNull();
+    if (bpSecretAfterReopen) {
+      bpSecretAfterReopen.value = 'env:PG_BACKUP_DSN';
+      bpSecretAfterReopen.dispatchEvent(new Event('input'));
     }
     await nextTick();
     expect(document.body.querySelectorAll('.drawer-panel [role="alert"]')).toHaveLength(0);

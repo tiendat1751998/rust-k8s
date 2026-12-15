@@ -24,6 +24,13 @@ export type IconName =
   | 'x'
   | 'menu'
   | 'shield'
+  | 'shield-check'
+  | 'shield-alert'
+  | 'download'
+  | 'radar'
+  | 'refresh-cw'
+  | 'play'
+  | 'pause'
   | 'eye'
   | 'eye-off'
   | 'check'
@@ -99,6 +106,13 @@ const ICON_MAP: Record<string, string> = {
   x: 'lucide:x',
   menu: 'lucide:menu',
   shield: 'lucide:shield',
+  'shield-check': 'lucide:shield-check',
+  'shield-alert': 'lucide:shield-alert',
+  download: 'lucide:download',
+  radar: 'lucide:radar',
+  'refresh-cw': 'lucide:refresh-cw',
+  play: 'lucide:play',
+  pause: 'lucide:pause',
   eye: 'lucide:eye',
   'eye-off': 'lucide:eye-off',
   check: 'lucide:check',

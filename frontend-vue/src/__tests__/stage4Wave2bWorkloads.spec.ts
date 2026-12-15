@@ -545,8 +545,8 @@ describe('Stage 4 Wave 2B — 13-Kind K8s Explorer, Docker Lifecycle, 2FA Exec &
     });
     await flushPromises();
 
-    // 3-tab invariant preserved
-    expect(wrapper.findAll('[role="tab"]').length).toBe(3);
+    // UI v6 flattened 1-bar runtime switcher (4 runtime tabs)
+    expect(wrapper.findAll('[role="tab"]').length).toBe(4);
 
     // Contextual Docker Start (on stopped web-2) & Stop (on running web-1) quick controls
     await wrapper.find('[data-testid="docker-start-btn-web-2"]').trigger('click');

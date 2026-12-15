@@ -1,5 +1,7 @@
 import {
+  ACTION_HOST_K8S_ETCD_RECOVER,
   buildApprovalHelper,
+  buildK8sEtcdRecoverApprovalPayload,
   type ApprovalHelperBundle,
 } from '@/api/approvals';
 import { ApiError, apiClient, type ApiEnvelope } from '@/api/client';
@@ -35,6 +37,7 @@ export const K8S_REMEDIATION_KIND = {
   DISABLE_SWAP: 'disable_swap',
   PRUNE_DEAD_CONTAINERS: 'prune_dead_containers',
   RENEW_KUBEADM_CERTS: 'renew_kubeadm_certs',
+  REPAIR_ETCD_DATA_DIR: 'repair_etcd_data_dir',
 } as const;
 
 export type K8sRemediationKind =
@@ -52,6 +55,10 @@ export type K8sRemediationAction =
   | {
       kind: typeof K8S_REMEDIATION_KIND.RENEW_KUBEADM_CERTS;
       dry_run: boolean;
+    }
+  | {
+      kind: typeof K8S_REMEDIATION_KIND.REPAIR_ETCD_DATA_DIR;
+      allow_clean_rebootstrap_on_unrecoverable: boolean;
     };
 
 export const K8S_CERT_STATUS = {
@@ -84,6 +91,7 @@ export const K8S_FINDING_CODE = {
   DISK_PRESSURE: 'disk_pressure',
   CRICTL_UNAVAILABLE: 'crictl_unavailable',
   CONTROL_PLANE_POD_UNHEALTHY: 'control_plane_pod_unhealthy',
+  ETCD_BBOLT_CORRUPTION: 'etcd_bbolt_corruption',
   PKI_DIR_MISSING: 'pki_dir_missing',
   PKI_CERT_EXPIRING_SOON: 'pki_cert_expiring_soon',
   PKI_CERT_CRITICAL: 'pki_cert_critical',
@@ -116,11 +124,13 @@ export type PlaybookSystemdAction = (typeof PLAYBOOK_SYSTEMD_ACTIONS)[number];
 
 export const STEP_UP_ACTION = {
   K8S_RESCUE: 'host.k8s_rescue',
+  K8S_ETCD_RECOVER: ACTION_HOST_K8S_ETCD_RECOVER,
   SYSTEMD_OP: 'host.systemd_op',
 } as const;
 
 export const FOUR_EYES_ACTION = {
   K8S_RESCUE_REMEDIATE: 'host.k8s_rescue',
+  K8S_ETCD_RECOVER: ACTION_HOST_K8S_ETCD_RECOVER,
   HOST_SYSTEMD_STOP: 'host.systemd_stop',
 } as const;
 
@@ -207,6 +217,13 @@ export interface K8sDiagnosticFinding {
   suggested_action?: K8sRemediationAction | null;
 }
 
+export interface StaticPodDiagnostic {
+  name: string;
+  manifest_present: boolean;
+  status: string;
+  last_error?: string | null;
+}
+
 export interface K8sNodeHealthSnapshot {
   checked_at: string;
   services: K8sServiceStatus[];
@@ -215,6 +232,8 @@ export interface K8sNodeHealthSnapshot {
   swap_entries: K8sSwapEntry[];
   disk_checks: K8sDiskCheck[];
   static_pods: K8sCriContainerSummary[];
+  static_pod_diagnostics?: StaticPodDiagnostic[];
+  etcd_corruption_detail?: string | null;
   crictl_available: boolean;
   crictl_error?: string | null;
   pki_certs: K8sPkiCertStatus[];
@@ -365,6 +384,13 @@ export function normalizeK8sRemediationAction(
         kind: K8S_REMEDIATION_KIND.RENEW_KUBEADM_CERTS,
         dry_run: Boolean(action.dry_run),
       };
+    case K8S_REMEDIATION_KIND.REPAIR_ETCD_DATA_DIR:
+      return {
+        kind: K8S_REMEDIATION_KIND.REPAIR_ETCD_DATA_DIR,
+        allow_clean_rebootstrap_on_unrecoverable: Boolean(
+          action.allow_clean_rebootstrap_on_unrecoverable,
+        ),
+      };
     case K8S_REMEDIATION_KIND.RESTART_KUBELET:
     case K8S_REMEDIATION_KIND.RESTART_CONTAINERD:
     case K8S_REMEDIATION_KIND.RESTART_ETCD:
@@ -379,6 +405,7 @@ export function doesK8sRemediationRequireFourEyes(
   switch (action.kind) {
     case K8S_REMEDIATION_KIND.RESTART_ETCD:
     case K8S_REMEDIATION_KIND.PRUNE_DEAD_CONTAINERS:
+    case K8S_REMEDIATION_KIND.REPAIR_ETCD_DATA_DIR:
       return true;
     case K8S_REMEDIATION_KIND.RENEW_KUBEADM_CERTS:
       return !action.dry_run;
@@ -411,6 +438,10 @@ export function formatK8sRemediationLabel(action: K8sRemediationAction): string 
       return action.dry_run
         ? 'Check Cert Expiration (Dry-Run)'
         : 'Renew Kubeadm Certs (All)';
+    case K8S_REMEDIATION_KIND.REPAIR_ETCD_DATA_DIR:
+      return action.allow_clean_rebootstrap_on_unrecoverable
+        ? 'Repair Etcd Control-Plane (with Clean Re-Bootstrap Fallback)'
+        : 'Repair Etcd Control-Plane (Safe Snapshot Restore)';
   }
 }
 
@@ -434,6 +465,10 @@ export function formatK8sRemediationCommandPreview(
       return action.dry_run
         ? 'kubeadm certs check-expiration'
         : 'kubeadm certs renew all';
+    case K8S_REMEDIATION_KIND.REPAIR_ETCD_DATA_DIR:
+      return action.allow_clean_rebootstrap_on_unrecoverable
+        ? 'etcd 2-tier recovery: quarantine corrupt bbolt -> snapshot restore or PKI-preserving clean re-bootstrap'
+        : 'etcd tier-1 recovery: quarantine corrupt bbolt -> restore latest verified snapshot';
   }
 }
 
@@ -444,12 +479,26 @@ export function formatRescueModalCommandPreview(target: RescueModalTarget): stri
   return `systemctl ${target.action} ${target.unit.trim()}`;
 }
 
+export function resolveK8sRescueActionKind(action: K8sRemediationAction): string {
+  return action.kind === K8S_REMEDIATION_KIND.REPAIR_ETCD_DATA_DIR
+    ? FOUR_EYES_ACTION.K8S_ETCD_RECOVER
+    : FOUR_EYES_ACTION.K8S_RESCUE_REMEDIATE;
+}
+
 export function buildK8sRescueApprovalPayload(
   nodeId: string,
   action: K8sRemediationAction,
-): { action: K8sRemediationAction; node_id: string } {
+): Record<string, unknown> {
+  const normalized = normalizeK8sRemediationAction(action);
+  if (normalized.kind === K8S_REMEDIATION_KIND.REPAIR_ETCD_DATA_DIR) {
+    return buildK8sEtcdRecoverApprovalPayload({
+      node_id: nodeId,
+      allow_clean_rebootstrap_on_unrecoverable:
+        normalized.allow_clean_rebootstrap_on_unrecoverable,
+    });
+  }
   return {
-    action: normalizeK8sRemediationAction(action),
+    action: normalized,
     node_id: nodeId,
   };
 }
@@ -459,7 +508,7 @@ export function buildK8sRescueApprovalHelper(
   action: K8sRemediationAction,
 ): ApprovalHelperBundle {
   return buildApprovalHelper(
-    FOUR_EYES_ACTION.K8S_RESCUE_REMEDIATE,
+    resolveK8sRescueActionKind(action),
     nodeId,
     buildK8sRescueApprovalPayload(nodeId, action),
   );
@@ -652,6 +701,10 @@ export async function remediateK8sNode(
   },
 ): Promise<ApiEnvelope<K8sNodeRemediationResult>> {
   const normalizedAction = normalizeK8sRemediationAction(action);
+  const stepUpAction =
+    normalizedAction.kind === K8S_REMEDIATION_KIND.REPAIR_ETCD_DATA_DIR
+      ? STEP_UP_ACTION.K8S_ETCD_RECOVER
+      : STEP_UP_ACTION.K8S_RESCUE;
   return apiClient.request<K8sNodeRemediationResult>(
     `/api/v1/hosts/${encodeURIComponent(nodeId)}/k8s-rescue/remediate`,
     {
@@ -660,7 +713,7 @@ export async function remediateK8sNode(
       signal: opts?.signal,
       stepUpToken: opts?.stepUpToken,
       approvalRequestId: opts?.approvalRequestId?.trim() || undefined,
-      stepUpAction: STEP_UP_ACTION.K8S_RESCUE,
+      stepUpAction,
       stepUpTargetId: nodeId,
       stepUpSummary: formatK8sRemediationLabel(normalizedAction),
     },

@@ -16,16 +16,21 @@ import { useAuthStore } from '@/stores/authStore';
 import { useAppStore } from '@/stores/appStore';
 import { useTerminalStore, type ReconnectSessionResult } from '@/stores/terminalStore';
 import PageHeader from '@/components/common/PageHeader.vue';
-import CompactSummaryStrip, { type SummaryStripItem } from '@/components/common/CompactSummaryStrip.vue';
+import KpiTelemetryRibbon, { type KpiRibbonItem } from '@/components/common/KpiTelemetryRibbon.vue';
 import UnderlineTabs from '@/components/common/UnderlineTabs.vue';
 import FilterToolbar from '@/components/common/FilterToolbar.vue';
 import FacetFilterRail, { FACET_TONE, type FacetGroup } from '@/components/common/FacetFilterRail.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
+import DiscoveredInfraBanner, {
+  COCKPIT_TAB,
+  type CockpitTabId,
+  type OpenCockpitRequest,
+} from '@/components/hosts/DiscoveredInfraBanner.vue';
 import HostsInventoryTable, { type HostInventoryRow } from '@/components/hosts/HostsInventoryTable.vue';
 import ClustersInventoryTable from '@/components/hosts/ClustersInventoryTable.vue';
 import EnrollAgentModal from '@/components/hosts/EnrollAgentModal.vue';
 import ClusterModal from '@/components/hosts/ClusterModal.vue';
-import HostDetailDrawer from '@/components/hosts/HostDetailDrawer.vue';
+import NodeCockpitDrawer from '@/components/hosts/NodeCockpitDrawer.vue';
 import RotateHostTokenModal from '@/components/hosts/RotateHostTokenModal.vue';
 import ConfigDriftTab from '@/components/hosts/ConfigDriftTab.vue';
 import PgHaTab from '@/components/hosts/PgHaTab.vue';
@@ -45,10 +50,33 @@ import { PAGE_SELECT_UI } from '@/utils/selectUi';
 const pageSelectUi = { ...PAGE_SELECT_UI };
 
 const HOSTS_TAB = {
-  HOSTS: 'hosts', CLUSTERS: 'clusters', FILES: 'files', DRIFT: 'drift',
-  PG_HA: 'pg-ha', DOCTOR: 'doctor', SYSOPS: 'sysops',
+  HOSTS: 'hosts',
+  CLUSTERS: 'clusters',
+  DRIFT: 'drift',
 } as const;
 type HostsTab = (typeof HOSTS_TAB)[keyof typeof HOSTS_TAB];
+
+const CLUSTERS_SUB_TAB = {
+  CLUSTERS: 'clusters',
+  PG_HA: 'pg-ha',
+  DOCTOR: 'doctor',
+} as const;
+type ClustersSubTab = (typeof CLUSTERS_SUB_TAB)[keyof typeof CLUSTERS_SUB_TAB];
+
+const LEGACY_PANEL_MODE = {
+  NONE: 'none',
+  FILES: 'files',
+  SYSOPS: 'sysops',
+} as const;
+type LegacyPanelMode = (typeof LEGACY_PANEL_MODE)[keyof typeof LEGACY_PANEL_MODE];
+
+const VALID_COCKPIT_TABS: ReadonlySet<string> = new Set(Object.values(COCKPIT_TAB));
+
+function normalizeCockpitTab(raw: unknown): CockpitTabId {
+  return typeof raw === 'string' && VALID_COCKPIT_TABS.has(raw)
+    ? (raw as CockpitTabId)
+    : COCKPIT_TAB.VITALS;
+}
 
 const HOST_STATE = { ALL: 'all', ONLINE: 'online', DEGRADED: 'degraded', OFFLINE: 'offline' } as const;
 const RUNTIME_KIND = {
@@ -70,12 +98,8 @@ const STATUS_FILTER_ITEMS = [
 ];
 
 function normalizeHostsTab(raw: unknown): HostsTab {
-  if (raw === HOSTS_TAB.CLUSTERS) return HOSTS_TAB.CLUSTERS;
-  if (raw === HOSTS_TAB.FILES) return HOSTS_TAB.FILES;
-  if (raw === HOSTS_TAB.DRIFT) return HOSTS_TAB.DRIFT;
-  if (raw === HOSTS_TAB.PG_HA) return HOSTS_TAB.PG_HA;
-  if (raw === HOSTS_TAB.DOCTOR) return HOSTS_TAB.DOCTOR;
-  if (raw === HOSTS_TAB.SYSOPS) return HOSTS_TAB.SYSOPS;
+  if (raw === 'clusters' || raw === 'pg-ha' || raw === 'doctor') return HOSTS_TAB.CLUSTERS;
+  if (raw === 'drift' || raw === 'security') return HOSTS_TAB.DRIFT;
   return HOSTS_TAB.HOSTS;
 }
 
@@ -112,15 +136,15 @@ const canReadSysOps = computed<boolean>(() =>
 );
 const canReadSettings = computed<boolean>(() => auth.can(CAPABILITY.SETTINGS_MANAGE));
 
+const canAccessClustersView = computed<boolean>(
+  () => canReadClusters.value || canReadPgHa.value || canReadDoctor.value,
+);
+
 const allowedTabIds = computed<HostsTab[]>(() => {
   const list: HostsTab[] = [];
   if (canReadHosts.value) list.push(HOSTS_TAB.HOSTS);
-  if (canReadClusters.value) list.push(HOSTS_TAB.CLUSTERS);
+  if (canAccessClustersView.value) list.push(HOSTS_TAB.CLUSTERS);
   if (canReadHosts.value) list.push(HOSTS_TAB.DRIFT);
-  if (canReadPgHa.value) list.push(HOSTS_TAB.PG_HA);
-  if (canReadDoctor.value) list.push(HOSTS_TAB.DOCTOR);
-  if (canReadFiles.value) list.push(HOSTS_TAB.FILES);
-  if (canReadSysOps.value) list.push(HOSTS_TAB.SYSOPS);
   return list;
 });
 const allowedTabKey = computed(() => allowedTabIds.value.join(','));
@@ -132,7 +156,25 @@ function resolveAllowedHostsTab(raw: unknown): HostsTab {
   return allowed[0] ?? HOSTS_TAB.HOSTS;
 }
 
+function resolveDefaultClustersSubTab(raw: unknown): ClustersSubTab {
+  if (raw === CLUSTERS_SUB_TAB.PG_HA && canReadPgHa.value) return CLUSTERS_SUB_TAB.PG_HA;
+  if (raw === CLUSTERS_SUB_TAB.DOCTOR && canReadDoctor.value) return CLUSTERS_SUB_TAB.DOCTOR;
+  if (canReadClusters.value) return CLUSTERS_SUB_TAB.CLUSTERS;
+  if (canReadPgHa.value) return CLUSTERS_SUB_TAB.PG_HA;
+  return CLUSTERS_SUB_TAB.DOCTOR;
+}
+
 const activeTab = ref<HostsTab>(resolveAllowedHostsTab(route.query.tab));
+const clustersSubTab = ref<ClustersSubTab>(resolveDefaultClustersSubTab(route.query.tab));
+const legacyPanelMode = ref<LegacyPanelMode>(
+  route.query.tab === 'files' && canReadFiles.value
+    ? LEGACY_PANEL_MODE.FILES
+    : route.query.tab === 'sysops' && canReadSysOps.value
+      ? LEGACY_PANEL_MODE.SYSOPS
+      : LEGACY_PANEL_MODE.NONE,
+);
+const cockpitHost = ref<HostSummaryDto | null>(null);
+const cockpitTab = ref<CockpitTabId>(normalizeCockpitTab(route.query.cockpit));
 const pgHaClusters = ref<PgHaClusterDto[]>([]);
 const pgHaLoading = ref(false);
 const testingClusterId = ref<string | null>(null);
@@ -155,7 +197,6 @@ const editingCluster = ref<ClusterSummaryDto | null>(null);
 const pgHaModalOpen = ref(false);
 const editingPgHaCluster = ref<PgHaClusterDto | null>(null);
 const promoteTargetCluster = ref<PgHaClusterDto | null>(null);
-const detailHost = ref<HostSummaryDto | null>(null);
 const telemetryHost = ref<HostSummaryDto | null>(null);
 const systemdHost = ref<HostSummaryDto | null>(null);
 const rotateTokenHost = ref<HostSummaryDto | null>(null);
@@ -167,6 +208,7 @@ const rescueDrawerOpts = ref<{ tab: RescueEvidenceTab; unit: string; checkSystem
   checkSystemd: false,
 });
 const rescueDrawerRef = ref<InstanceType<typeof K8sNodeRescueDrawer> | null>(null);
+const cockpitDrawerRef = ref<InstanceType<typeof NodeCockpitDrawer> | null>(null);
 const remediateTarget = ref<RescueModalTarget | null>(null);
 const driftTabRef = ref<InstanceType<typeof ConfigDriftTab> | null>(null);
 const filesTabRef = ref<InstanceType<typeof HostFileManagerPanel> | null>(null);
@@ -175,7 +217,9 @@ const sysopsTabRef = ref<InstanceType<typeof HostSysOpsPanel> | null>(null);
 const sysopsTargetNodeId = ref<string | undefined>(undefined);
 const doctorTabRef = ref<InstanceType<typeof ClusterDoctorTab> | null>(null);
 
-const activeRemediateHost = computed(() => remediateHost.value ?? rescueHost.value);
+const activeRemediateHost = computed(
+  () => remediateHost.value ?? cockpitHost.value ?? rescueHost.value,
+);
 
 const inventoryQuery = useSwrQuery<HostsInventoryBundle>(
   'hosts:inventory',
@@ -233,38 +277,99 @@ watch(
 let pgHaController: AbortController | null = null;
 let pgHaEpoch = 0;
 
+function handleTopTabSelect(nextTab: string): void {
+  const normalized = normalizeHostsTab(nextTab);
+  activeTab.value = normalized;
+  legacyPanelMode.value = LEGACY_PANEL_MODE.NONE;
+  const nextQuery: Record<string, string> = {};
+  for (const [k, v] of Object.entries(route.query)) {
+    if (typeof v === 'string' && k !== 'panel') nextQuery[k] = v;
+  }
+  nextQuery.tab = normalized;
+  void router.replace({ query: nextQuery });
+}
+
 watch(
-  [() => route.query.tab, () => route.query.panel],
-  ([q, panel]) => {
+  [() => route.query.tab, () => route.query.panel, () => route.query.node, () => route.query.cockpit],
+  ([q, panel, nodeQ, cockpitQ]) => {
+    if (q === 'files' && canReadFiles.value) {
+      legacyPanelMode.value = LEGACY_PANEL_MODE.FILES;
+      activeTab.value = HOSTS_TAB.HOSTS;
+      if (typeof nodeQ === 'string' && nodeQ.trim()) filesTargetNodeId.value = nodeQ.trim();
+      return;
+    }
+    if (q === 'sysops' && canReadSysOps.value) {
+      legacyPanelMode.value = LEGACY_PANEL_MODE.SYSOPS;
+      activeTab.value = HOSTS_TAB.HOSTS;
+      if (typeof nodeQ === 'string' && nodeQ.trim()) sysopsTargetNodeId.value = nodeQ.trim();
+      return;
+    }
+    legacyPanelMode.value = LEGACY_PANEL_MODE.NONE;
     const resolved = resolveAllowedHostsTab(q);
     activeTab.value = resolved;
     const nextQuery = { ...route.query };
     let needsReplace = false;
-    if (q === 'inventory' || (typeof q === 'string' && allowedTabIds.value.length > 0 && q !== resolved)) {
+    if (q === 'inventory' || (typeof q === 'string' && q !== 'pg-ha' && q !== 'doctor' && allowedTabIds.value.length > 0 && q !== resolved)) {
       nextQuery.tab = resolved;
       needsReplace = true;
     }
-    if (resolved !== HOSTS_TAB.SYSOPS && panel !== undefined) {
+    if (panel !== undefined) {
       delete nextQuery.panel;
       needsReplace = true;
     }
     if (needsReplace) {
       void router.replace({ query: nextQuery });
     }
-    if (resolved === HOSTS_TAB.PG_HA && canReadPgHa.value) {
-      void loadPgHaClusters();
+    if (resolved === HOSTS_TAB.CLUSTERS) {
+      clustersSubTab.value = resolveDefaultClustersSubTab(q);
+      if (clustersSubTab.value === CLUSTERS_SUB_TAB.PG_HA && canReadPgHa.value) {
+        void loadPgHaClusters();
+      }
+    }
+    if (typeof cockpitQ === 'string' && VALID_COCKPIT_TABS.has(cockpitQ)) {
+      cockpitTab.value = cockpitQ as CockpitTabId;
+    }
+    if (typeof nodeQ === 'string' && nodeQ.trim() && typeof cockpitQ === 'string') {
+      const hit = hosts.value.find((h) => h.id === nodeQ.trim());
+      if (hit) cockpitHost.value = hit;
     }
   },
   { immediate: true },
 );
 
+watch(hosts, (list) => {
+  const nodeQ = typeof route.query.node === 'string' ? route.query.node.trim() : '';
+  const cockpitQ = typeof route.query.cockpit === 'string' ? route.query.cockpit : '';
+  if (nodeQ && cockpitQ && !cockpitHost.value) {
+    const hit = list.find((h) => h.id === nodeQ);
+    if (hit) {
+      cockpitTab.value = normalizeCockpitTab(cockpitQ);
+      cockpitHost.value = hit;
+    }
+  } else if (cockpitHost.value) {
+    const refreshed = list.find((h) => h.id === cockpitHost.value?.id);
+    if (refreshed) cockpitHost.value = refreshed;
+  }
+});
+
 watch(allowedTabKey, () => {
   if (allowedTabIds.value.length > 0 && !allowedTabIds.value.includes(activeTab.value)) {
-    const fallback = resolveAllowedHostsTab(route.query.tab);
-    activeTab.value = fallback;
-    if (typeof route.query.tab === 'string' && route.query.tab !== fallback) {
-      void router.replace({ query: { ...route.query, tab: fallback } });
-    }
+    activeTab.value = resolveAllowedHostsTab(route.query.tab);
+  }
+});
+
+watch(activeTab, (next) => {
+  if (legacyPanelMode.value !== LEGACY_PANEL_MODE.NONE && next !== HOSTS_TAB.HOSTS) {
+    legacyPanelMode.value = LEGACY_PANEL_MODE.NONE;
+  }
+  if (next === HOSTS_TAB.CLUSTERS && clustersSubTab.value === CLUSTERS_SUB_TAB.PG_HA && canReadPgHa.value) {
+    void loadPgHaClusters();
+  }
+});
+
+watch(clustersSubTab, (sub) => {
+  if (activeTab.value === HOSTS_TAB.CLUSTERS && sub === CLUSTERS_SUB_TAB.PG_HA && canReadPgHa.value) {
+    void loadPgHaClusters();
   }
 });
 
@@ -426,28 +531,26 @@ const avgRttMs = computed(() => {
 
 const CLUSTER_HEALTHY = 'healthy' as const;
 
-const summaryItems = computed<SummaryStripItem[]>(() => {
+const summaryItems = computed<KpiRibbonItem[]>(() => {
   const online = hosts.value.filter((h) => h.status === HOST_STATE.ONLINE).length;
   const total = hosts.value.length;
   const memPct = computeRatioPct(overview.value?.total_mem_used_bytes, overview.value?.total_mem_total_bytes);
   const healthyClusters = clusters.value.filter((c) => c.status === CLUSTER_HEALTHY).length;
   return [
-    { key: 'hosts', label: 'Hosts Online', value: `${online} / ${total}`, tone: total === 0 ? 'neutral' : online === total ? 'success' : 'warning', accent: 'emerald', icon: 'server', subtitle: total > 0 && total - online > 0 ? `${online} online · ${total - online} offline` : undefined, ratio: total > 0 ? Math.round((online / total) * 100) : null, ratioTone: 'emerald' },
+    { key: 'hosts', label: 'Nodes Online', value: `${online} / ${total}`, tone: total === 0 ? 'neutral' : online === total ? 'success' : 'warning', accent: 'emerald', icon: 'server', subtitle: total > 0 && total - online > 0 ? `${online} online · ${total - online} offline` : undefined },
     { key: 'rtt', label: 'Avg Tunnel RTT', value: formatRttMs(avgRttMs.value), tone: 'neutral', accent: 'teal', icon: 'activity' },
-    { key: 'cpu', label: 'Fleet CPU', value: formatPct(overview.value?.avg_cpu_pct), tone: 'neutral', accent: 'sky', icon: 'cpu', ratio: overview.value?.avg_cpu_pct ?? null, ratioTone: 'auto' },
-    { key: 'mem', label: 'Fleet Memory', value: formatPct(memPct), tone: 'neutral', accent: 'emerald', icon: 'hard-drive', subtitle: overview.value?.total_mem_total_bytes ? formatMemoryPair(overview.value.total_mem_used_bytes, overview.value.total_mem_total_bytes) : undefined, ratio: memPct, ratioTone: 'auto' },
+    { key: 'cpu', label: 'Fleet CPU', value: formatPct(overview.value?.avg_cpu_pct), tone: 'neutral', accent: 'sky', icon: 'cpu' },
+    { key: 'mem', label: 'Fleet Memory', value: formatPct(memPct), tone: 'neutral', accent: 'emerald', icon: 'hard-drive', subtitle: overview.value?.total_mem_total_bytes ? formatMemoryPair(overview.value.total_mem_used_bytes, overview.value.total_mem_total_bytes) : undefined },
     { key: 'clusters', label: 'Clusters', value: clusters.value.length, tone: 'neutral', accent: 'sky', icon: 'layers', subtitle: clusters.value.length > 0 ? `${healthyClusters} healthy · ${pgHaClusters.value.length} PG HA` : pgHaClusters.value.length > 0 ? `${pgHaClusters.value.length} PG HA` : undefined },
   ];
 });
 
 const tabs = computed(() => [
-  ...(canReadHosts.value ? [{ id: HOSTS_TAB.HOSTS, label: 'Linux & Agent Nodes', count: hosts.value.length }] : []),
-  ...(canReadClusters.value ? [{ id: HOSTS_TAB.CLUSTERS, label: 'Kubernetes & Swarm Clusters', count: clusters.value.length }] : []),
-  ...(canReadHosts.value ? [{ id: HOSTS_TAB.DRIFT, label: 'Baseline Drift' }] : []),
-  ...(canReadPgHa.value ? [{ id: HOSTS_TAB.PG_HA, label: 'PG HA', count: pgHaClusters.value.length }] : []),
-  ...(canReadDoctor.value ? [{ id: HOSTS_TAB.DOCTOR, label: 'Cluster Doctor' }] : []),
-  ...(canReadFiles.value ? [{ id: HOSTS_TAB.FILES, label: 'Files' }] : []),
-  ...(canReadSysOps.value ? [{ id: HOSTS_TAB.SYSOPS, label: 'System Ops' }] : []),
+  ...(canReadHosts.value ? [{ id: HOSTS_TAB.HOSTS, label: 'Nodes', count: hosts.value.length }] : []),
+  ...(canAccessClustersView.value
+    ? [{ id: HOSTS_TAB.CLUSTERS, label: 'Clusters & PG HA', count: clusters.value.length + pgHaClusters.value.length }]
+    : []),
+  ...(canReadHosts.value ? [{ id: HOSTS_TAB.DRIFT, label: 'Security, Certificates & Drift' }] : []),
 ]);
 
 const hostNamesById = computed(() => {
@@ -473,27 +576,42 @@ const openEditPgHaModal = (cluster: PgHaClusterDto): void => { editingPgHaCluste
 const isHostPtyAvailable = (host: HostSummaryDto): boolean =>
   Boolean(host.host_shell_enabled || (host.agent_shell_enabled && auth.canBypassFourEyes));
 
-async function openHostFiles(host: HostSummaryDto): Promise<void> {
-  detailHost.value = null;
-  filesTargetNodeId.value = host.id;
-  await router.replace({ query: { ...route.query, tab: HOSTS_TAB.FILES, node: host.id } });
-  activeTab.value = HOSTS_TAB.FILES;
+function openNodeCockpit(host: HostSummaryDto, tab: CockpitTabId = COCKPIT_TAB.VITALS): void {
+  cockpitTab.value = tab;
+  cockpitHost.value = host;
 }
 
-async function openHostSysOps(host: HostSummaryDto): Promise<void> {
-  detailHost.value = null;
-  sysopsTargetNodeId.value = host.id;
-  await router.replace({ query: { ...route.query, tab: HOSTS_TAB.SYSOPS, node: host.id } });
-  activeTab.value = HOSTS_TAB.SYSOPS;
+function handleOpenCockpitById(req: OpenCockpitRequest): void {
+  const hit = hosts.value.find((h) => h.id === req.nodeId);
+  if (hit) {
+    openNodeCockpit(hit, req.tab);
+    return;
+  }
+  void router.replace({ query: { ...route.query, node: req.nodeId, cockpit: req.tab } });
+}
+
+function openHostFiles(host: HostSummaryDto): void {
+  openNodeCockpit(host, COCKPIT_TAB.FILES);
+}
+
+function openHostSysOps(host: HostSummaryDto): void {
+  openNodeCockpit(host, COCKPIT_TAB.HARDENING);
 }
 
 function openRescueWorkbench(
   host: HostSummaryDto,
   opts?: { tab?: RescueEvidenceTab; unit?: string; checkSystemd?: boolean },
 ): void {
-  detailHost.value = null;
-  rescueDrawerOpts.value = { tab: opts?.tab ?? 'pods', unit: opts?.unit ?? DEFAULT_SYSTEMD_UNITS[0], checkSystemd: Boolean(opts?.checkSystemd) };
-  rescueHost.value = host;
+  if (opts?.tab || opts?.unit || opts?.checkSystemd) {
+    rescueDrawerOpts.value = {
+      tab: opts.tab ?? 'pods',
+      unit: opts.unit ?? DEFAULT_SYSTEMD_UNITS[0],
+      checkSystemd: Boolean(opts.checkSystemd),
+    };
+    rescueHost.value = host;
+    return;
+  }
+  openNodeCockpit(host, COCKPIT_TAB.K8S_RESCUE);
 }
 
 const openRemediateModal = (host: HostSummaryDto, target: RescueModalTarget): void => {
@@ -685,23 +803,10 @@ async function handleOpenPty(host: HostSummaryDto, explicitApprovalId?: string):
           return buildHostPtyConnection(host, freshStepUp, undefined);
         },
       });
-      detailHost.value = null;
+      cockpitHost.value = null;
     });
   } finally {
     openingPtyHostId.value = null;
-  }
-}
-
-async function handleShellUpdated(approved: boolean): Promise<void> {
-  if (detailHost.value) {
-    const cur = detailHost.value;
-    const agentEnabled = Boolean(cur.agent_shell_enabled ?? cur.host_shell_enabled);
-    detailHost.value = { ...cur, host_shell_approved: approved, host_shell_enabled: approved && agentEnabled };
-  }
-  await loadInventory();
-  if (detailHost.value) {
-    const refreshed = hosts.value.find((h) => h.id === detailHost.value?.id);
-    if (refreshed) detailHost.value = refreshed;
   }
 }
 
@@ -741,11 +846,17 @@ async function handleTestCluster(cluster: ClusterSummaryDto): Promise<void> {
 }
 
 function handleRefresh(): void {
-  if (activeTab.value === HOSTS_TAB.FILES) { void filesTabRef.value?.refreshDir(); return; }
-  if (activeTab.value === HOSTS_TAB.SYSOPS) { void sysopsTabRef.value?.refresh(); return; }
+  if (legacyPanelMode.value === LEGACY_PANEL_MODE.FILES) { void filesTabRef.value?.refreshDir(); return; }
+  if (legacyPanelMode.value === LEGACY_PANEL_MODE.SYSOPS) { void sysopsTabRef.value?.refresh(); return; }
   if (activeTab.value === HOSTS_TAB.DRIFT) { void driftTabRef.value?.loadDrift(); return; }
-  if (activeTab.value === HOSTS_TAB.PG_HA) { void loadPgHaClusters(); return; }
-  if (activeTab.value === HOSTS_TAB.DOCTOR) { void doctorTabRef.value?.handleRunDoctor(); return; }
+  if (activeTab.value === HOSTS_TAB.CLUSTERS && clustersSubTab.value === CLUSTERS_SUB_TAB.PG_HA) {
+    void loadPgHaClusters();
+    return;
+  }
+  if (activeTab.value === HOSTS_TAB.CLUSTERS && clustersSubTab.value === CLUSTERS_SUB_TAB.DOCTOR) {
+    void doctorTabRef.value?.handleRunDoctor();
+    return;
+  }
   void loadInventory();
 }
 
@@ -760,10 +871,12 @@ watch(
     clearHostFilters();
     enrollModalOpen.value = false; clusterModalOpen.value = false; editingCluster.value = null;
     pgHaModalOpen.value = false; editingPgHaCluster.value = null; promoteTargetCluster.value = null;
-    detailHost.value = null; telemetryHost.value = null; systemdHost.value = null;
+    cockpitHost.value = null; telemetryHost.value = null; systemdHost.value = null;
     filesTargetNodeId.value = undefined; sysopsTargetNodeId.value = undefined;
     rotateTokenHost.value = null; rescueHost.value = null; remediateHost.value = null; remediateTarget.value = null;
-    if (activeTab.value === HOSTS_TAB.PG_HA) void loadPgHaClusters();
+    if (activeTab.value === HOSTS_TAB.CLUSTERS && clustersSubTab.value === CLUSTERS_SUB_TAB.PG_HA) {
+      void loadPgHaClusters();
+    }
   },
 );
 
@@ -777,13 +890,13 @@ onUnmounted(() => {
   <div class="view-container">
     <PageHeader title="Nodes & Clusters">
       <template #actions>
-        <button v-if="activeTab === HOSTS_TAB.HOSTS && auth.isAdmin" type="button" class="btn btn-primary btn-sm" @click="enrollModalOpen = true">
+        <button v-if="activeTab === HOSTS_TAB.HOSTS && legacyPanelMode === LEGACY_PANEL_MODE.NONE && auth.isAdmin" type="button" class="btn btn-primary btn-sm" @click="enrollModalOpen = true">
           <BaseIcon name="plus" :size="14" /><span>Enroll Host</span>
         </button>
-        <button v-if="activeTab === HOSTS_TAB.CLUSTERS && auth.isAdmin" type="button" class="btn btn-primary btn-sm" data-testid="open-register-cluster-btn" @click="openCreateClusterModal">
+        <button v-if="activeTab === HOSTS_TAB.CLUSTERS && clustersSubTab === CLUSTERS_SUB_TAB.CLUSTERS && auth.isAdmin" type="button" class="btn btn-primary btn-sm" data-testid="open-register-cluster-btn" @click="openCreateClusterModal">
           <BaseIcon name="plus" :size="14" /><span>Register Cluster</span>
         </button>
-        <button v-if="activeTab === HOSTS_TAB.PG_HA && auth.isAdmin" type="button" class="btn btn-primary btn-sm" data-testid="pg-ha-create-btn" @click="openCreatePgHaModal">
+        <button v-if="activeTab === HOSTS_TAB.CLUSTERS && clustersSubTab === CLUSTERS_SUB_TAB.PG_HA && auth.isAdmin" type="button" class="btn btn-primary btn-sm" data-testid="pg-ha-create-btn" @click="openCreatePgHaModal">
           <BaseIcon name="plus" :size="14" /><span>Register PG HA</span>
         </button>
         <span
@@ -799,10 +912,10 @@ onUnmounted(() => {
         <button
           type="button"
           class="btn btn-secondary btn-sm"
-          :disabled="(activeTab === HOSTS_TAB.HOSTS || activeTab === HOSTS_TAB.CLUSTERS) ? isValidating : (activeTab === HOSTS_TAB.PG_HA ? pgHaLoading : false)"
+          :disabled="(activeTab === HOSTS_TAB.HOSTS || (activeTab === HOSTS_TAB.CLUSTERS && clustersSubTab === CLUSTERS_SUB_TAB.CLUSTERS)) ? isValidating : (activeTab === HOSTS_TAB.CLUSTERS && clustersSubTab === CLUSTERS_SUB_TAB.PG_HA ? pgHaLoading : false)"
           @click="handleRefresh"
         >
-          <span v-if="(activeTab === HOSTS_TAB.HOSTS || activeTab === HOSTS_TAB.CLUSTERS) ? isValidating : (activeTab === HOSTS_TAB.PG_HA ? pgHaLoading : false)" class="spinner" aria-hidden="true" /><BaseIcon v-else name="refresh" :size="14" /><span>Refresh</span>
+          <span v-if="(activeTab === HOSTS_TAB.HOSTS || (activeTab === HOSTS_TAB.CLUSTERS && clustersSubTab === CLUSTERS_SUB_TAB.CLUSTERS)) ? isValidating : (activeTab === HOSTS_TAB.CLUSTERS && clustersSubTab === CLUSTERS_SUB_TAB.PG_HA ? pgHaLoading : false)" class="spinner" aria-hidden="true" /><BaseIcon v-else name="refresh" :size="14" /><span>Refresh</span>
         </button>
       </template>
     </PageHeader>
@@ -817,22 +930,64 @@ onUnmounted(() => {
       <button type="button" class="btn btn-secondary btn-xs" @click="loadInventory">Retry</button>
     </div>
 
-    <UnderlineTabs v-model="activeTab" :tabs="tabs" query-param="tab" sync-url />
+    <UnderlineTabs :model-value="activeTab" :tabs="tabs" :sync-url="false" @update:model-value="handleTopTabSelect" />
 
-    <CompactSummaryStrip
-      v-if="activeTab === HOSTS_TAB.HOSTS || activeTab === HOSTS_TAB.CLUSTERS"
+    <KpiTelemetryRibbon
+      v-if="(activeTab === HOSTS_TAB.HOSTS || activeTab === HOSTS_TAB.CLUSTERS) && legacyPanelMode === LEGACY_PANEL_MODE.NONE"
       :items="summaryItems"
+      aria-label="Operational Summary"
     />
 
-    <template v-if="activeTab === HOSTS_TAB.HOSTS || activeTab === HOSTS_TAB.CLUSTERS">
-      <FilterToolbar v-model:search="search" v-model:view-mode="viewMode" :search-placeholder="activeTab === HOSTS_TAB.HOSTS ? 'Search hosts...' : 'Search clusters...'" :show-view-toggle="activeTab === HOSTS_TAB.HOSTS">
-        <template v-if="activeTab === HOSTS_TAB.HOSTS" #filters>
+    <DiscoveredInfraBanner
+      v-if="canReadHosts && activeTab === HOSTS_TAB.HOSTS && legacyPanelMode === LEGACY_PANEL_MODE.NONE"
+      :hosts="hosts"
+      @open-cockpit="handleOpenCockpitById"
+      @onboarded="loadInventory"
+    />
+
+    <!-- Legacy deep-link views (?tab=files / ?tab=sysops) preserved cleanly -->
+    <template v-if="legacyPanelMode === LEGACY_PANEL_MODE.FILES && canReadFiles">
+      <div class="legacy-deep-link-bar">
+        <span>Host Files view (tip: Files &amp; Disk is also built into every Node's Live Cockpit).</span>
+        <button type="button" class="btn btn-ghost btn-xs" @click="legacyPanelMode = LEGACY_PANEL_MODE.NONE; router.replace({ query: { tab: HOSTS_TAB.HOSTS } })">
+          Back to Nodes
+        </button>
+      </div>
+      <HostFileManagerPanel
+        ref="filesTabRef"
+        :hosts="hosts"
+        :is-admin="auth.isAdmin"
+        :initial-node-id="filesTargetNodeId"
+        :workspace-id="auth.workspaceId"
+      />
+    </template>
+
+    <template v-else-if="legacyPanelMode === LEGACY_PANEL_MODE.SYSOPS && canReadSysOps">
+      <div class="legacy-deep-link-bar">
+        <span>Host System Ops view (tip: Nginx, Firewall, Sysctl &amp; Hardening are built into every Node's Live Cockpit).</span>
+        <button type="button" class="btn btn-ghost btn-xs" @click="legacyPanelMode = LEGACY_PANEL_MODE.NONE; router.replace({ query: { tab: HOSTS_TAB.HOSTS } })">
+          Back to Nodes
+        </button>
+      </div>
+      <HostSysOpsPanel
+        ref="sysopsTabRef"
+        :hosts="hosts"
+        :is-admin="auth.isAdmin"
+        :initial-node-id="sysopsTargetNodeId"
+        :workspace-id="auth.workspaceId"
+      />
+    </template>
+
+    <!-- 1. NODES VIEW -->
+    <template v-else-if="activeTab === HOSTS_TAB.HOSTS">
+      <FilterToolbar v-model:search="search" v-model:view-mode="viewMode" search-placeholder="Search hosts..." show-view-toggle>
+        <template #filters>
           <USelectMenu :model-value="runtimeFilter" :items="RUNTIME_FILTER_ITEMS" value-key="value" label-key="label" :search-input="false" size="sm" color="neutral" variant="outline" aria-label="Runtime filter" data-testid="hosts-runtime-filter" :ui="pageSelectUi" @update:model-value="handleRuntimeSelectChange($event)" />
           <USelectMenu :model-value="statusFilter" :items="STATUS_FILTER_ITEMS" value-key="value" label-key="label" :search-input="false" size="sm" color="neutral" variant="outline" aria-label="Status filter" data-testid="hosts-status-filter" :ui="pageSelectUi" @update:model-value="handleStatusSelectChange($event)" />
         </template>
       </FilterToolbar>
 
-      <div v-if="activeTab === HOSTS_TAB.HOSTS" class="hosts-faceted-layout">
+      <div class="hosts-faceted-layout">
         <FacetFilterRail
           :groups="hostFacetGroups"
           :model-value="facetSelection"
@@ -855,12 +1010,12 @@ onUnmounted(() => {
             @retry="loadInventory"
             @enroll="enrollModalOpen = true"
             @clear-filters="clearHostFilters"
-            @inspect="detailHost = $event"
+            @inspect="openNodeCockpit($event)"
             @rescue="openRescueWorkbench($event)"
             @telemetry="telemetryHost = $event"
             @systemd="systemdHost = $event"
-            @files="void openHostFiles($event)"
-            @sysops="void openHostSysOps($event)"
+            @files="openHostFiles($event)"
+            @sysops="openHostSysOps($event)"
             @open-pty="void handleOpenPty($event)"
             @tail-logs="(h) => void router.push({ path: '/logs', query: { node: h.id } })"
             @drain="void handleDrainHost($event)"
@@ -869,42 +1024,100 @@ onUnmounted(() => {
           />
         </div>
       </div>
+    </template>
 
-      <ClustersInventoryTable
-        v-else-if="activeTab === HOSTS_TAB.CLUSTERS && canReadClusters"
-        :rows="filteredClusters"
-        :host-names-by-id="hostNamesById"
-        :loading="initialLoading"
-        :error="errorMessage"
-        :testing-cluster-id="testingClusterId"
+    <!-- 2. CLUSTERS & PG HA VIEW -->
+    <template v-else-if="activeTab === HOSTS_TAB.CLUSTERS">
+      <div class="clusters-subbar">
+        <div class="segmented-control" role="tablist" aria-label="Clusters and HA sub-views">
+          <button
+            v-if="canReadClusters"
+            type="button"
+            role="tab"
+            class="segmented-btn"
+            :class="{ 'is-active': clustersSubTab === CLUSTERS_SUB_TAB.CLUSTERS }"
+            :aria-selected="clustersSubTab === CLUSTERS_SUB_TAB.CLUSTERS"
+            data-testid="hosts-subtab-clusters"
+            @click="clustersSubTab = CLUSTERS_SUB_TAB.CLUSTERS"
+          >
+            Kubernetes &amp; Swarm ({{ clusters.length }})
+          </button>
+          <button
+            v-if="canReadPgHa"
+            type="button"
+            role="tab"
+            class="segmented-btn"
+            :class="{ 'is-active': clustersSubTab === CLUSTERS_SUB_TAB.PG_HA }"
+            :aria-selected="clustersSubTab === CLUSTERS_SUB_TAB.PG_HA"
+            data-testid="hosts-subtab-pg-ha"
+            @click="clustersSubTab = CLUSTERS_SUB_TAB.PG_HA"
+          >
+            PostgreSQL HA ({{ pgHaClusters.length }})
+          </button>
+          <button
+            v-if="canReadDoctor"
+            type="button"
+            role="tab"
+            class="segmented-btn"
+            :class="{ 'is-active': clustersSubTab === CLUSTERS_SUB_TAB.DOCTOR }"
+            :aria-selected="clustersSubTab === CLUSTERS_SUB_TAB.DOCTOR"
+            data-testid="hosts-subtab-doctor"
+            @click="clustersSubTab = CLUSTERS_SUB_TAB.DOCTOR"
+          >
+            Cluster Doctor
+          </button>
+        </div>
+      </div>
+
+      <template v-if="clustersSubTab === CLUSTERS_SUB_TAB.CLUSTERS && canReadClusters">
+        <FilterToolbar v-model:search="search" search-placeholder="Search clusters..." />
+        <ClustersInventoryTable
+          :rows="filteredClusters"
+          :host-names-by-id="hostNamesById"
+          :loading="initialLoading"
+          :error="errorMessage"
+          :testing-cluster-id="testingClusterId"
+          :is-admin="auth.isAdmin"
+          :is-operator-or-higher="auth.isOperatorOrHigher"
+          @retry="loadInventory"
+          @create="openCreateClusterModal"
+          @test="void handleTestCluster($event)"
+          @edit="openEditClusterModal($event)"
+          @delete="void handleDeleteCluster($event)"
+        />
+      </template>
+
+      <PgHaTab
+        v-else-if="clustersSubTab === CLUSTERS_SUB_TAB.PG_HA && canReadPgHa"
+        :clusters="pgHaClusters"
+        :hosts="hosts"
+        :loading="pgHaLoading"
+        :error="pgHaError"
+        :busy-id="pgHaBusyId"
         :is-admin="auth.isAdmin"
         :is-operator-or-higher="auth.isOperatorOrHigher"
-        @retry="loadInventory"
-        @create="openCreateClusterModal"
-        @test="void handleTestCluster($event)"
-        @edit="openEditClusterModal($event)"
-        @delete="void handleDeleteCluster($event)"
+        @retry="loadPgHaClusters"
+        @create="openCreatePgHaModal"
+        @edit="openEditPgHaModal"
+        @inspect="handleInspectPgHa"
+        @promote="promoteTargetCluster = $event"
+        @delete="handleDeletePgHa"
+      />
+
+      <ClusterDoctorTab
+        v-else-if="clustersSubTab === CLUSTERS_SUB_TAB.DOCTOR && canReadDoctor"
+        ref="doctorTabRef"
+        :hosts="hosts"
+        :clusters="clusters"
+        :is-admin="auth.isAdmin"
+        :is-operator-or-higher="auth.isOperatorOrHigher"
+        :workspace-id="auth.workspaceId"
+        @open-rescue="openRescueWorkbench"
+        @remediate="openRemediateModal($event.host, $event.target)"
       />
     </template>
 
-    <HostFileManagerPanel
-      v-else-if="activeTab === HOSTS_TAB.FILES && canReadFiles"
-      ref="filesTabRef"
-      :hosts="hosts"
-      :is-admin="auth.isAdmin"
-      :initial-node-id="filesTargetNodeId"
-      :workspace-id="auth.workspaceId"
-    />
-
-    <HostSysOpsPanel
-      v-else-if="activeTab === HOSTS_TAB.SYSOPS && canReadSysOps"
-      ref="sysopsTabRef"
-      :hosts="hosts"
-      :is-admin="auth.isAdmin"
-      :initial-node-id="sysopsTargetNodeId"
-      :workspace-id="auth.workspaceId"
-    />
-
+    <!-- 3. SECURITY, CERTIFICATES & DRIFT VIEW -->
     <ConfigDriftTab
       v-else-if="activeTab === HOSTS_TAB.DRIFT && canReadHosts"
       ref="driftTabRef"
@@ -914,35 +1127,6 @@ onUnmounted(() => {
       :is-operator-or-higher="auth.isOperatorOrHigher"
       :require-four-eyes="requireFourEyes"
       :workspace-id="auth.workspaceId"
-    />
-
-    <PgHaTab
-      v-else-if="activeTab === HOSTS_TAB.PG_HA && canReadPgHa"
-      :clusters="pgHaClusters"
-      :hosts="hosts"
-      :loading="pgHaLoading"
-      :error="pgHaError"
-      :busy-id="pgHaBusyId"
-      :is-admin="auth.isAdmin"
-      :is-operator-or-higher="auth.isOperatorOrHigher"
-      @retry="loadPgHaClusters"
-      @create="openCreatePgHaModal"
-      @edit="openEditPgHaModal"
-      @inspect="handleInspectPgHa"
-      @promote="promoteTargetCluster = $event"
-      @delete="handleDeletePgHa"
-    />
-
-    <ClusterDoctorTab
-      v-else-if="activeTab === HOSTS_TAB.DOCTOR && canReadDoctor"
-      ref="doctorTabRef"
-      :hosts="hosts"
-      :clusters="clusters"
-      :is-admin="auth.isAdmin"
-      :is-operator-or-higher="auth.isOperatorOrHigher"
-      :workspace-id="auth.workspaceId"
-      @open-rescue="openRescueWorkbench"
-      @remediate="openRemediateModal($event.host, $event.target)"
     />
 
     <EnrollAgentModal
@@ -955,22 +1139,21 @@ onUnmounted(() => {
     <ClusterModal :open="clusterModalOpen" :hosts="hosts" :cluster="editingCluster" :require-four-eyes="requireFourEyes" @close="clusterModalOpen = false; editingCluster = null" @saved="loadInventory" />
     <PgHaClusterModal :open="pgHaModalOpen" :editing="editingPgHaCluster" :hosts="hosts" :workspace-id="auth.workspaceId" @close="pgHaModalOpen = false; editingPgHaCluster = null" @saved="handlePgHaSaved" />
     <PromotePgStandbyModal :open="Boolean(promoteTargetCluster)" :cluster="promoteTargetCluster" :hosts="hosts" @close="promoteTargetCluster = null" @promoted="handlePgHaPromoted" />
-    <HostDetailDrawer
-      :open="Boolean(detailHost)"
-      :host="detailHost"
+    <NodeCockpitDrawer
+      ref="cockpitDrawerRef"
+      :open="Boolean(cockpitHost)"
+      :host="cockpitHost"
+      :initial-tab="cockpitTab"
       :is-admin="auth.isAdmin"
       :is-operator-or-higher="auth.isOperatorOrHigher"
       :require-four-eyes="requireFourEyes"
-      @close="detailHost = null"
+      :workspace-id="auth.workspaceId"
+      @close="cockpitHost = null"
+      @tab-change="cockpitTab = $event"
       @open-pty="handleOpenPty"
-      @open-rescue="openRescueWorkbench"
-      @open-telemetry="telemetryHost = $event"
-      @open-systemd="systemdHost = $event"
-      @open-files="openHostFiles"
-      @open-sysops="openHostSysOps"
-      @shell-updated="handleShellUpdated"
-      @drain="handleDrainHost"
-      @rotate-token="rotateTokenHost = $event; detailHost = null"
+      @toggle-drain="handleDrainHost"
+      @rotate-token="rotateTokenHost = $event; cockpitHost = null"
+      @remediate="cockpitHost && openRemediateModal(cockpitHost, $event)"
     />
     <HostDeepTelemetryModal :open="Boolean(telemetryHost)" :host="telemetryHost" @close="telemetryHost = null" />
     <HostSystemdDrawer :open="Boolean(systemdHost)" :host="systemdHost" :is-admin="auth.isAdmin" :is-operator-or-higher="auth.isOperatorOrHigher" @close="systemdHost = null" @remediate="systemdHost && openRemediateModal(systemdHost, $event)" />
@@ -987,13 +1170,15 @@ onUnmounted(() => {
       @close="rescueHost = null; remediateTarget = null; remediateHost = null"
       @remediate="openRemediateModal(rescueHost!, $event)"
     />
-    <K8sRemediateModal :open="Boolean(remediateTarget)" :host="activeRemediateHost" :target="remediateTarget" :require-four-eyes="requireFourEyes" @close="remediateTarget = null; remediateHost = null" @completed="loadInventory" @re-inspect="rescueDrawerRef?.inspectHealth()" />
+    <K8sRemediateModal :open="Boolean(remediateTarget)" :host="activeRemediateHost" :target="remediateTarget" :require-four-eyes="requireFourEyes" @close="remediateTarget = null; remediateHost = null" @completed="loadInventory" @re-inspect="cockpitDrawerRef?.reInspectRescue(); rescueDrawerRef?.inspectHealth()" />
     <RotateHostTokenModal :open="Boolean(rotateTokenHost)" :host="rotateTokenHost" :require-four-eyes="requireFourEyes" @close="rotateTokenHost = null" @rotated="loadInventory" />
   </div>
 </template>
 
 <style scoped>
 .notice-banner { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px; border-radius: var(--rounded-md); background-color: var(--color-status-online-bg); border: 1px solid var(--border-whisper); font-size: var(--text-caption); }
+.legacy-deep-link-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; padding: 8px 12px; border-radius: var(--rounded-md); background-color: var(--surface-1); border: 1px solid var(--color-border-subtle); font-size: var(--text-caption); color: var(--text-secondary); }
+.clusters-subbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .err-copy { flex: 1; }
 .hosts-faceted-layout { display: grid; grid-template-columns: 224px minmax(0, 1fr); gap: 16px; align-items: start; min-width: 0; }
 .hosts-faceted-main { min-width: 0; }

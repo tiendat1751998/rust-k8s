@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
-import { useRoute } from 'vue-router';
+import { useRoute, useRouter } from 'vue-router';
 import { listAlertRules } from '@/api/alerts';
 import { listBackupPolicies } from '@/api/backups';
 import { CAPABILITY } from '@/api/iam';
@@ -25,15 +25,18 @@ import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
 import PageHeader from '@/components/common/PageHeader.vue';
 import TimeRangeBar from '@/components/common/TimeRangeBar.vue';
-import CompactSummaryStrip, {
-  type SummaryStripItem,
-} from '@/components/common/CompactSummaryStrip.vue';
+import KpiTelemetryRibbon, {
+  type KpiRibbonItem,
+} from '@/components/common/KpiTelemetryRibbon.vue';
 import FilterToolbar from '@/components/common/FilterToolbar.vue';
 import OperationalTable, { type TableColumn } from '@/components/common/OperationalTable.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import CopyButton from '@/components/common/CopyButton.vue';
 import MetricBar from '@/components/common/MetricBar.vue';
+import DiscoveredInfraBanner, {
+  type OpenCockpitRequest,
+} from '@/components/hosts/DiscoveredInfraBanner.vue';
 import OnboardingChecklistCard from '@/components/overview/OnboardingChecklistCard.vue';
 import SaturationTrendsCanvas from '@/components/overview/SaturationTrendsCanvas.vue';
 import FleetHostMapCard from '@/components/overview/FleetHostMapCard.vue';
@@ -98,6 +101,7 @@ interface SeriesBundle {
 }
 
 const route = useRoute();
+const router = useRouter();
 const app = useAppStore();
 const auth = useAuthStore();
 
@@ -401,7 +405,7 @@ const runningWorkloadsCount = computed(() =>
   workloads.value.filter((w) => WORKLOAD_RUNNING_STATES.has(w.status.toLowerCase())).length,
 );
 
-const summaryItems = computed<SummaryStripItem[]>(() => {
+const summaryItems = computed<KpiRibbonItem[]>(() => {
   const total = overview.value?.total_nodes ?? 0;
   const online = overview.value?.online_nodes ?? 0;
   const degraded = overview.value?.degraded_nodes ?? 0;
@@ -417,8 +421,6 @@ const summaryItems = computed<SummaryStripItem[]>(() => {
       accent: 'emerald',
       icon: 'server',
       to: '/hosts',
-      ratio: total > 0 ? computeRatioPct(online, total) : null,
-      ratioTone: 'emerald',
       subtitle: degraded > 0 || offline > 0 ? `${degraded} degraded · ${offline} offline` : undefined,
     },
     {
@@ -429,11 +431,6 @@ const summaryItems = computed<SummaryStripItem[]>(() => {
       accent: 'sky',
       icon: 'layers',
       to: '/workloads',
-      ratio:
-        workloads.value.length > 0
-          ? computeRatioPct(runningWorkloadsCount.value, workloads.value.length)
-          : null,
-      ratioTone: 'emerald',
     },
     {
       key: 'cpu',
@@ -442,7 +439,6 @@ const summaryItems = computed<SummaryStripItem[]>(() => {
       tone: cpu !== null && cpu >= 80 ? 'danger' : 'neutral',
       accent: cpu !== null && cpu >= 80 ? 'rose' : 'sky',
       icon: 'cpu',
-      ratio: cpu,
       sparkline: cpuSparkline.value,
     },
     {
@@ -452,7 +448,6 @@ const summaryItems = computed<SummaryStripItem[]>(() => {
       tone: mem !== null && mem >= 80 ? 'danger' : 'neutral',
       accent: mem !== null && mem >= 80 ? 'rose' : 'teal',
       icon: 'hard-drive',
-      ratio: mem,
       sparkline: memSparkline.value,
       subtitle: overview.value?.total_mem_total_bytes
         ? formatMemoryPair(overview.value.total_mem_used_bytes, overview.value.total_mem_total_bytes)
@@ -470,6 +465,13 @@ const summaryItems = computed<SummaryStripItem[]>(() => {
     },
   ];
 });
+
+function handleOpenDiscoveryCockpit(req: OpenCockpitRequest): void {
+  void router.push({
+    path: '/hosts',
+    query: { node: req.nodeId, cockpit: req.tab },
+  });
+}
 
 const columns: TableColumn[] = [
   { key: 'hostname', label: 'Node', sortable: true },
@@ -530,7 +532,14 @@ watch(
       <button type="button" class="btn btn-secondary btn-xs" @click="refreshNow">Retry Sync</button>
     </div>
 
-    <CompactSummaryStrip :items="summaryItems" />
+    <KpiTelemetryRibbon :items="summaryItems" aria-label="Fleet telemetry summary" />
+
+    <DiscoveredInfraBanner
+      v-if="auth.can(CAPABILITY.HOSTS_READ)"
+      compact
+      @open-cockpit="handleOpenDiscoveryCockpit"
+      @onboarded="refreshNow"
+    />
 
     <OnboardingChecklistCard
       v-if="auth.isOperatorOrHigher && auth.canAny([CAPABILITY.HOSTS_WRITE, CAPABILITY.ALERTS_WRITE, CAPABILITY.BACKUPS_WRITE])"

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, useId, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import { APPROVAL_UUID_REGEX } from '@/api/approvals';
+import { APPROVAL_UUID_REGEX, NODE_LEASE_CAPABILITY } from '@/api/approvals';
 import {
   ACTION_HOST_FILE_MUTATE,
   DEFAULT_HOST_FILES_PATH,
@@ -31,6 +31,7 @@ import type { HostSummaryDto } from '@/api/hosts';
 import { CAPABILITY, RESOURCE_KIND } from '@/api/iam';
 import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
+import AgentLeaseQuickBar from '@/components/common/AgentLeaseQuickBar.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import EmptyState from '@/components/common/EmptyState.vue';
 import HostDiskUsageModal from '@/components/hosts/HostDiskUsageModal.vue';
@@ -707,13 +708,13 @@ defineExpose({ refreshDir });
         </div>
       </div>
 
-      <div v-if="selectedHost && selectedHost.file_manager_enabled === false" class="fm-warn-banner" role="status">
-        <BaseIcon name="alert-triangle" :size="15" />
-        <span>
-          <code>AGENT_ENABLE_FILE_MANAGER=true</code> and <code>AGENT_ALLOWED_FILE_ROOTS</code> are not active on
-          <strong class="font-mono">{{ selectedHost.hostname }}</strong>. Directory queries may return 403 Forbidden until enabled on the agent.
-        </span>
-      </div>
+      <AgentLeaseQuickBar
+        v-if="selectedHost && selectedHost.file_manager_enabled === false"
+        :node-id="selectedHost.id"
+        :hostname="selectedHost.hostname"
+        :required-capabilities="[NODE_LEASE_CAPABILITY.HOST_FILES_MUTATE]"
+        compact
+      />
 
       <div v-if="actionNotice" class="notice-banner" role="status">
         <span>{{ actionNotice }}</span>

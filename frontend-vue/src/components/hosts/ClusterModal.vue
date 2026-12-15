@@ -6,6 +6,7 @@ import {
   createCluster,
   DEFAULT_IN_CLUSTER_ENDPOINT,
   discoverHostK8sCluster,
+  extractKubeconfigServer,
   updateCluster,
   type ClusterAuthMode,
   type ClusterConnectionMode,
@@ -19,6 +20,10 @@ import {
 import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
+import EntityTargetSelect, {
+  ENTITY_TARGET_KIND,
+  type EntityTargetItem,
+} from '@/components/common/EntityTargetSelect.vue';
 import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
 import { isAbortError, runtimeLabel } from '@/utils/format';
 import { MODAL_SELECT_UI } from '@/utils/selectUi';
@@ -34,6 +39,7 @@ const CLUSTER_CONN_ENUM = {
 } as const;
 
 const CLUSTER_AUTH_ENUM = {
+  HOST_LOCAL_KUBECONFIG: 'host_local_kubeconfig',
   KUBECONFIG: 'kubeconfig',
   EKS_STS: 'eks_sts',
   IN_CLUSTER_SA: 'in_cluster_sa',
@@ -118,13 +124,22 @@ const k8sHosts = computed(() =>
   sortedHosts.value.filter((h) => h.runtime_kind === CLUSTER_KIND_ENUM.KUBERNETES),
 );
 
+const relayTargetItems = computed<EntityTargetItem[]>(() =>
+  sortedHosts.value.map((host) => ({
+    id: host.id,
+    name: host.hostname,
+    meta: `${runtimeLabel(host.runtime_kind)} · ${host.tunnel_connected ? 'Online' : 'Offline'}${host.discovered_capabilities?.k8s_control_plane ? ' · K8s Master' : ''}`,
+  })),
+);
+
 const showCaCertInput = computed(
   () =>
     kind.value === CLUSTER_KIND_ENUM.KUBERNETES &&
-    (authMode.value === CLUSTER_AUTH_ENUM.EKS_STS ||
-      authMode.value === CLUSTER_AUTH_ENUM.IN_CLUSTER_SA ||
-      Boolean(caCertPem.value.trim()) ||
-      Boolean(bearerToken.value.trim())),
+    (Boolean(caCertPem.value.trim()) ||
+      (authMode.value !== CLUSTER_AUTH_ENUM.HOST_LOCAL_KUBECONFIG &&
+        (authMode.value === CLUSTER_AUTH_ENUM.EKS_STS ||
+          authMode.value === CLUSTER_AUTH_ENUM.IN_CLUSTER_SA ||
+          Boolean(bearerToken.value.trim())))),
 );
 
 const needsMutationGate = computed(
@@ -165,6 +180,13 @@ const validationError = computed(() => {
 
 const approvalHelper = computed(() => {
   if (!needsMutationGate.value || !name.value.trim()) return null;
+  const newKcServer =
+    authMode.value === CLUSTER_AUTH_ENUM.KUBECONFIG
+      ? extractKubeconfigServer(kubeconfig.value)
+      : null;
+  const effectiveApiEndpoint =
+    apiEndpoint.value.trim() ||
+    (isEditMode.value && !newKcServer ? props.cluster?.api_endpoint ?? null : null);
   return buildClusterMutateApprovalHelper({
     mode: isEditMode.value ? 'update' : 'create',
     cluster_id: props.cluster?.id,
@@ -174,7 +196,7 @@ const approvalHelper = computed(() => {
     connection_mode: connectionMode.value,
     relay_node_id: connectionMode.value === 'agent_tunnel' ? relayNodeId.value || null : null,
     auth_mode: authMode.value,
-    api_endpoint: apiEndpoint.value.trim() || null,
+    api_endpoint: effectiveApiEndpoint,
   });
 });
 
@@ -184,6 +206,12 @@ const approvalPayload = computed<Record<string, unknown> | null>(() => {
 });
 
 function pickDefaultRelayId(): string {
+  const k8sMaster = sortedHosts.value.find(
+    (h) => h.tunnel_connected && h.discovered_capabilities?.k8s_control_plane,
+  );
+  if (k8sMaster) return k8sMaster.id;
+  const k8sOnline = k8sHosts.value.find((h) => h.tunnel_connected);
+  if (k8sOnline) return k8sOnline.id;
   const firstOnline = sortedHosts.value.find((h) => h.tunnel_connected);
   return firstOnline?.id ?? sortedHosts.value[0]?.id ?? '';
 }
@@ -208,9 +236,16 @@ function resetForm(): void {
   } else {
     name.value = '';
     kind.value = CLUSTER_KIND_ENUM.KUBERNETES;
-    connectionMode.value = CLUSTER_CONN_ENUM.DIRECT;
-    relayNodeId.value = '';
-    authMode.value = CLUSTER_AUTH_ENUM.KUBECONFIG;
+    const defaultRelay = pickDefaultRelayId();
+    if (defaultRelay) {
+      connectionMode.value = CLUSTER_CONN_ENUM.AGENT_TUNNEL;
+      relayNodeId.value = defaultRelay;
+      authMode.value = CLUSTER_AUTH_ENUM.HOST_LOCAL_KUBECONFIG;
+    } else {
+      connectionMode.value = CLUSTER_CONN_ENUM.DIRECT;
+      relayNodeId.value = '';
+      authMode.value = CLUSTER_AUTH_ENUM.KUBECONFIG;
+    }
     apiEndpoint.value = '';
     eksClusterName.value = '';
     awsRegion.value = '';
@@ -266,12 +301,15 @@ async function handleAutoDiscover(): Promise<void> {
 }
 
 function selectConnectionMode(mode: ClusterConnectionMode): void {
-  if (submitting.value || kind.value !== 'kubernetes') return;
+  if (submitting.value || kind.value !== CLUSTER_KIND_ENUM.KUBERNETES) return;
   connectionMode.value = mode;
-  if (mode === 'direct') {
+  if (mode === CLUSTER_CONN_ENUM.DIRECT) {
     relayNodeId.value = '';
-    if (authMode.value === 'in_cluster_sa') {
-      authMode.value = 'kubeconfig';
+    if (
+      authMode.value === CLUSTER_AUTH_ENUM.IN_CLUSTER_SA ||
+      authMode.value === CLUSTER_AUTH_ENUM.HOST_LOCAL_KUBECONFIG
+    ) {
+      authMode.value = CLUSTER_AUTH_ENUM.KUBECONFIG;
     }
   } else if (!relayNodeId.value) {
     relayNodeId.value = pickDefaultRelayId();
@@ -280,9 +318,17 @@ function selectConnectionMode(mode: ClusterConnectionMode): void {
 
 function selectAuthMode(mode: ClusterAuthMode): void {
   if (submitting.value) return;
-  if (mode === 'in_cluster_sa' && connectionMode.value !== 'agent_tunnel') return;
+  if (mode === CLUSTER_AUTH_ENUM.HOST_LOCAL_KUBECONFIG) {
+    connectionMode.value = CLUSTER_CONN_ENUM.AGENT_TUNNEL;
+    if (!relayNodeId.value) relayNodeId.value = pickDefaultRelayId();
+  } else if (
+    mode === CLUSTER_AUTH_ENUM.IN_CLUSTER_SA &&
+    connectionMode.value !== CLUSTER_CONN_ENUM.AGENT_TUNNEL
+  ) {
+    return;
+  }
   authMode.value = mode;
-  if (mode === 'in_cluster_sa' && !apiEndpoint.value.trim()) {
+  if (mode === CLUSTER_AUTH_ENUM.IN_CLUSTER_SA && !apiEndpoint.value.trim()) {
     apiEndpoint.value = DEFAULT_IN_CLUSTER_ENDPOINT;
   }
 }
@@ -405,21 +451,19 @@ async function submitCluster(): Promise<void> {
         auth_mode: authMode.value,
         ...(cleanEp ? { api_endpoint: cleanEp } : {}),
       };
+      if (clearCredentials.value) payload.clear_credentials = true;
       if (authMode.value === CLUSTER_AUTH_ENUM.KUBECONFIG) {
         if (kubeconfig.value.trim()) payload.kubeconfig = kubeconfig.value.trim();
         if (bearerToken.value.trim()) payload.bearer_token = bearerToken.value.trim();
         if (caCertPem.value.trim()) payload.ca_cert_pem = caCertPem.value.trim();
-        if (clearCredentials.value) payload.clear_credentials = true;
       } else if (authMode.value === CLUSTER_AUTH_ENUM.EKS_STS) {
         payload.eks_cluster_name = eksClusterName.value.trim();
         payload.aws_region = awsRegion.value.trim();
         if (eksAssumeRoleArn.value.trim()) payload.eks_assume_role_arn = eksAssumeRoleArn.value.trim();
         if (eksExternalId.value.trim()) payload.eks_external_id = eksExternalId.value.trim();
         if (caCertPem.value.trim()) payload.ca_cert_pem = caCertPem.value.trim();
-        if (clearCredentials.value) payload.clear_credentials = true;
       } else if (authMode.value === CLUSTER_AUTH_ENUM.IN_CLUSTER_SA) {
         if (caCertPem.value.trim()) payload.ca_cert_pem = caCertPem.value.trim();
-        if (clearCredentials.value) payload.clear_credentials = true;
       }
       await updateCluster(props.cluster.id, payload, stepUpToken, cleanApproval);
     } else {
@@ -604,25 +648,15 @@ async function submitCluster(): Promise<void> {
             </div>
 
             <div v-if="connectionMode === 'agent_tunnel'" class="field-group">
-              <span class="field-label">Relay Agent Node</span>
-              <USelectMenu
+              <label :for="relayIdAttr" class="field-label">Master / Relay Agent Node</label>
+              <EntityTargetSelect
                 :id="relayIdAttr"
                 v-model="relayNodeId"
-                :items="sortedHosts.map((host) => ({
-                  value: host.id,
-                  label: `${host.hostname} · ${runtimeLabel(host.runtime_kind)} (${host.tunnel_connected ? 'Online' : 'Offline'})`,
-                }))"
-                value-key="value"
-                label-key="label"
-                :search-input="sortedHosts.length > 5"
-                size="sm"
-                color="neutral"
-                variant="outline"
-                placeholder="Select enrolled agent host..."
-                data-testid="cluster-relay-select"
-                aria-label="Relay Agent Node"
+                :entity-kind="ENTITY_TARGET_KIND.NODE"
+                :items="relayTargetItems"
+                placeholder="Select enrolled K8s master / relay node..."
+                test-id="cluster-relay-select"
                 :disabled="submitting"
-                :ui="modalSelectUi"
               />
               <p v-if="sortedHosts.length === 0" class="helper-copy">
                 Enroll an edge host before using Agent Tunnel Relay.
@@ -632,6 +666,18 @@ async function submitCluster(): Promise<void> {
             <div class="field-group">
               <span class="field-label">Authentication Mode</span>
               <div class="segmented-control mode-seg" role="group" aria-label="Cluster Auth Mode">
+                <button
+                  v-if="connectionMode === 'agent_tunnel'"
+                  type="button"
+                  class="segmented-btn"
+                  :class="{ 'is-active': authMode === 'host_local_kubeconfig' }"
+                  data-testid="cluster-auth-host_local_kubeconfig"
+                  :aria-pressed="authMode === 'host_local_kubeconfig'"
+                  :disabled="submitting"
+                  @click="selectAuthMode('host_local_kubeconfig')"
+                >
+                  Zero-SSH Master Relay (Recommended)
+                </button>
                 <button
                   type="button"
                   class="segmented-btn"
@@ -668,11 +714,28 @@ async function submitCluster(): Promise<void> {
                 </button>
               </div>
             </div>
+
+            <div
+              v-if="authMode === 'host_local_kubeconfig'"
+              class="discover-bar"
+              role="status"
+              data-testid="cluster-host-local-notice"
+            >
+              <div class="discover-title-row">
+                <BaseIcon name="shield-check" :size="14" />
+                <span class="field-label">Zero-SSH Local Master Relay Active</span>
+              </div>
+              <p class="helper-copy">
+                The managed master agent proxies Kubernetes API calls locally using its host kubeconfig over the signed tunnel — no manual <code>admin.conf</code> upload or client private key transfer required.
+              </p>
+            </div>
           </template>
 
           <div class="field-group">
             <div class="label-with-helper">
-              <label :for="endpointId" class="field-label">API Endpoint</label>
+              <label :for="endpointId" class="field-label">
+                {{ authMode === 'host_local_kubeconfig' ? 'API Endpoint (Optional Override)' : 'API Endpoint' }}
+              </label>
               <button
                 v-if="kind === 'kubernetes' && connectionMode === 'agent_tunnel' && authMode === 'in_cluster_sa'"
                 type="button"
@@ -690,7 +753,13 @@ async function submitCluster(): Promise<void> {
               data-testid="cluster-endpoint-input"
               type="url"
               class="input font-mono"
-              :placeholder="authMode === 'in_cluster_sa' ? DEFAULT_IN_CLUSTER_ENDPOINT : 'https://10.0.0.10:6443'"
+              :placeholder="
+                authMode === 'host_local_kubeconfig'
+                  ? 'Auto-resolved from master host kubeconfig'
+                  : authMode === 'in_cluster_sa'
+                    ? DEFAULT_IN_CLUSTER_ENDPOINT
+                    : 'https://<cluster-api-host>:6443'
+              "
               :disabled="submitting"
             />
           </div>

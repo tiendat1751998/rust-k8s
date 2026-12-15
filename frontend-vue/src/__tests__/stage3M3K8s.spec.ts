@@ -630,17 +630,19 @@ describe('Stage 3 M3-C K8s Multi-Doc Diff/SSA, Helm v3, Topology DAG, RBAC & Tun
     const shell = mount(AppShell, { global: { plugins: [router] }, attachTo: document.body });
     await flushPromises();
 
-    // Compatibility: 4 wl-section-* buttons & 3 [role="tab"] tabs on Workloads
+    // UI v6 flattened 1-bar runtime switcher (4 runtime tabs) + Helm v3 under Registries & Helm
     const view = shell.findComponent(WorkloadsView);
-    expect(view.findAll('[data-testid^="wl-section-"]').map((b) => b.text())).toEqual([
-      'Workloads',
-      'Compose Stacks',
-      'Volumes & Networks',
-      'Images & Registries',
+    expect(view.findAll('[data-testid^="wl-runtime-"]').map((b) => b.text().replace(/\d+$/, '').trim())).toEqual([
+      'Kubernetes',
+      'Docker & Compose',
+      'Swarm',
+      'Registries & Helm',
     ]);
-    expect(view.findAll('[role="tab"]')).toHaveLength(3);
+    expect(view.findAll('[role="tab"]')).toHaveLength(4);
 
-    // Switch to Helm Releases sub-view
+    // Switch to Registries & Helm -> Helm Releases sub-view
+    await view.find('[data-testid="wl-runtime-registries"]').trigger('click');
+    await flushPromises();
     await view.find('[data-testid="k8s-subview-helm"]').trigger('click');
     await flushPromises();
     expect(view.text()).toContain('demo-app');

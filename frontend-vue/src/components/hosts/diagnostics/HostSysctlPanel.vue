@@ -2,6 +2,7 @@
 import { computed, onUnmounted, ref, watch } from 'vue';
 import {
   ACTION_HOST_SYSCTL_WRITE,
+  NODE_LEASE_CAPABILITY,
   buildHostSysctlApplyApprovalPayload,
   validateOptionalApprovalUuid,
 } from '@/api/approvals';
@@ -16,6 +17,7 @@ import {
 } from '@/api/hostDiagnostics';
 import type { HostSummaryDto } from '@/api/hosts';
 import { CAPABILITY, RESOURCE_KIND } from '@/api/iam';
+import AgentLeaseQuickBar from '@/components/common/AgentLeaseQuickBar.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
 import { useAppStore } from '@/stores/appStore';
@@ -312,15 +314,15 @@ defineExpose({ refresh });
     <template v-else>
       <div
         v-if="response && !agentAllowsWrite"
-        class="tone-banner-warning"
-        role="status"
+        class="sysctl-lease-gate"
         data-testid="sysctl-readonly-agent-banner"
       >
-        <BaseIcon name="shield" :size="15" />
-        <span>
-          Host agent is running fail-closed (<span class="font-mono">AGENT_ALLOW_SYSCTL_WRITE=false</span>).
-          Parameters are strictly read-only until opted in on the agent.
-        </span>
+        <AgentLeaseQuickBar
+          :node-id="host.id"
+          :hostname="host.hostname"
+          :required-capabilities="[NODE_LEASE_CAPABILITY.SYSCTL_WRITE]"
+          compact
+        />
       </div>
 
       <div v-if="applySuccess" class="tone-banner-success" role="status" data-testid="sysctl-apply-success">

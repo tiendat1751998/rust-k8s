@@ -277,19 +277,21 @@ describe('Stage 3 M2-C Docker Stacks, Volumes, Networks, Images & Registries UI'
     const wrapper = mount(WorkloadsView, { global: { plugins: [router] }, attachTo: document.body });
     await flushPromises();
 
-    // Preserves 3 [role="tab"] elements on Workloads section
-    expect(wrapper.findAll('[role="tab"]')).toHaveLength(3);
+    // UI v6 flattened 1-bar runtime switcher (4 runtime tabs) & <=1 primary CTA
+    expect(wrapper.findAll('[role="tab"]')).toHaveLength(4);
     expect(wrapper.findAll('.btn-primary').length).toBeLessThanOrEqual(1);
 
-    const sectionBtns = wrapper.findAll('[data-testid^="wl-section-"]');
-    expect(sectionBtns.map((b) => b.text())).toEqual([
-      'Workloads',
-      'Compose Stacks',
-      'Volumes & Networks',
-      'Images & Registries',
+    const runtimeBtns = wrapper.findAll('[data-testid^="wl-runtime-"]');
+    expect(runtimeBtns.map((b) => b.text().replace(/\d+$/, '').trim())).toEqual([
+      'Kubernetes',
+      'Docker & Compose',
+      'Swarm',
+      'Registries & Helm',
     ]);
 
-    // Switch to Compose Stacks
+    // Switch to Docker & Compose -> Compose Stacks
+    await wrapper.find('[data-testid="wl-runtime-docker"]').trigger('click');
+    await flushPromises();
     await wrapper.find('[data-testid="wl-section-stacks"]').trigger('click');
     await flushPromises();
     expect(wrapper.text()).toContain('alpha-stack');
@@ -302,13 +304,17 @@ describe('Stage 3 M2-C Docker Stacks, Volumes, Networks, Images & Registries UI'
     expect(wrapper.text()).toContain('Networks');
     expect(wrapper.findAll('.btn-primary').length).toBeLessThanOrEqual(1);
 
-    // Switch to Images & Registries
+    // Switch to Registries & Helm -> Images & Registries
+    await wrapper.find('[data-testid="wl-runtime-registries"]').trigger('click');
+    await flushPromises();
     await wrapper.find('[data-testid="wl-section-images"]').trigger('click');
     await flushPromises();
     expect(wrapper.text()).toContain('alpha-reg');
     expect(wrapper.findAll('.btn-primary').length).toBeLessThanOrEqual(1);
 
     // Workspace switch while Compose Stacks fetch is pending clears WS_A data immediately
+    await wrapper.find('[data-testid="wl-runtime-docker"]').trigger('click');
+    await flushPromises();
     await wrapper.find('[data-testid="wl-section-stacks"]').trigger('click');
     await flushPromises();
     expect(wrapper.text()).toContain('alpha-stack');
@@ -1026,7 +1032,9 @@ describe('Stage 3 M2-C Docker Stacks, Volumes, Networks, Images & Registries UI'
     expect(pruneImgBody).toEqual({ node_id: NODE_1, dangling_only: true });
     expect(stepUpActions).toEqual(['image.remove', 'image.prune']);
 
-    // 3. Create Volume & Create Network via Volumes & Networks section
+    // 3. Create Volume & Create Network via Docker & Compose -> Volumes & Networks
+    await shell.find('[data-testid="wl-runtime-docker"]').trigger('click');
+    await flushPromises();
     await shell.find('[data-testid="wl-section-resources"]').trigger('click');
     await flushPromises();
     await shell.find('[data-testid="open-resource-create-btn"]').trigger('click');

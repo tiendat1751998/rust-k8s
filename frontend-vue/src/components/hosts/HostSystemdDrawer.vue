@@ -122,7 +122,7 @@ function canMutateUnit(u: SystemdUnitSummaryDto): boolean {
 function mutationDisabledReason(u: SystemdUnitSummaryDto): string | undefined {
   if (u.denied) return 'Permanently protected system unit (denylisted)';
   if (!props.isAdmin) return 'Admin role required for systemd mutations';
-  if (!u.mutation_allowed) return 'Unit is not included in AGENT_ALLOWED_SYSTEMD_UNITS';
+  if (!u.mutation_allowed) return 'Requires a signed systemd_mutate capability lease on this node';
   return undefined;
 }
 

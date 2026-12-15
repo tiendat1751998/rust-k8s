@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue';
+import { NODE_LEASE_CAPABILITY } from '@/api/approvals';
 import {
   DEFAULT_SYSTEMD_UNITS,
   JOURNAL_LINE_PRESETS,
@@ -28,7 +29,10 @@ import {
   type RescueModalTarget,
 } from '@/api/k8sRescue';
 import type { HostSummaryDto } from '@/api/hosts';
+import { CAPABILITY, RESOURCE_KIND } from '@/api/iam';
 import { useSseStream } from '@/composables/useSseStream';
+import { useAuthStore } from '@/stores/authStore';
+import AgentLeaseQuickBar from '@/components/common/AgentLeaseQuickBar.vue';
 import SlideOverDrawer from '@/components/common/SlideOverDrawer.vue';
 import EmptyState from '@/components/common/EmptyState.vue';
 import MetricBar from '@/components/common/MetricBar.vue';
@@ -141,7 +145,7 @@ const CRITICAL_BUTTON_CARDS: readonly RemediationCardSpec[] = [
     icon: 'lucide:shield-alert',
     title: 'Renew Kubeadm Certs (All)',
     subtitle: 'Mandatory peer approval · mutates node PKI',
-    description: 'Renew all kubeadm control-plane certificates in AGENT_K8S_PKI_DIR.',
+    description: 'Renew all kubeadm control-plane certificates in the node Kubernetes PKI directory.',
     action: { kind: K8S_REMEDIATION_KIND.RENEW_KUBEADM_CERTS, dry_run: false },
     critical: true,
   },
@@ -157,16 +161,19 @@ const props = withDefaults(
     initialTab?: RescueEvidenceTab;
     initialJournalUnit?: string;
     autoCheckSystemd?: boolean;
+    embedded?: boolean;
   }>(),
   {
     requireFourEyes: false,
     initialTab: 'pods',
     initialJournalUnit: DEFAULT_SYSTEMD_UNITS[0],
     autoCheckSystemd: false,
+    embedded: false,
   },
 );
 
 const emit = defineEmits<{ close: []; remediate: [target: RescueModalTarget] }>();
+const auth = useAuthStore();
 
 const snapshot = ref<K8sNodeHealthSnapshot | null>(null);
 const inspecting = ref(false);
@@ -183,6 +190,7 @@ const systemdCheckingUnit = ref<string | null>(null);
 const systemdStatusResult = ref<HostSystemdOpResponse | null>(null);
 const systemdStatusError = ref<string | null>(null);
 const pruneIncludeImages = ref(false);
+const allowEtcdCleanRebootstrap = ref(false);
 const stopTargetUnit = ref<string>(K8S_RESCUE_SYSTEMD_STOP_UNITS[0]);
 
 let inspectController: AbortController | null = null;
@@ -214,6 +222,18 @@ function abortInFlight(): void {
 }
 
 const tunnelConnected = computed(() => Boolean(props.host?.tunnel_connected));
+const nodeScope = computed(() =>
+  props.host
+    ? {
+        resourceKind: RESOURCE_KIND.NODE,
+        resourceId: props.host.id,
+        clusterId: props.host.cluster_id ?? null,
+      }
+    : undefined,
+);
+const canReadSysops = computed(
+  () => Boolean(props.host) && auth.can(CAPABILITY.SYSOPS_READ, nodeScope.value),
+);
 
 const trackedServices = computed(() =>
   DEFAULT_SYSTEMD_UNITS.map((unitName) => {
@@ -253,6 +273,7 @@ const FINDING_CODE_LABELS: Record<string, string> = {
   [K8S_FINDING_CODE.PKI_CERT_EXPIRED]: 'Certificate Expired',
   [K8S_FINDING_CODE.PKI_CERT_INVALID]: 'Certificate Invalid',
   [K8S_FINDING_CODE.JOURNAL_READ_FAILED]: 'Journal Read Failed',
+  [K8S_FINDING_CODE.ETCD_BBOLT_CORRUPTION]: 'Etcd bbolt Corruption',
   [K8S_FINDING_CODE.NODE_HEALTHY]: 'Node Healthy',
 };
 
@@ -306,7 +327,7 @@ function findingTone(finding: K8sDiagnosticFinding): 'warning' | 'offline' | 'ne
 }
 
 async function inspectHealth(): Promise<void> {
-  if (!props.host || !tunnelConnected.value || inspecting.value) return;
+  if (!props.host || !tunnelConnected.value || !canReadSysops.value || inspecting.value) return;
   inspectController?.abort();
   const reqCtrl = new AbortController();
   inspectController = reqCtrl;
@@ -331,7 +352,7 @@ async function inspectHealth(): Promise<void> {
 
 async function fetchJournal(): Promise<void> {
   journalResult.value = null;
-  if (!props.host || !tunnelConnected.value) return;
+  if (!props.host || !tunnelConnected.value || !canReadSysops.value) return;
   journalController?.abort();
   const reqCtrl = new AbortController();
   journalController = reqCtrl;
@@ -352,7 +373,7 @@ async function fetchJournal(): Promise<void> {
 }
 
 async function handleCheckSystemdStatus(unit: string): Promise<void> {
-  if (!props.host || !props.isOperatorOrHigher || !tunnelConnected.value || systemdCheckingUnit.value) return;
+  if (!props.host || !props.isOperatorOrHigher || !tunnelConnected.value || !canReadSysops.value || systemdCheckingUnit.value) return;
   systemdController?.abort();
   const reqCtrl = new AbortController();
   systemdController = reqCtrl;
@@ -390,7 +411,7 @@ function handleJournalControlChange(): void {
 }
 
 async function startJournalFollow(): Promise<void> {
-  if (!props.host || !tunnelConnected.value) return;
+  if (!props.host || !tunnelConnected.value || !canReadSysops.value) return;
   journalFollowing.value = true;
   await journalSse.start({
     url: buildHostJournalStreamUrl(props.host.id, selectedUnit.value, selectedLines.value, true),
@@ -450,12 +471,13 @@ watch(
     systemdStatusResult.value = null;
     systemdStatusError.value = null;
     pruneIncludeImages.value = false;
+    allowEtcdCleanRebootstrap.value = false;
     stopTargetUnit.value = K8S_RESCUE_SYSTEMD_STOP_UNITS[0];
     if (!isOpen || !hostId) return;
     activeTab.value = props.initialTab;
     selectedUnit.value = props.initialJournalUnit || DEFAULT_SYSTEMD_UNITS[0];
     selectedLines.value = K8S_RESCUE_DEFAULT_JOURNAL_LINES;
-    if (tunnelConnected.value) {
+    if (tunnelConnected.value && canReadSysops.value) {
       void inspectHealth();
       if (props.initialTab === EVIDENCE_TAB.JOURNALD) void fetchJournal();
       else if (props.autoCheckSystemd && props.isOperatorOrHigher) void handleCheckSystemdStatus(DEFAULT_SYSTEMD_UNITS[0]);
@@ -475,8 +497,21 @@ defineExpose({ inspectHealth });
 </script>
 
 <template>
-  <SlideOverDrawer :open="open" :title="host ? `K8s Node Rescue · ${host.hostname}` : 'K8s Node Rescue'" :subtitle="host ? `Agent ${host.agent_version ?? '--'} · ${host.os_arch ?? '--'}` : undefined" width="min(680px, 100vw)" @close="emit('close')">
-    <template v-if="host" #header-extra>
+  <component
+    :is="embedded ? 'div' : SlideOverDrawer"
+    v-bind="
+      embedded
+        ? { class: 'rescue-embedded', 'data-testid': 'k8s-rescue-embedded' }
+        : {
+            open,
+            title: host ? `K8s Node Rescue · ${host.hostname}` : 'K8s Node Rescue',
+            subtitle: host ? `Agent ${host.agent_version ?? '--'} · ${host.os_arch ?? '--'}` : undefined,
+            width: 'min(680px, 100vw)',
+          }
+    "
+    @close="emit('close')"
+  >
+    <template v-if="host && !embedded" #header-extra>
       <button type="button" class="btn btn-secondary btn-sm" data-testid="k8s-rescue-reinspect-btn" :disabled="inspecting || !tunnelConnected" @click="inspectHealth">
         <span v-if="inspecting" class="spinner" aria-hidden="true" /><BaseIcon v-else name="lucide:refresh-cw" :size="13" /><span>Re-Inspect Health</span>
       </button>
@@ -490,7 +525,51 @@ defineExpose({ inspectHealth });
           <CopyButton :value="host.id" size="xs" aria-label="Copy node ID" />
           <span v-if="snapshot" class="sub-copy font-mono">Probed {{ formatRelativeTime(snapshot.checked_at) }}</span>
         </div>
-        <span v-if="requireFourEyes" class="badge badge-amber font-mono">Workspace 4-Eyes Policy Active</span>
+        <div class="meta-pills">
+          <span v-if="requireFourEyes" class="badge badge-amber font-mono">Workspace 4-Eyes Policy Active</span>
+          <button
+            v-if="embedded"
+            type="button"
+            class="btn btn-secondary btn-sm"
+            data-testid="k8s-rescue-reinspect-btn"
+            :disabled="inspecting || !tunnelConnected"
+            @click="inspectHealth"
+          >
+            <span v-if="inspecting" class="spinner" aria-hidden="true" /><BaseIcon v-else name="lucide:refresh-cw" :size="13" /><span>Re-Inspect Health</span>
+          </button>
+        </div>
+      </div>
+
+      <AgentLeaseQuickBar
+        :node-id="host.id"
+        :hostname="host.hostname"
+        :required-capabilities="[NODE_LEASE_CAPABILITY.K8S_CONTROL_PLANE_RESCUE]"
+        compact
+      />
+
+      <div
+        v-if="snapshot?.etcd_corruption_detail"
+        class="etcd-corrupt-banner"
+        role="alert"
+        data-testid="etcd-corruption-banner"
+      >
+        <div class="etcd-corrupt-copy">
+          <div class="etcd-corrupt-title">
+            <BaseIcon name="shield-alert" :size="15" />
+            <strong>Etcd bbolt Corruption Detected</strong>
+          </div>
+          <p class="etcd-corrupt-detail font-mono">{{ snapshot.etcd_corruption_detail }}</p>
+        </div>
+        <button
+          type="button"
+          class="btn btn-danger btn-sm"
+          data-testid="etcd-corrupt-repair-cta"
+          :disabled="!isAdmin || !tunnelConnected"
+          :title="remediationLockTitle()"
+          @click="openRemediationModal({ kind: K8S_REMEDIATION_KIND.REPAIR_ETCD_DATA_DIR, allow_clean_rebootstrap_on_unrecoverable: allowEtcdCleanRebootstrap }, 'Repair corrupted etcd bbolt data directory (Tier 1 backup + utl defrag; optional Tier 2 clean re-bootstrap preserving PKI).')"
+        >
+          Repair Etcd Control-Plane
+        </button>
       </div>
 
       <UAlert v-if="!tunnelConnected" color="warning" variant="soft" icon="lucide:alert-triangle" title="Agent tunnel is disconnected" description="Outbound WSS tunnel is offline for this node. Reconnect k8s-agent before running live health inspection, journal queries, or remediations." />
@@ -614,6 +693,35 @@ defineExpose({ inspectHealth });
 
         <div v-if="activeTab === EVIDENCE_TAB.PODS" class="evidence-body">
           <UAlert v-if="snapshot && (!snapshot.crictl_available || snapshot.crictl_error) && !hasCrictlFinding" color="warning" variant="soft" icon="lucide:alert-triangle" title="CRI runtime inspection unavailable" :description="snapshot.crictl_error ?? 'crictl is unavailable on this node.'" />
+
+          <div
+            v-if="snapshot?.static_pod_diagnostics?.length"
+            class="static-pod-diag-list"
+            data-testid="static-pod-diagnostics-list"
+          >
+            <article
+              v-for="diag in snapshot.static_pod_diagnostics"
+              :key="diag.name"
+              class="card static-pod-diag-card"
+            >
+              <div class="static-pod-diag-head">
+                <span class="font-mono font-semibold">{{ diag.name }}</span>
+                <div class="meta-pills">
+                  <span class="badge" :class="diag.manifest_present ? 'badge-emerald' : 'badge-amber'">
+                    {{ diag.manifest_present ? 'Manifest OK' : 'No Manifest' }}
+                  </span>
+                  <span class="badge badge-neutral font-mono">
+                    {{ diag.status }}
+                  </span>
+                </div>
+              </div>
+              <pre
+                v-if="diag.last_error"
+                class="terminal-pre static-pod-diag-log font-mono"
+              ><template v-for="(seg, sIdx) in splitRedactedSegments(diag.last_error)" :key="sIdx"><span v-if="seg.redacted" class="redacted-chip">[REDACTED]</span><template v-else>{{ seg.text }}</template></template></pre>
+            </article>
+          </div>
+
           <EmptyState
             v-if="!snapshot?.static_pods?.length"
             compact
@@ -646,13 +754,13 @@ defineExpose({ inspectHealth });
         </div>
 
         <div v-else-if="activeTab === EVIDENCE_TAB.PKI" class="evidence-body">
-          <UAlert v-if="snapshot && !snapshot.pki_dir_present" color="warning" variant="soft" icon="lucide:alert-triangle" title="Kubernetes PKI directory missing" description="AGENT_K8S_PKI_DIR was not found on this node." />
+          <UAlert v-if="snapshot && !snapshot.pki_dir_present" color="warning" variant="soft" icon="lucide:alert-triangle" title="Kubernetes PKI directory missing" description="The node Kubernetes PKI directory was not found on this host." />
           <EmptyState
             v-if="!snapshot?.pki_certs?.length"
             compact
             icon="lucide:shield-check"
             title="No X.509 certificates found"
-            description="No X.509 certificates enumerated under AGENT_K8S_PKI_DIR."
+            description="No X.509 certificates enumerated in the node Kubernetes PKI directory."
           />
           <template v-else>
             <div class="table-scroll-wrapper">
@@ -775,6 +883,36 @@ defineExpose({ inspectHealth });
             <button
               type="button"
               class="rem-row-trigger"
+              data-testid="rescue-card-repair_etcd_data_dir"
+              :disabled="!isAdmin || !tunnelConnected"
+              :title="remediationLockTitle()"
+              @click="openRemediationModal({ kind: K8S_REMEDIATION_KIND.REPAIR_ETCD_DATA_DIR, allow_clean_rebootstrap_on_unrecoverable: allowEtcdCleanRebootstrap }, '2-Tier Etcd Control-Plane Repair: archives corrupt member dir, attempts etcdutl defrag/recover, and optionally re-bootstraps a clean single-node etcd while preserving all PKI & certs.')"
+            >
+              <span class="rem-icon-wrap is-critical" aria-hidden="true"><BaseIcon name="lucide:database" :size="14" /></span>
+              <div class="rem-copy">
+                <span class="rem-title">Repair Etcd Control-Plane</span>
+                <span class="sub-copy font-mono">2-Tier bbolt recovery + optional clean re-bootstrap (preserves PKI)</span>
+              </div>
+            </button>
+            <div class="rem-row-end">
+              <label class="rem-inline-opt">
+                <input
+                  v-model="allowEtcdCleanRebootstrap"
+                  type="checkbox"
+                  class="ui-switch"
+                  data-testid="rescue-etcd-clean-rebootstrap-toggle"
+                  :disabled="!isAdmin || !tunnelConnected"
+                />
+                <span>Allow clean etcd re-bootstrap if bbolt is unrecoverable (preserves all PKI &amp; certs)</span>
+              </label>
+              <span class="badge badge-rose">4-Eyes + Step-Up</span>
+            </div>
+          </div>
+
+          <div class="rem-row rem-row-critical rem-row-composite">
+            <button
+              type="button"
+              class="rem-row-trigger"
               data-testid="rescue-card-prune_dead_containers"
               :disabled="!isAdmin || !tunnelConnected"
               :title="remediationLockTitle()"
@@ -814,10 +952,30 @@ defineExpose({ inspectHealth });
         </div>
       </section>
     </div>
-  </SlideOverDrawer>
+  </component>
 </template>
 
 <style scoped>
+.rescue-embedded { display: flex; flex-direction: column; min-width: 0; }
+.etcd-corrupt-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 14px;
+  border-radius: var(--rounded-md);
+  background-color: var(--color-status-offline-bg);
+  border: 1px solid var(--color-status-offline-border);
+  color: var(--color-status-offline);
+}
+.etcd-corrupt-copy { display: flex; flex-direction: column; gap: 4px; flex: 1; min-width: 0; }
+.etcd-corrupt-title { display: inline-flex; align-items: center; gap: 6px; font-size: var(--text-body-sm); }
+.etcd-corrupt-detail { margin: 0; font-size: 11px; color: var(--text-primary); overflow-wrap: anywhere; }
+.static-pod-diag-list { display: flex; flex-direction: column; gap: 8px; }
+.static-pod-diag-card { padding: 10px 12px; border-radius: var(--rounded-md); background-color: var(--surface-2); display: flex; flex-direction: column; gap: 8px; }
+.static-pod-diag-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.static-pod-diag-log { max-height: 150px; }
 .rescue-stack { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
 .rescue-meta-bar, .section-head, .cell-head, .probe-head, .m-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .svc-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; min-height: 28px; }

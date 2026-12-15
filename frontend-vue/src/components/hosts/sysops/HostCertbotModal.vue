@@ -1,9 +1,8 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, useId, watch } from 'vue';
-import { APPROVAL_UUID_REGEX } from '@/api/approvals';
+import { APPROVAL_UUID_REGEX, NODE_LEASE_CAPABILITY } from '@/api/approvals';
 import {
   ACTION_HOST_NGINX_MUTATE,
-  AGENT_ALLOW_CERTBOT_ENV,
   buildNginxCertbotApprovalPayload,
   isCertbotDisabledError,
   issueHostNginxCertbot,
@@ -13,6 +12,7 @@ import {
 } from '@/api/sysops';
 import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
+import AgentLeaseQuickBar from '@/components/common/AgentLeaseQuickBar.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
 import { isAbortError } from '@/utils/format';
@@ -214,14 +214,15 @@ onUnmounted(() => {
         >
           <div class="guidance-head">
             <BaseIcon name="lucide:shield-alert" :size="16" />
-            <strong>Certbot Issuance Disabled (Fail-Closed Default)</strong>
+            <strong>Certbot TLS Issuance Requires Signed Capability Lease</strong>
           </div>
           <p class="guidance-msg">{{ certbotDisabledMessage }}</p>
-          <p class="guidance-steps font-mono">
-            To opt in on {{ hostname }}, set <code>{{ AGENT_ALLOW_CERTBOT_ENV }}=true</code> in
-            <code>/etc/k8s-agent/env</code>, ensure <code>certbot</code> is installed, and restart
-            <code>k8s-agent</code>.
-          </p>
+          <AgentLeaseQuickBar
+            :node-id="nodeId"
+            :hostname="hostname"
+            :required-capabilities="[NODE_LEASE_CAPABILITY.CERTBOT_ISSUE]"
+            compact
+          />
         </div>
 
         <div v-if="errorMessage" class="alert-banner" role="alert" data-testid="certbot-error">

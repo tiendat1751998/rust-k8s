@@ -1,22 +1,67 @@
 import {
+  ACTION_HOST_CAPABILITY_LEASE_GRANT,
+  ACTION_HOST_SECURITY_HARDENING,
+  NODE_LEASE_MODE,
   buildApprovalHelper,
   type ApprovalHelperBundle,
+  type NodeLeaseCapability,
+  type NodeLeaseMode,
 } from '@/api/approvals';
 import { apiClient, type ApiEnvelope } from '@/api/client';
-import type {
-  K8sFindingSeverity,
-  K8sNodeHealthSnapshot,
-  K8sRemediationAction,
+import {
+  remediateK8sNode,
+  type K8sFindingSeverity,
+  type K8sNodeHealthSnapshot,
+  type K8sRemediationAction,
 } from '@/api/k8sRescue';
 import type { NodeStatus, RuntimeKind } from '@/api/telemetry';
+
+export { remediateK8sNode };
 
 export type ClusterKind = 'kubernetes' | 'docker_swarm';
 export type ClusterStatus = 'healthy' | 'degraded' | 'unreachable' | 'unknown';
 export type ClusterConnectionMode = 'direct' | 'agent_tunnel';
-export type ClusterAuthMode = 'kubeconfig' | 'eks_sts' | 'in_cluster_sa';
+export type ClusterAuthMode =
+  | 'kubeconfig'
+  | 'eks_sts'
+  | 'in_cluster_sa'
+  | 'host_local_kubeconfig';
 
 export const DEFAULT_IN_CLUSTER_ENDPOINT = 'https://kubernetes.default.svc:443';
 export const ACTION_AGENT_TOKEN_ISSUE = 'agent.token.issue' as const;
+export const ACTION_HOST_ENROLL_TOKEN = 'host.enroll_token' as const;
+export const ACTION_HOST_CAPABILITY_LEASE_REVOKE = 'host.capability_lease.revoke' as const;
+
+export const MIN_LEASE_TTL_SECS = 60;
+export const MAX_JIT_LEASE_TTL_SECS = 86_400;
+export const MAX_WORKSPACE_MANAGED_LEASE_TTL_SECS = 365 * 86_400;
+export const DEFAULT_JIT_LEASE_TTL_SECS = 4 * 3_600;
+export const DEFAULT_MANAGED_LEASE_TTL_SECS = 30 * 86_400;
+
+export interface NodeDiscoveredCapabilities {
+  k8s_control_plane?: boolean;
+  k8s_worker?: boolean;
+  k8s_apiserver_healthy?: boolean;
+  etcd_corrupt_detected?: boolean;
+  kubeconfig_present?: boolean;
+  docker_available?: boolean;
+  docker_swarm_manager?: boolean;
+  unauth_docker_tcp_2375?: boolean;
+  postgres_listening?: boolean;
+  redis_listening?: boolean;
+  unprotected_redis_6379?: boolean;
+  nginx_active?: boolean;
+  ufw_installed?: boolean;
+  ufw_active?: boolean;
+}
+
+export interface ActiveCapabilityLeaseSummary {
+  id: string;
+  lease_mode: NodeLeaseMode;
+  capabilities: NodeLeaseCapability[];
+  expires_at: string;
+  lease_seq: number;
+}
 
 export interface HostSummaryDto {
   id: string;
@@ -36,6 +81,11 @@ export interface HostSummaryDto {
   last_heartbeat_at: string | null;
   checked_at: string | null;
   metadata: Record<string, unknown>;
+  agent_x25519_pubkey_hex?: string | null;
+  vault_ready?: boolean;
+  discovered_capabilities?: NodeDiscoveredCapabilities;
+  mtls_subject_dn?: string | null;
+  active_capability_lease?: ActiveCapabilityLeaseSummary | null;
   tunnel_connected: boolean;
   tunnel_rtt_ms: number | null;
   dropped_logs_total: number | null;
@@ -205,7 +255,8 @@ export function normalizeClusterEndpointPreview(
   }
   try {
     const parsed = new URL(trimmed);
-    const defaultPort = authMode === 'kubeconfig' ? '6443' : '443';
+    const defaultPort =
+      authMode === 'kubeconfig' || authMode === 'host_local_kubeconfig' ? '6443' : '443';
     const port = parsed.port || defaultPort;
     const path = parsed.pathname && parsed.pathname !== '/' ? parsed.pathname.replace(/\/+$/, '') : '';
     return `${parsed.protocol}//${parsed.hostname}:${port}${path}`;
@@ -750,4 +801,332 @@ export async function deleteCluster(
     `/api/v1/clusters/${encodeURIComponent(clusterId)}`,
     { method: 'DELETE', stepUpToken, stepUpAction: 'cluster.delete', stepUpTargetId: clusterId },
   );
+}
+
+// =============================================================================
+// Stage 10 Zero-SSH Capability Leases, Discoveries, Hardening & mTLS Enroll
+// =============================================================================
+
+export interface NodeCapabilityLeaseDto {
+  id: string;
+  workspace_id: string;
+  node_id: string;
+  capabilities: NodeLeaseCapability[];
+  lease_mode: NodeLeaseMode;
+  reason: string;
+  granted_by: string | null;
+  issued_at: string;
+  expires_at: string;
+  revoked_at: string | null;
+  lease_seq: number;
+  active: boolean;
+}
+
+export interface ListNodeCapabilityLeasesResponse {
+  node_id: string;
+  active_lease: NodeCapabilityLeaseDto | null;
+  history: NodeCapabilityLeaseDto[];
+}
+
+export interface GrantNodeCapabilityLeaseRequest {
+  capabilities: NodeLeaseCapability[];
+  lease_mode: NodeLeaseMode;
+  ttl_secs: number;
+  reason?: string;
+}
+
+export interface RevokeNodeCapabilityLeaseResponse {
+  id: string;
+  node_id: string;
+  revoked: boolean;
+}
+
+export interface HostSecurityHardeningRequest {
+  dry_run: boolean;
+  close_docker_tcp_2375: boolean;
+  restrict_redis_6379_to_local_and_lan: boolean;
+  ensure_lan_safe_host_firewall: boolean;
+}
+
+export interface HardeningStepOutcome {
+  step: string;
+  status: string;
+  detail: string;
+}
+
+export interface HostSecurityHardeningReport {
+  dry_run: boolean;
+  docker_tcp_2375_closed: boolean;
+  redis_6379_restricted: boolean;
+  firewall_safe_active: boolean;
+  preserved_ports: string[];
+  steps: HardeningStepOutcome[];
+}
+
+export const DISCOVERY_ITEM_KIND = {
+  K8S_ETCD_CORRUPT: 'k8s_etcd_corrupt',
+  UNAUTH_DOCKER_TCP_2375: 'unauth_docker_tcp_2375',
+  UNPROTECTED_REDIS_6379: 'unprotected_redis_6379',
+  K8S_CLUSTER_READY_TO_ONBOARD: 'k8s_cluster_ready_to_onboard',
+  SWARM_MANAGER_ACTIVE: 'swarm_manager_active',
+  LOCAL_POSTGRES_DETECTED: 'local_postgres_detected',
+  LOCAL_REDIS_DETECTED: 'local_redis_detected',
+} as const;
+
+export type DiscoveryItemKind =
+  (typeof DISCOVERY_ITEM_KIND)[keyof typeof DISCOVERY_ITEM_KIND];
+
+export const DISCOVERY_SEVERITY = {
+  CRITICAL: 'critical',
+  WARNING: 'warning',
+  INFO: 'info',
+} as const;
+
+export type DiscoverySeverity =
+  (typeof DISCOVERY_SEVERITY)[keyof typeof DISCOVERY_SEVERITY];
+
+export interface HostDiscoveryItemDto {
+  node_id: string;
+  hostname: string;
+  kind: DiscoveryItemKind;
+  severity: DiscoverySeverity;
+  title: string;
+  summary: string;
+  recommended_action: string;
+  already_onboarded: boolean;
+}
+
+export const ONBOARD_DISCOVERED_TARGET = {
+  K8S_HOST_LOCAL: 'k8s_host_local',
+  DOCKER_SWARM: 'docker_swarm',
+} as const;
+
+export type OnboardDiscoveredTarget =
+  (typeof ONBOARD_DISCOVERED_TARGET)[keyof typeof ONBOARD_DISCOVERED_TARGET];
+
+export interface OnboardDiscoveredRequest {
+  target: OnboardDiscoveredTarget;
+  cluster_name?: string | null;
+  worker_node_ids?: string[];
+}
+
+export interface OnboardDiscoveredResponse {
+  cluster_id: string;
+  cluster_name: string;
+  kind: ClusterKind;
+  connection_mode: ClusterConnectionMode;
+  auth_mode: ClusterAuthMode;
+  relay_node_id: string | null;
+  created: boolean;
+  bound_node_ids: string[];
+}
+
+export interface IssueEnrollTokenRequest {
+  node_name?: string | null;
+}
+
+export interface IssueEnrollTokenResponse {
+  token: string;
+  workspace_id: string;
+  node_name: string | null;
+  expires_at: string;
+}
+
+export interface CommandVerifyKeyResponse {
+  command_verify_pubkey_hex: string;
+}
+
+export function normalizeOnboardWorkerIds(
+  target: OnboardDiscoveredTarget,
+  masterNodeId: string,
+  workerNodeIds: readonly string[] = [],
+): string[] {
+  if (target !== ONBOARD_DISCOVERED_TARGET.K8S_HOST_LOCAL) {
+    return [];
+  }
+  const cleanMaster = masterNodeId.trim().toLowerCase();
+  const deduped = new Set<string>();
+  for (const raw of workerNodeIds) {
+    const clean = raw.trim().toLowerCase();
+    if (clean && clean !== cleanMaster) {
+      deduped.add(clean);
+    }
+  }
+  return Array.from(deduped).sort();
+}
+
+export function buildOnboardDiscoveredApprovalPayload(opts: {
+  node_id: string;
+  target: OnboardDiscoveredTarget;
+  cluster_name?: string | null;
+  worker_node_ids?: readonly string[];
+}): Record<string, unknown> {
+  const cleanNodeId = opts.node_id.trim().toLowerCase();
+  const cleanName = opts.cluster_name?.trim() || null;
+  return {
+    node_id: cleanNodeId,
+    target: opts.target,
+    cluster_name: cleanName,
+    worker_node_ids: normalizeOnboardWorkerIds(opts.target, cleanNodeId, opts.worker_node_ids),
+  };
+}
+
+export async function listHostCapabilityLeases(
+  nodeId: string,
+  signal?: AbortSignal,
+): Promise<ApiEnvelope<ListNodeCapabilityLeasesResponse>> {
+  return apiClient.request<ListNodeCapabilityLeasesResponse>(
+    `/api/v1/hosts/${encodeURIComponent(nodeId)}/capability-leases`,
+    { method: 'GET', signal },
+  );
+}
+
+export async function grantHostCapabilityLease(
+  nodeId: string,
+  payload: GrantNodeCapabilityLeaseRequest,
+  opts?: {
+    stepUpToken?: string;
+    approvalRequestId?: string;
+    signal?: AbortSignal;
+  },
+): Promise<ApiEnvelope<NodeCapabilityLeaseDto>> {
+  return apiClient.request<NodeCapabilityLeaseDto>(
+    `/api/v1/hosts/${encodeURIComponent(nodeId)}/capability-leases`,
+    {
+      method: 'PUT',
+      body: JSON.stringify({
+        capabilities: Array.from(new Set(payload.capabilities)).sort(),
+        lease_mode: payload.lease_mode,
+        ttl_secs: Math.trunc(payload.ttl_secs),
+        reason: (payload.reason ?? '').trim(),
+      }),
+      signal: opts?.signal,
+      stepUpToken: opts?.stepUpToken,
+      approvalRequestId: opts?.approvalRequestId?.trim() || undefined,
+      stepUpAction: ACTION_HOST_CAPABILITY_LEASE_GRANT,
+      stepUpTargetId: nodeId,
+      stepUpSummary: `Grant ${payload.lease_mode === NODE_LEASE_MODE.JIT ? 'JIT' : 'Workspace-Managed'} Lease (${nodeId.slice(0, 8)})`,
+    },
+  );
+}
+
+export async function revokeHostCapabilityLease(
+  nodeId: string,
+  leaseId: string,
+  opts?: { stepUpToken?: string; signal?: AbortSignal },
+): Promise<ApiEnvelope<RevokeNodeCapabilityLeaseResponse>> {
+  return apiClient.request<RevokeNodeCapabilityLeaseResponse>(
+    `/api/v1/hosts/${encodeURIComponent(nodeId)}/capability-leases/${encodeURIComponent(leaseId)}`,
+    {
+      method: 'DELETE',
+      signal: opts?.signal,
+      stepUpToken: opts?.stepUpToken,
+      stepUpAction: ACTION_HOST_CAPABILITY_LEASE_REVOKE,
+      stepUpTargetId: leaseId,
+      stepUpSummary: `Revoke Capability Lease (${leaseId.slice(0, 8)})`,
+    },
+  );
+}
+
+export async function applyHostSecurityHardening(
+  nodeId: string,
+  payload: HostSecurityHardeningRequest,
+  opts?: {
+    stepUpToken?: string;
+    approvalRequestId?: string;
+    signal?: AbortSignal;
+  },
+): Promise<ApiEnvelope<HostSecurityHardeningReport>> {
+  return apiClient.request<HostSecurityHardeningReport>(
+    `/api/v1/hosts/${encodeURIComponent(nodeId)}/security-hardening`,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        dry_run: Boolean(payload.dry_run),
+        close_docker_tcp_2375: Boolean(payload.close_docker_tcp_2375),
+        restrict_redis_6379_to_local_and_lan: Boolean(
+          payload.restrict_redis_6379_to_local_and_lan,
+        ),
+        ensure_lan_safe_host_firewall: Boolean(payload.ensure_lan_safe_host_firewall),
+      }),
+      signal: opts?.signal,
+      stepUpToken: opts?.stepUpToken,
+      approvalRequestId: opts?.approvalRequestId?.trim() || undefined,
+      stepUpAction: ACTION_HOST_SECURITY_HARDENING,
+      stepUpTargetId: nodeId,
+      stepUpSummary: payload.dry_run
+        ? `Dry-Run Host Security Hardening (${nodeId.slice(0, 8)})`
+        : `Apply Host Security Hardening (${nodeId.slice(0, 8)})`,
+    },
+  );
+}
+
+export async function listHostDiscoveries(
+  signal?: AbortSignal,
+): Promise<ApiEnvelope<HostDiscoveryItemDto[]>> {
+  return apiClient.request<HostDiscoveryItemDto[]>('/api/v1/hosts/discoveries', {
+    method: 'GET',
+    signal,
+  });
+}
+
+export async function onboardDiscoveredHost(
+  nodeId: string,
+  payload: OnboardDiscoveredRequest,
+  opts?: {
+    stepUpToken?: string;
+    approvalRequestId?: string;
+    signal?: AbortSignal;
+  },
+): Promise<ApiEnvelope<OnboardDiscoveredResponse>> {
+  const cleanName = payload.cluster_name?.trim() || null;
+  const workerIds = normalizeOnboardWorkerIds(
+    payload.target,
+    nodeId,
+    payload.worker_node_ids ?? [],
+  );
+  return apiClient.request<OnboardDiscoveredResponse>(
+    `/api/v1/hosts/${encodeURIComponent(nodeId)}/onboard-discovered`,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        target: payload.target,
+        ...(cleanName ? { cluster_name: cleanName } : {}),
+        ...(workerIds.length > 0 ? { worker_node_ids: workerIds } : {}),
+      }),
+      signal: opts?.signal,
+      stepUpToken: opts?.stepUpToken,
+      approvalRequestId: opts?.approvalRequestId?.trim() || undefined,
+      stepUpAction: 'cluster.mutate',
+      stepUpTargetId: nodeId,
+      stepUpSummary: `Onboard Zero-SSH Cluster (${cleanName || nodeId.slice(0, 8)})`,
+    },
+  );
+}
+
+export async function issueEnrollToken(
+  payload: IssueEnrollTokenRequest = {},
+  opts?: { workspaceId?: string; stepUpToken?: string; signal?: AbortSignal },
+): Promise<ApiEnvelope<IssueEnrollTokenResponse>> {
+  const cleanNodeName = payload.node_name?.trim() || null;
+  return apiClient.request<IssueEnrollTokenResponse>('/api/v1/hosts/enroll-tokens', {
+    method: 'POST',
+    body: JSON.stringify(cleanNodeName ? { node_name: cleanNodeName } : {}),
+    signal: opts?.signal,
+    stepUpToken: opts?.stepUpToken,
+    stepUpAction: ACTION_HOST_ENROLL_TOKEN,
+    stepUpTargetId: opts?.workspaceId,
+    stepUpSummary: cleanNodeName
+      ? `Issue SPIFFE mTLS Enroll Token (${cleanNodeName})`
+      : 'Issue SPIFFE mTLS Enroll Token',
+  });
+}
+
+export async function getAgentCommandVerifyKey(
+  signal?: AbortSignal,
+): Promise<ApiEnvelope<CommandVerifyKeyResponse>> {
+  return apiClient.request<CommandVerifyKeyResponse>('/api/v1/agents/command-verify-key', {
+    method: 'GET',
+    signal,
+  });
 }

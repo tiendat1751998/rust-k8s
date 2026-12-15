@@ -271,13 +271,9 @@ describe('UI v4 Wave B1 Operations Views (/, /hosts, /workloads, /logs)', () => 
     expect(tiles[2].find('.summary-subtitle').exists()).toBe(false);
     expect(tiles[3].find('.summary-subtitle').text()).toContain('4.0 / 16.0 GiB');
     expect(tiles[4].find('.summary-subtitle').exists()).toBe(false);
-    expect(tiles[1].find('[role="meter"]').attributes('aria-valuenow')).toBe('100');
-    expect(tiles[1].find('.metric-bar-root').classes()).toContain('tone-emerald');
-    expect(tiles[1].find('.metric-bar-root').classes()).not.toContain('tone-danger');
-    expect(tiles[2].find('[role="meter"]').attributes('aria-valuenow')).toBe('43');
-    expect(tiles[3].find('[role="meter"]').attributes('aria-valuenow')).toBe('25');
-    expect(tiles[2].find('svg[data-sparkline-state="active"] polyline').exists()).toBe(true);
-    expect(tiles[3].find('svg[data-sparkline-state="active"] polyline').exists()).toBe(true);
+    expect(tiles[1].find('.kpi-value').text()).toBe('1 / 1');
+    expect(tiles[2].find('svg.kpi-spark polyline').exists()).toBe(true);
+    expect(tiles[3].find('svg.kpi-spark polyline').exists()).toBe(true);
 
     // Fleet table uses MetricBar for CPU, Memory, Disk; offline node renders honest -- / unmeasured meter
     const rows = wrapper.findAll('table.operational-table tbody tr');
@@ -491,7 +487,7 @@ describe('UI v4 Wave B1 Operations Views (/, /hosts, /workloads, /logs)', () => 
     );
     pkiBtn?.click();
     await nextTick();
-    expect(document.body.querySelector('.drawer-panel .empty-panel')?.textContent).toContain('AGENT_K8S_PKI_DIR');
+    expect(document.body.querySelector('.drawer-panel .empty-panel')?.textContent).toContain('Kubernetes PKI directory');
     rescueWrap.unmount();
 
     // HostDetailDrawer renders tonal detail cards
@@ -538,12 +534,17 @@ describe('UI v4 Wave B1 Operations Views (/, /hosts, /workloads, /logs)', () => 
     expect(wlWrap.findAll('.summary-item').every((t) => t.find('.summary-icon svg').exists())).toBe(true);
     expect(wlWrap.findAll('.summary-item .summary-subtitle')).toHaveLength(0);
 
-    // Switch across stacks / resources / images and verify Bento items stay populated
-    for (const sec of ['stacks', 'resources', 'images']) {
+    // Switch across Docker stacks / resources and Registries and verify KPI ribbon items stay populated
+    await wlWrap.find('[data-testid="wl-runtime-docker"]').trigger('click');
+    await flushPromises();
+    for (const sec of ['stacks', 'resources']) {
       await wlWrap.find(`[data-testid="wl-section-${sec}"]`).trigger('click');
       await flushPromises();
       expect(wlWrap.findAll('.summary-item').every((t) => t.find('.summary-icon svg').exists())).toBe(true);
     }
+    await wlWrap.find('[data-testid="wl-runtime-registries"]').trigger('click');
+    await flushPromises();
+    expect(wlWrap.findAll('.summary-item').every((t) => t.find('.summary-icon svg').exists())).toBe(true);
     wlWrap.unmount();
 
     // Direct EmptyState verification across all 6 workload child tabs
@@ -1014,6 +1015,8 @@ describe('UI v4 Wave B1 Operations Views (/, /hosts, /workloads, /logs)', () => 
     for (const b of enrollDlg?.querySelectorAll('.modal-actions .btn') ?? []) {
       expect(b.classList.contains('btn-sm')).toBe(false);
     }
+    enrollDlg?.querySelector<HTMLButtonElement>('[data-testid="enroll-mode-legacy"]')?.click();
+    await nextTick();
     const hostInput = enrollDlg?.querySelector<HTMLInputElement>('input[type="text"]');
     if (hostInput) {
       hostInput.value = 'edge-09';

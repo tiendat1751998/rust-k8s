@@ -316,7 +316,7 @@ const structuredMetadataEntries = computed<Array<{ key: string; label: string; v
 
 const ptyDisabledReason = computed(() => {
   if (!agentShellEnabled.value) {
-    return 'Host PTY is disabled on node (AGENT_ENABLE_HOST_SHELL=false)';
+    return 'Host PTY requires a signed host_pty capability lease on this node';
   }
   if (!effectivePtyEnabled.value) {
     return 'Host PTY requires Admin Approval — click Approve Host Shell above';

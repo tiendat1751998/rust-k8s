@@ -1,13 +1,14 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, useId, watch } from 'vue';
 import {
+  ACTION_HOST_K8S_ETCD_RECOVER,
   APPROVAL_UUID_REGEX,
+  NODE_LEASE_CAPABILITY,
   isFourEyesApprovalRequiredError,
   validateOptionalApprovalUuid,
+  type NodeLeaseCapability,
 } from '@/api/approvals';
 import {
-  AGENT_ALLOWED_K8S_REMEDIATIONS,
-  AGENT_ALLOWED_SYSTEMD_UNITS,
   FOUR_EYES_ACTION,
   K8S_REMEDIATION_KIND,
   RESCUE_MODAL_TARGET,
@@ -17,13 +18,13 @@ import {
   buildK8sRescueApprovalPayload,
   formatRescueModalCommandPreview,
   isAllowlistForbiddenError,
-  k8sRemediationAllowlistName,
   remediateK8sNode,
   runHostSystemdOp,
   type K8sNodeRemediationResult,
   type RescueModalTarget,
 } from '@/api/k8sRescue';
 import type { HostSummaryDto } from '@/api/hosts';
+import AgentLeaseQuickBar from '@/components/common/AgentLeaseQuickBar.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import CopyButton from '@/components/common/CopyButton.vue';
 import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
@@ -45,6 +46,7 @@ const titleId = `k8s-rem-title-${uid}`;
 
 const approvalRequestId = ref('');
 const includeUnusedImages = ref(false);
+const allowCleanRebootstrap = ref(false);
 const helperExpanded = ref(false);
 const fourEyesRequired = ref(false);
 const submitting = ref(false);
@@ -72,6 +74,18 @@ const effectiveTarget = computed<RescueModalTarget | null>(() => {
       action: { kind: K8S_REMEDIATION_KIND.PRUNE_DEAD_CONTAINERS, include_unused_images: includeUnusedImages.value },
     };
   }
+  if (
+    props.target.kind === RESCUE_MODAL_TARGET.K8S &&
+    props.target.action.kind === K8S_REMEDIATION_KIND.REPAIR_ETCD_DATA_DIR
+  ) {
+    return {
+      ...props.target,
+      action: {
+        kind: K8S_REMEDIATION_KIND.REPAIR_ETCD_DATA_DIR,
+        allow_clean_rebootstrap_on_unrecoverable: allowCleanRebootstrap.value,
+      },
+    };
+  }
   return props.target;
 });
 
@@ -87,19 +101,19 @@ const showFourEyesSection = computed(() => {
 
 const commandPreview = computed(() => (effectiveTarget.value ? formatRescueModalCommandPreview(effectiveTarget.value) : ''));
 
-const allowlistEnvHint = computed(() => {
-  if (!effectiveTarget.value) return '';
-  if (effectiveTarget.value.kind === RESCUE_MODAL_TARGET.K8S) {
-    const token = k8sRemediationAllowlistName(effectiveTarget.value.action);
-    return `Requires ${AGENT_ALLOWED_K8S_REMEDIATIONS} on ${props.host?.hostname ?? 'node'} to include "${token}".`;
-  }
-  return `Requires ${AGENT_ALLOWED_SYSTEMD_UNITS} allowlist (if set) on ${props.host?.hostname ?? 'node'} and non-denylisted unit.`;
+const requiredLeaseCapabilities = computed<readonly NodeLeaseCapability[]>(() => {
+  if (!effectiveTarget.value) return [];
+  return effectiveTarget.value.kind === RESCUE_MODAL_TARGET.K8S
+    ? [NODE_LEASE_CAPABILITY.K8S_CONTROL_PLANE_RESCUE]
+    : [NODE_LEASE_CAPABILITY.SYSTEMD_MUTATE];
 });
 
 const fourEyesActionKind = computed(() => {
   if (!effectiveTarget.value) return '';
   if (effectiveTarget.value.kind === RESCUE_MODAL_TARGET.K8S) {
-    return FOUR_EYES_ACTION.K8S_RESCUE_REMEDIATE;
+    return effectiveTarget.value.action.kind === K8S_REMEDIATION_KIND.REPAIR_ETCD_DATA_DIR
+      ? ACTION_HOST_K8S_ETCD_RECOVER
+      : FOUR_EYES_ACTION.K8S_RESCUE_REMEDIATE;
   }
   return effectiveTarget.value.action === SYSTEMD_ACTION.STOP
     ? FOUR_EYES_ACTION.HOST_SYSTEMD_STOP
@@ -160,6 +174,11 @@ function resetState(): void {
     props.target.action.kind === K8S_REMEDIATION_KIND.PRUNE_DEAD_CONTAINERS
       ? props.target.action.include_unused_images
       : false;
+  allowCleanRebootstrap.value =
+    props.target?.kind === RESCUE_MODAL_TARGET.K8S &&
+    props.target.action.kind === K8S_REMEDIATION_KIND.REPAIR_ETCD_DATA_DIR
+      ? props.target.action.allow_clean_rebootstrap_on_unrecoverable
+      : false;
 }
 
 watch(
@@ -218,7 +237,13 @@ async function handleSubmit(): Promise<void> {
 
   try {
     const isK8s = target.kind === RESCUE_MODAL_TARGET.K8S;
-    const stepUpAction = isK8s ? STEP_UP_ACTION.K8S_RESCUE : STEP_UP_ACTION.SYSTEMD_OP;
+    const isEtcdRepair =
+      isK8s && target.action.kind === K8S_REMEDIATION_KIND.REPAIR_ETCD_DATA_DIR;
+    const stepUpAction = isEtcdRepair
+      ? ACTION_HOST_K8S_ETCD_RECOVER
+      : isK8s
+        ? STEP_UP_ACTION.K8S_RESCUE
+        : STEP_UP_ACTION.SYSTEMD_OP;
     awaitingStepUp = true;
     let stepUpToken: string | null = null;
     try {
@@ -309,14 +334,19 @@ function handleReInspect(): void {
           <code class="preview-code font-mono">{{ commandPreview }}</code>
         </div>
 
-        <UAlert color="info" variant="soft" icon="lucide:info" title="Fail-Closed Agent Allowlist" :description="allowlistEnvHint" />
+        <AgentLeaseQuickBar
+          :node-id="host.id"
+          :hostname="host.hostname"
+          :required-capabilities="requiredLeaseCapabilities"
+          compact
+        />
 
         <div v-if="errorMessage" class="alert-banner" role="alert">
           <BaseIcon name="alert-circle" :size="16" />
           <div class="err-stack">
             <span>{{ errorMessage }}</span>
             <span v-if="allowlistForbidden" class="sub-copy font-mono">
-              Add the action to {{ AGENT_ALLOWED_K8S_REMEDIATIONS }} / {{ AGENT_ALLOWED_SYSTEMD_UNITS }} in k8s-agent environment and restart k8s-agent.
+              Grant a signed JIT or Workspace-Managed capability lease above to unlock this remediation without SSH.
             </span>
           </div>
         </div>
@@ -340,6 +370,17 @@ function handleReInspect(): void {
           <label v-if="effectiveTarget.kind === RESCUE_MODAL_TARGET.K8S && effectiveTarget.action.kind === K8S_REMEDIATION_KIND.PRUNE_DEAD_CONTAINERS" class="check-row">
             <input v-model="includeUnusedImages" type="checkbox" class="ui-switch" :disabled="submitting" />
             <span>Also prune unused container images</span>
+          </label>
+
+          <label v-if="effectiveTarget.kind === RESCUE_MODAL_TARGET.K8S && effectiveTarget.action.kind === K8S_REMEDIATION_KIND.REPAIR_ETCD_DATA_DIR" class="check-row">
+            <input
+              v-model="allowCleanRebootstrap"
+              type="checkbox"
+              class="ui-switch"
+              data-testid="k8s-remediate-clean-rebootstrap-toggle"
+              :disabled="submitting"
+            />
+            <span>Allow clean etcd re-bootstrap if bbolt is unrecoverable (preserves all PKI &amp; certs)</span>
           </label>
 
           <div v-if="!showFourEyesSection && fourEyesPayload" class="helper-toggle-only">

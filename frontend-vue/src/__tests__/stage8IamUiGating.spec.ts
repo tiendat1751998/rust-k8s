@@ -482,15 +482,11 @@ describe('Stage 8 Live 4-Persona IAM Gating Regression Matrix (Zero Unexpected 4
     expect(wrap.text()).toContain('k8smater');
     expect(wrap.text()).toContain('1 / 1');
 
-    // Only permitted tabs shown: Hosts, Baseline Drift, System Ops (NO Clusters, PG HA, Cluster Doctor, Files)
+    // Only permitted UI v6 operational tabs shown: Nodes & Security, Certificates & Drift (NO Clusters & PG HA)
     const tabLabels = wrap.findAll('.underline-tabs [role="tab"]').map((el) => el.text().trim());
-    expect(tabLabels.some((t) => t.includes('Linux & Agent Nodes'))).toBe(true);
-    expect(tabLabels.some((t) => t.includes('Baseline Drift'))).toBe(true);
-    expect(tabLabels.some((t) => t.includes('System Ops'))).toBe(true);
-    expect(tabLabels.some((t) => t.includes('Kubernetes & Swarm Clusters'))).toBe(false);
-    expect(tabLabels.some((t) => t.includes('PG HA'))).toBe(false);
-    expect(tabLabels.some((t) => t.includes('Cluster Doctor'))).toBe(false);
-    expect(tabLabels.some((t) => t === 'Files')).toBe(false);
+    expect(tabLabels.some((t) => t.includes('Nodes'))).toBe(true);
+    expect(tabLabels.some((t) => t.includes('Security, Certificates & Drift'))).toBe(true);
+    expect(tabLabels.some((t) => t.includes('Clusters & PG HA'))).toBe(false);
 
     // Direct navigation to unauthorized ?tab=clusters falls back to hosts without calling listClusters
     await router.push('/hosts?tab=clusters');
@@ -999,8 +995,8 @@ describe('Stage 8 Live 4-Persona IAM Gating Regression Matrix (Zero Unexpected 4
     await flushPromises();
     await nextTick();
 
-    // Admin wildcard sees ALL 7 tabs in HostsView
-    expect(hostsWrap.findAll('.underline-tabs [role="tab"]')).toHaveLength(7);
+    // Admin wildcard sees ALL 3 unified operational tabs in HostsView
+    expect(hostsWrap.findAll('.underline-tabs [role="tab"]')).toHaveLength(3);
 
     // Table / Cards segmented toggle switches viewMode cleanly
     const modeBtns = hostsWrap.findAll('.filter-toolbar .segmented-btn');
@@ -1009,11 +1005,8 @@ describe('Stage 8 Live 4-Persona IAM Gating Regression Matrix (Zero Unexpected 4
     await nextTick();
     expect(modeBtns[1].classes()).toContain('is-active');
 
-    // Switch to System Ops tab; triggering window focus SWR revalidation (changing host count 1 -> 2) MUST NOT snap tab back
-    const sysopsTab = hostsWrap
-      .findAll('.underline-tabs [role="tab"]')
-      .find((b) => b.text().includes('System Ops'))!;
-    await sysopsTab.trigger('click');
+    // Deep-link to legacy ?tab=sysops; triggering window focus SWR revalidation (changing host count 1 -> 2) MUST NOT snap view back
+    await router.push('/hosts?tab=sysops');
     await flushPromises();
     await nextTick();
     expect(hostsWrap.find('[data-testid="host-sysops-panel"]').exists()).toBe(true);

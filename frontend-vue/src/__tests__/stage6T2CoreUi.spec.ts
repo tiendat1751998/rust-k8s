@@ -1012,7 +1012,7 @@ describe('Stage 6 Track 2 — Wave 2C Core Shell, Logs, Overview, Workloads & Ho
     expect(html.indexOf('role="tablist"')).toBeLessThan(html.indexOf('aria-label="Operational Summary"'));
 
     // Switch to Baseline Drift -> only ConfigDriftTab's own strip renders (never double strip!)
-    const driftTabBtn = hostsWrap.findAll('.underline-tabs [role="tab"]').find((b) => b.text().includes('Baseline Drift'));
+    const driftTabBtn = hostsWrap.findAll('.underline-tabs [role="tab"]').find((b) => b.text().includes('Drift'));
     await driftTabBtn?.trigger('click');
     await flushPromises();
     expect(hostsWrap.findAll('.summary-strip')).toHaveLength(1);

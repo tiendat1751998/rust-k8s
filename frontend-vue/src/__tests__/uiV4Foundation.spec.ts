@@ -1071,7 +1071,7 @@ describe('UI v4 Obsidian & Porcelain 2026 foundation', () => {
     const modeGroups = document.body.querySelectorAll('[data-testid="cluster-form"] .segmented-control.mode-seg');
     expect(modeGroups).toHaveLength(2);
     expect(modeGroups[0]?.querySelectorAll('.segmented-btn')).toHaveLength(2);
-    expect(modeGroups[1]?.querySelectorAll('.segmented-btn')).toHaveLength(3);
+    expect(modeGroups[1]?.querySelectorAll('.segmented-btn')).toHaveLength(4);
 
     const directBtn = document.body.querySelector<HTMLButtonElement>('[data-testid="cluster-mode-direct"]');
     expect(directBtn?.classList.contains('is-active')).toBe(false);

@@ -365,13 +365,11 @@ describe('T014 Operations Views (/, /hosts, /workloads, /logs)', () => {
     await flushPromises();
 
     const tabs = wrapper.findAll('[role="tab"]');
-    expect(tabs.map((t) => t.text()).join(' ')).not.toContain('Helm');
-    expect(tabs).toHaveLength(3);
+    expect(tabs).toHaveLength(4);
     expect(wrapper.find('a[href="/hosts?tab=clusters"]').exists()).toBe(true);
 
-    await tabs[1].trigger('click');
+    await wrapper.find('[data-testid="wl-runtime-swarm"]').trigger('click');
     await flushPromises();
-    expect(router.currentRoute.value.query.tab).toBe('containers');
     expect(wrapper.text()).toContain('api-gw');
 
     const wlMenu = await openDropdownMenu(wrapper.find('[data-testid="wl-actions-menu-service:n-1:svc-1"]').element);
@@ -385,7 +383,9 @@ describe('T014 Operations Views (/, /hosts, /workloads, /logs)', () => {
     await nextTick();
     expect(document.body.textContent).toContain('0 and 500');
 
-    await tabs[2].trigger('click');
+    await wrapper.find('[data-testid="wl-runtime-kubernetes"]').trigger('click');
+    await flushPromises();
+    await wrapper.find('[data-testid="wl-tab-explorer"]').trigger('click');
     await flushPromises();
     expect(router.currentRoute.value.query.tab).toBe('explorer');
     wrapper.unmount();

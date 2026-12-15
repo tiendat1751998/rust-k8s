@@ -616,6 +616,9 @@ describe('Stage 6 Track 1 Wave 1C — Security Hardening UI (SEC-P1-4 & SEC-P2-4
     const modalComp = hostsWrap.findComponent(EnrollAgentModal);
     expect(modalComp.exists()).toBe(true);
     expect(modalComp.props('requireFourEyes')).toBe(true);
+    // Switch to Legacy Bearer mode to inspect 4-Eyes bar wiring
+    document.body.querySelector<HTMLButtonElement>('[data-testid="enroll-mode-legacy"]')?.click();
+    await nextTick();
     expect(modalComp.findComponent(FourEyesApprovalBar).props('allowSoloBypass')).toBe(false);
     expect(document.body.querySelector('[data-testid="four-eyes-approval-bar"]')).not.toBeNull();
     hostsWrap.unmount();
@@ -631,6 +634,8 @@ describe('Stage 6 Track 1 Wave 1C — Security Hardening UI (SEC-P1-4 & SEC-P2-4
       attachTo: document.body,
     });
     await flushPromises();
+    document.body.querySelector<HTMLButtonElement>('[data-testid="enroll-mode-legacy"]')?.click();
+    await nextTick();
 
     const hostInput = document.body.querySelector<HTMLInputElement>(
       '[data-testid="enroll-hostname-input"]',
@@ -686,6 +691,8 @@ describe('Stage 6 Track 1 Wave 1C — Security Hardening UI (SEC-P1-4 & SEC-P2-4
       attachTo: document.body,
     });
     await flushPromises();
+    document.body.querySelector<HTMLButtonElement>('[data-testid="enroll-mode-legacy"]')?.click();
+    await nextTick();
     expect(document.body.querySelector('[data-testid="four-eyes-approval-bar"]')).toBeNull();
     const soloInput = document.body.querySelector<HTMLInputElement>(
       '[data-testid="enroll-hostname-input"]',
@@ -755,6 +762,8 @@ describe('Stage 6 Track 1 Wave 1C — Security Hardening UI (SEC-P1-4 & SEC-P2-4
       global: { plugins: [ui] },
       attachTo: document.body,
     });
+    await nextTick();
+    document.body.querySelector<HTMLButtonElement>('[data-testid="enroll-mode-legacy"]')?.click();
     await nextTick();
     const hostInput = document.body.querySelector<HTMLInputElement>(
       '[data-testid="enroll-hostname-input"]',

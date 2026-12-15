@@ -858,12 +858,13 @@ describe('Stage 4 Wave 2A Frontend — 4-Eyes UX, Deep Telemetry, Systemd Manage
     await hostsWrap.findAll('button').find((b) => b.text().trim() === 'Inspect')?.trigger('click');
     await flushPromises();
     document.body.querySelector<HTMLButtonElement>('[data-testid="drawer-open-pty-btn"]')?.click();
-    await flushPromises();
-    expect(openSpy).toHaveBeenCalledWith(
-      expect.objectContaining({
-        wsUrl: expect.stringContaining(`approval_request_id=${APR_APPROVED}`),
-      }),
-    );
+    await vi.waitFor(() => {
+      expect(openSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          wsUrl: expect.stringContaining(`approval_request_id=${APR_APPROVED}`),
+        }),
+      );
+    });
     hostsWrap.unmount();
   });
 

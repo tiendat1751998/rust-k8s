@@ -1418,7 +1418,8 @@ describe('Stage 5 M2 Wave 2C — Linux System Ops Frontend', () => {
     await flushPromises();
 
     const tabs = viewWrap.findAll('.underline-tabs [role="tab"]');
-    expect(tabs[tabs.length - 1]?.text()).toContain('System Ops');
+    expect(tabs).toHaveLength(3);
+    expect(tabs[tabs.length - 1]?.text()).toContain('Security, Certificates & Drift');
     const hostSelect = viewWrap.find<HTMLSelectElement>('[data-testid="sysops-host-select"]');
     expect(hostSelect.exists()).toBe(true);
     expect(hostSelect.element.value).toBe(NODE_2);

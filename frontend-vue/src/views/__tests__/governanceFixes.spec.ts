@@ -328,6 +328,8 @@ describe('T015 Round 1 Review Fixes', () => {
       attachTo: document.body,
     });
     await nextTick();
+    document.body.querySelector<HTMLButtonElement>('[data-testid="enroll-mode-legacy"]')?.click();
+    await nextTick();
     const hostInput = document.body.querySelector<HTMLInputElement>('.enroll-dialog input[type="text"]');
     if (hostInput) {
       hostInput.value = 'edge-09';
@@ -337,11 +339,9 @@ describe('T015 Round 1 Review Fixes', () => {
     document.body.querySelector('.enroll-form')?.dispatchEvent(new Event('submit', { cancelable: true }));
     await flushPromises();
     const dialogText = document.body.querySelector('.enroll-dialog')?.textContent ?? '';
-    expect(dialogText).toContain('/etc/k8s-agent/secrets.env');
-    expect(dialogText).toContain('chmod 0600');
-    expect(dialogText).toContain('CONTROL_PLANE_URL');
-    expect(dialogText).toContain('AGENT_AUTH_TOKEN');
+    expect(dialogText).not.toContain('/etc/k8s-agent/secrets.env');
     expect(dialogText).toContain('./deploy-agent.sh');
+    expect(dialogText).toContain('Zero-SSH Capability Leases');
     enrollWrapper.unmount();
   });
 

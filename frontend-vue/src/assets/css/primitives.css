@@ -141,8 +141,11 @@
     border-color: var(--color-status-offline);
   }
 
-  /* Recessed Tonal Inputs & Form Fields */
+  /* Recessed Tonal Inputs & Form Fields (single-column cap 520px; code/YAML editors stay full width) */
   .field-group { display: flex; flex-direction: column; gap: 8px; }
+  .field-group:not(.is-full-width) > :is(.input, .select, select:not([data-unstyled]), .input-unit-group, .input-secret-group) {
+    max-width: 520px;
+  }
   .field-label { font-size: var(--text-caption); font-weight: 500; color: var(--text-secondary); }
 
   .input,
@@ -836,14 +839,14 @@
   .badge-docker { background-color: var(--color-badge-docker-bg); border-color: var(--color-badge-docker-border); color: var(--color-badge-docker-fg); }
   .badge-agent { background-color: var(--color-badge-agent-bg); border-color: var(--color-badge-agent-border); color: var(--color-badge-agent-text); }
 
-  /* Operational Table (Unified hairline data plane, 36px mono header, 52px rows) */
+  /* Operational Table (Unified hairline data plane, 34px mono header, 38px compact rows) */
   .table-scroll-wrapper {
     position: relative;
     width: 100%;
     max-width: 100%;
     overflow-x: auto;
     background-color: var(--bg-surface);
-    border: 1px solid var(--border-whisper);
+    border: 1px solid var(--color-border-subtle);
     border-radius: var(--rounded-lg);
     box-shadow: var(--shadow-tonal-card);
   }
@@ -856,8 +859,8 @@
   }
 
   table.operational-table th {
-    height: 36px;
-    padding: 8px 16px;
+    height: 34px;
+    padding: 6px 14px;
     background-color: var(--bg-surface);
     border-bottom: 1px solid var(--color-border-subtle);
     font-family: var(--font-mono);
@@ -870,10 +873,11 @@
   }
 
   table.operational-table td {
-    height: 52px;
-    padding: 8px 16px;
+    height: 38px;
+    padding: 6px 14px;
     border-bottom: 1px solid var(--color-border-row);
     font-size: var(--text-caption);
+    font-variant-numeric: tabular-nums;
     color: var(--text-primary);
     vertical-align: middle;
     transition: background-color var(--duration-micro) var(--ease-fluid), box-shadow var(--duration-micro) var(--ease-fluid);
@@ -961,6 +965,13 @@
   }
 
   .mobile-only { display: none; }
+
+  @media (max-width: 1023.98px) {
+    .setting-row-h,
+    .setting-row-h.is-wide {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
 
   @media (min-width: 768px) and (max-width: 1023.98px) {
     .summary-strip {

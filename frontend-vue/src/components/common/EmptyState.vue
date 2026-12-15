@@ -34,14 +34,11 @@ withDefaults(
 
 <style scoped>
 .empty-panel {
-  padding: 36px 24px;
+  padding: 32px 24px;
   text-align: center;
   background-color: var(--surface-1);
-  background-image: var(--bg-dot-grid);
-  background-size: 20px 20px;
   border: 1px solid var(--color-border-subtle);
-  border-radius: var(--rounded-xl);
-  box-shadow: var(--shadow-card-specular);
+  border-radius: var(--rounded-lg);
   display: flex;
   flex-direction: column;
   align-items: center;

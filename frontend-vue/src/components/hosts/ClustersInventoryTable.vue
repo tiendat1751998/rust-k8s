@@ -21,8 +21,10 @@ const CLUSTER_KIND_LABELS: Record<string, string> = {
 };
 
 const AUTH_MODE_LABELS: Record<string, string> = {
+  host_local_kubeconfig: 'Zero-SSH Master Relay',
   kubeconfig: 'Kubeconfig',
   in_cluster_sa: 'In-Cluster SA',
+  eks_sts: 'AWS EKS STS',
   eks_iam: 'AWS EKS IAM',
 };
 

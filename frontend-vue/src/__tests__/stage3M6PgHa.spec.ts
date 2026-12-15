@@ -239,15 +239,17 @@ describe('Stage 3 M6-C PostgreSQL HA & Guarded Standby Promotion', () => {
     const wrapper = mount(HostsView, { global: { plugins: [router, ui] }, attachTo: document.body });
     await flushPromises();
 
-    // ?tab=inventory normalized cleanly and single primary tab bar includes PG HA
+    // ?tab=inventory normalized cleanly and UI v6 primary tab bar has 3 operational views
     expect(router.currentRoute.value.query.tab).toBe('hosts');
     const roleTabs = wrapper.findAll('[role="tab"]');
-    expect(roleTabs.map((t) => t.text())).toHaveLength(7);
+    expect(roleTabs.map((t) => t.text())).toHaveLength(3);
     expect(wrapper.find('[data-testid="hosts-view-inventory"]').exists()).toBe(false);
 
-    await roleTabs[3].trigger('click');
+    // Switch to Clusters & PG HA -> PostgreSQL HA sub-view
+    await roleTabs[1].trigger('click');
     await flushPromises();
-    expect(router.currentRoute.value.query.tab).toBe('pg-ha');
+    await wrapper.find('[data-testid="hosts-subtab-pg-ha"]').trigger('click');
+    await flushPromises();
 
     // First PG HA load fails -> alert banner + Retry restores list
     expect(wrapper.find('[role="alert"]').text()).toContain('pg-ha query timeout');

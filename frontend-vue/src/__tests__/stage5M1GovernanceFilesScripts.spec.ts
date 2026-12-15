@@ -469,9 +469,10 @@ describe('Stage 5 M1 Wave 2 — Flexible Governance, Host File Manager & Script 
     await nextTick();
     app.confirmSoloDirect();
     await flushPromises();
-    expect(seenCalls[0].url).toContain('/k8s-rescue/remediate');
-    expect(seenCalls[0].headers.has('X-Approval-Request-Id')).toBe(false);
-    expect(seenCalls[0].headers.has('X-Step-Up-Token')).toBe(false);
+    const remCall = seenCalls.find((c) => c.url.includes('/k8s-rescue/remediate'));
+    expect(remCall).toBeDefined();
+    expect(remCall!.headers.has('X-Approval-Request-Id')).toBe(false);
+    expect(remCall!.headers.has('X-Step-Up-Token')).toBe(false);
     remModal.unmount();
 
     const pgModal = mount(PromotePgStandbyModal, {
@@ -507,9 +508,10 @@ describe('Stage 5 M1 Wave 2 — Flexible Governance, Host File Manager & Script 
     await nextTick();
     app.confirmSoloDirect();
     await flushPromises();
-    expect(seenCalls[1].url).toContain('/promote');
-    expect(seenCalls[1].headers.has('X-Approval-Request-Id')).toBe(false);
-    expect(seenCalls[1].headers.has('X-Step-Up-Token')).toBe(false);
+    const promoteCall = seenCalls.find((c) => c.url.includes('/promote'));
+    expect(promoteCall).toBeDefined();
+    expect(promoteCall!.headers.has('X-Approval-Request-Id')).toBe(false);
+    expect(promoteCall!.headers.has('X-Step-Up-Token')).toBe(false);
     pgModal.unmount();
   });
 
@@ -1575,7 +1577,7 @@ describe('Stage 5 M1 Wave 2 — Flexible Governance, Host File Manager & Script 
       return jsonRes({ data: [] });
     });
 
-    // 1. Open HostDetailDrawer for Host #2 and click Files -> MUST open Files tab on NODE_2 (not NODE_1!)
+    // 1. Open NodeCockpitDrawer for Host #2 and switch to Files & Disk tab -> MUST open NODE_2 (not NODE_1!)
     const router = createAppRouter(createMemoryHistory());
     await router.push('/hosts');
     await router.isReady();
@@ -1589,18 +1591,18 @@ describe('Stage 5 M1 Wave 2 — Flexible Governance, Host File Manager & Script 
     expect(inspectBtns.length).toBeGreaterThanOrEqual(2);
     await inspectBtns[1].trigger('click');
     await flushPromises();
-    const drawerFilesBtn = document.body.querySelector<HTMLButtonElement>('[data-testid="detail-open-files-btn"]');
-    expect(drawerFilesBtn).not.toBeNull();
-    drawerFilesBtn!.click();
+    const cockpitFilesTab = document.body.querySelector<HTMLButtonElement>('[data-testid="cockpit-tab-files"]');
+    expect(cockpitFilesTab).not.toBeNull();
+    cockpitFilesTab!.click();
     await flushPromises();
     await nextTick();
 
-    const hostSelect = hostsView.find('[data-testid="files-host-select"]').element as HTMLSelectElement;
+    const hostSelect = document.body.querySelector<HTMLSelectElement>('[data-testid="files-host-select"]')!;
     expect(hostSelect.value).toBe(NODE_2);
     expect(listedNodes[0]).toBe(NODE_2);
 
     // 2. P1 #5: mkdir, upload, and delete sub-modals render error INSIDE the modal backdrop!
-    await hostsView.find('[data-testid="files-mkdir-btn"]').trigger('click');
+    document.body.querySelector<HTMLButtonElement>('[data-testid="files-mkdir-btn"]')!.click();
     await nextTick();
     const mkdirInput = document.body.querySelector<HTMLInputElement>('[data-testid="files-mkdir-name-input"]');
     mkdirInput!.value = 'blocked';
@@ -1617,7 +1619,7 @@ describe('Stage 5 M1 Wave 2 — Flexible Governance, Host File Manager & Script 
     await nextTick();
 
     // Delete sub-modal error
-    await hostsView.find('[data-testid="file-delete-nginx.conf"]').trigger('click');
+    document.body.querySelector<HTMLButtonElement>('[data-testid="file-delete-nginx.conf"]')?.click();
     await nextTick();
     document.body.querySelector<HTMLButtonElement>('[data-testid="files-delete-submit-btn"]')?.click();
     await nextTick();
@@ -1631,11 +1633,11 @@ describe('Stage 5 M1 Wave 2 — Flexible Governance, Host File Manager & Script 
     // Upload > 16 MiB rejected cleanly
     const oversized = new File([new Uint8Array(16)], 'huge.bin', { type: 'application/octet-stream' });
     Object.defineProperty(oversized, 'size', { value: MAX_HOST_FILE_TRANSFER_BYTES + 1 });
-    const uploadInput = hostsView.find('[data-testid="files-upload-input"]').element as HTMLInputElement;
+    const uploadInput = document.body.querySelector<HTMLInputElement>('[data-testid="files-upload-input"]')!;
     Object.defineProperty(uploadInput, 'files', { value: [oversized], configurable: true });
     uploadInput.dispatchEvent(new Event('change'));
     await flushPromises();
-    expect(hostsView.text()).toContain('exceeds the');
+    expect(document.body.textContent).toContain('exceeds the');
 
     // Valid small upload fails -> visible submodal error
     const okFile = new File(['hello=1\n'], 'ok.conf', { type: 'text/plain' });

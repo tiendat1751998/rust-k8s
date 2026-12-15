@@ -110,7 +110,7 @@ function isHostPtyAvailable(host: HostSummaryDto): boolean {
 }
 
 function ptyDisabledTooltip(host: HostSummaryDto): string | undefined {
-  if (!isHostPtyAvailable(host)) return 'Host PTY disabled on node (AGENT_ENABLE_HOST_SHELL=false)';
+  if (!isHostPtyAvailable(host)) return 'Host PTY requires a signed host_pty capability lease on this node';
   return props.isAdmin ? undefined : 'Admin role required for Host PTY';
 }
 
@@ -152,7 +152,14 @@ function hostMenuItems(host: HostSummaryDto) {
     </template>
     <template #cell-hostname="{ row }">
       <div class="host-cell">
-        <span class="font-semibold text-[var(--text-primary)]">{{ asHost(row).hostname }}</span>
+        <button
+          type="button"
+          class="host-name-link font-semibold text-[var(--text-primary)]"
+          :data-testid="`host-open-cockpit-${asHost(row).id}`"
+          @click="emit('inspect', asHost(row))"
+        >
+          {{ asHost(row).hostname }}
+        </button>
         <div class="host-id-row font-mono" @click.stop>
           <span class="sub-caption">{{ asHost(row).os_arch ?? '--' }} · {{ asHost(row).agent_version ?? '--' }} · {{ asHost(row).id.slice(0, 8) }}</span>
           <CopyButton :value="asHost(row).id" size="xs" aria-label="Copy node ID" />
@@ -264,6 +271,14 @@ function hostMenuItems(host: HostSummaryDto) {
 
 <style scoped>
 .host-cell, .tunnel-cell { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.host-name-link {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+.host-name-link:hover { color: var(--color-primary); text-decoration: underline; }
 .host-id-row { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
 .host-metrics-stack { display: flex; flex-direction: column; gap: 6px; min-width: 196px; }
 .host-metric-row { display: grid; grid-template-columns: 28px minmax(64px, 1fr) auto; align-items: center; gap: 8px; }

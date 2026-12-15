@@ -343,14 +343,14 @@ describe('Stage 3 M7-C K8s Node Rescue Workbench & Playbook SystemdOp', () => {
       document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
       await nextTick();
 
-      // Open HostDetailDrawer via Inspect -> click Quick Diagnostics "Open Rescue Workbench" -> closes HostDetailDrawer & opens K8sNodeRescueDrawer
+      // Open unified NodeCockpitDrawer via Inspect -> switch to K8s Rescue v2 tab (single drawer guarantee)
       const rows = shell.findAll('table.operational-table tbody tr');
       await rows[0].findAll('button').find((b) => b.text().trim() === 'Inspect')?.trigger('click');
       await nextTick();
       expect(document.body.querySelectorAll('.drawer-backdrop')).toHaveLength(1);
-      expect(document.body.textContent).toContain('Quick Diagnostics & Systemd');
+      expect(document.body.querySelector('[data-testid="node-cockpit-drawer"]')).not.toBeNull();
 
-      document.body.querySelector<HTMLButtonElement>('[data-testid="detail-open-rescue-btn"]')?.click();
+      document.body.querySelector<HTMLButtonElement>('[data-testid="cockpit-tab-k8s-rescue"]')?.click();
       await flushPromises();
       await nextTick();
 
@@ -841,6 +841,9 @@ describe('Stage 3 M7-C K8s Node Rescue Workbench & Playbook SystemdOp', () => {
       const url = String(input);
       if (url.includes('/api/v1/approvals')) {
         return Promise.resolve(jsonRes({ data: [], meta: { request_id: 'r-apr' } }));
+      }
+      if (url.includes('/capability-leases')) {
+        return Promise.resolve(jsonRes({ data: { node_id: NODE_K8S_1, active_lease: null, history: [] }, meta: { request_id: 'r-ls' } }));
       }
       remCount += 1;
       return new Promise<Response>(() => undefined);

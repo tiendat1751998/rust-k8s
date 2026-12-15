@@ -15,6 +15,7 @@ pub mod pg_ha;
 pub mod script_runner;
 pub mod sysops;
 pub mod token_file;
+pub mod zero_ssh;
 
 use core::fmt;
 use std::collections::HashMap;
@@ -85,6 +86,11 @@ pub use script_runner::{
 pub use sysops::SysOpsAgentConfig;
 #[cfg(any(test, feature = "test-support"))]
 pub use sysops::SysOpsBinOverrides;
+pub use zero_ssh::{
+    DEFAULT_ADMIN_KUBECONFIG_PATH, DEFAULT_AGENT_STATE_DIR, ZeroSshAgentConfig,
+    load_pinned_command_verify_pubkey, parse_verifying_key_hex,
+    persist_pinned_command_verify_pubkey, verify_or_pin_command_verify_pubkey,
+};
 
 pub const DEFAULT_HEALTH_PORT: u16 = 9100;
 pub const DEFAULT_DOCKER_SOCK_PATH: &str = "/var/run/docker.sock";
@@ -147,6 +153,7 @@ pub struct AgentConfig {
     pub etcd_backup: EtcdBackupConfig,
     pub git_deploy: GitDeployConfig,
     pub db_ops: DbOpsConfig,
+    pub zero_ssh: ZeroSshAgentConfig,
     pub log_filter: String,
     pub log_paths: Vec<LogSourceSpec>,
     pub log_paths_explicit: bool,
@@ -285,6 +292,7 @@ impl AgentConfig {
         let etcd_backup = etcd_backup::parse_etcd_backup_config(&mut map)?;
         let git_deploy = git_deploy::parse_git_deploy_config(&mut map)?;
         let db_ops = db_ops::parse_db_ops_config(&mut map)?;
+        let zero_ssh = zero_ssh::parse_zero_ssh_config(&mut map)?;
         let log_filter = logs::parse_log_filter(map.remove("RUST_LOG"))?;
         let (log_paths, log_paths_explicit) = logs::parse_log_paths(map.remove("AGENT_LOG_PATHS"))?;
         let log_archive = logs::parse_log_archive_config(&mut map, aws_region_fallback.as_deref())?;
@@ -395,6 +403,7 @@ impl AgentConfig {
             etcd_backup,
             git_deploy,
             db_ops,
+            zero_ssh,
             log_filter,
             log_paths,
             log_paths_explicit,
@@ -475,6 +484,7 @@ impl fmt::Debug for AgentConfig {
             .field("etcd_backup", &self.etcd_backup)
             .field("git_deploy", &self.git_deploy)
             .field("db_ops", &self.db_ops)
+            .field("zero_ssh", &self.zero_ssh)
             .field("aws_creds", &self.aws_creds)
             .field("log_filter", &self.log_filter)
             .field("log_paths", &self.log_paths)

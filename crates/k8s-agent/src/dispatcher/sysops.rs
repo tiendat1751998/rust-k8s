@@ -2,8 +2,11 @@
 
 #[cfg(any(test, feature = "test-support"))]
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use common::{AgentCommand, AgentResponse, ErrorCode, TunnelFrame};
+use common::{
+    AgentCommand, AgentResponse, ErrorCode, K8sRemediationAction, NodeLeaseCapability, TunnelFrame,
+};
 use tokio::sync::mpsc;
 
 use crate::baseline;
@@ -11,6 +14,7 @@ use crate::host_ops;
 #[cfg(any(test, feature = "test-support"))]
 use crate::k8s_relay::{K8sRelayConfig, K8sRelayProxy};
 use crate::pty_session::{self, PtyOpenOpts};
+use crate::rpc_auth::RpcExecutionContext;
 use crate::stream_dispatcher::StreamRegistry;
 #[cfg(any(test, feature = "test-support"))]
 use crate::sysops::SysOpsBinOverrides;
@@ -70,6 +74,7 @@ impl AgentDispatcher {
         &self,
         stream_id: u64,
         cmd: AgentCommand,
+        exec_ctx: &RpcExecutionContext,
         outbound: &mpsc::Sender<TunnelFrame>,
         streams: &StreamRegistry,
     ) -> DispatchOutcome {
@@ -92,8 +97,13 @@ impl AgentDispatcher {
                     .await
             }
             AgentCommand::SystemdOp { unit, action } => {
-                host_ops::systemd_op_with_allowlist(&unit, action, &self.allowed_systemd_units)
-                    .await
+                host_ops::systemd_op_with_allowlist_and_lease(
+                    &unit,
+                    action,
+                    &self.allowed_systemd_units,
+                    exec_ctx.has_capability(NodeLeaseCapability::SystemdMutate),
+                )
+                .await
             }
             AgentCommand::ListHostDisks {} => {
                 host_ops::list_host_disks(self.proc_root.clone()).await
@@ -110,7 +120,8 @@ impl AgentDispatcher {
                 pty_session::open_host_pty(
                     stream_id,
                     PtyOpenOpts {
-                        host_shell_enabled: self.host_shell_enabled,
+                        host_shell_enabled: self.host_shell_enabled
+                            || exec_ctx.has_capability(NodeLeaseCapability::HostPty),
                         cols,
                         rows,
                         max_duration: self.pty_max_duration,
@@ -121,7 +132,14 @@ impl AgentDispatcher {
                 )
                 .await
             }
-            AgentCommand::K8sApiProxy(req) => self.k8s_relay.execute(req).await,
+            AgentCommand::K8sApiProxy(req) => {
+                self.k8s_relay
+                    .execute_with_lease(
+                        req,
+                        exec_ctx.has_capability(NodeLeaseCapability::K8sLocalRelay),
+                    )
+                    .await
+            }
             AgentCommand::CaptureHostBaseline(req) => {
                 #[cfg(any(test, feature = "test-support"))]
                 let systemctl_override = self.systemctl_override.as_deref();
@@ -179,29 +197,49 @@ impl AgentDispatcher {
                 }
             }
             AgentCommand::RemediateK8sNode(req) => {
+                let Ok(_remediate_permit) = Arc::clone(&self.k8s_remediate_sem).try_acquire_owned()
+                else {
+                    return DispatchOutcome::handled(AgentResponse::Error {
+                        code: ErrorCode::Conflict,
+                        message: "another Kubernetes node remediation is already in progress"
+                            .to_owned(),
+                    });
+                };
+                let is_etcd_repair =
+                    matches!(req.action, K8sRemediationAction::RepairEtcdDataDir { .. });
+                let lease_granted =
+                    exec_ctx.has_capability(NodeLeaseCapability::K8sControlPlaneRescue);
                 #[cfg(any(test, feature = "test-support"))]
-                {
+                let rem_resp = {
                     let mut effective = self.k8s_rescue_overrides.clone().unwrap_or_default();
                     if effective.systemctl_bin.is_none() {
                         effective.systemctl_bin = self.systemctl_override.clone();
                     }
-                    crate::k8s_rescue::remediate_k8s_node_with_overrides(
+                    crate::k8s_rescue::remediate_k8s_node_with_overrides_and_lease(
                         req,
                         &self.k8s_rescue,
                         &self.allowed_systemd_units,
                         Some(&effective),
+                        lease_granted,
+                        Some(&self.state_dir),
+                        Some(&self.admin_kubeconfig_path),
                     )
                     .await
-                }
+                };
                 #[cfg(not(any(test, feature = "test-support")))]
-                {
-                    crate::k8s_rescue::remediate_k8s_node(
-                        req,
-                        &self.k8s_rescue,
-                        &self.allowed_systemd_units,
-                    )
-                    .await
+                let rem_resp = crate::k8s_rescue::remediate_k8s_node_with_lease(
+                    req,
+                    &self.k8s_rescue,
+                    &self.allowed_systemd_units,
+                    lease_granted,
+                    &self.state_dir,
+                    &self.admin_kubeconfig_path,
+                )
+                .await;
+                if is_etcd_repair && matches!(rem_resp, AgentResponse::K8sNodeRemediation(_)) {
+                    self.telemetry.trigger_discovery_refresh();
                 }
+                rem_resp
             }
             AgentCommand::InspectHostDeepTelemetry(req) => {
                 crate::host_telemetry::inspect_host_deep_telemetry(
@@ -223,14 +261,32 @@ impl AgentDispatcher {
             }
             AgentCommand::RunHostScript(req) => {
                 self.script_runner
-                    .run_script(req, streams.session_token())
+                    .run_script_with_lease(
+                        req,
+                        streams.session_token(),
+                        exec_ctx.has_capability(NodeLeaseCapability::ScriptRunner),
+                    )
                     .await
             }
             AgentCommand::CancelScriptRun { run_id } => self.script_runner.cancel_run(run_id),
             AgentCommand::SignalHostProcess(req) => self.sysops.signal_process(req).await,
             AgentCommand::InspectHostFirewall(req) => self.sysops.inspect_firewall(req).await,
-            AgentCommand::AddFirewallRule(req) => self.sysops.add_firewall_rule(req).await,
-            AgentCommand::DeleteFirewallRule(req) => self.sysops.delete_firewall_rule(req).await,
+            AgentCommand::AddFirewallRule(req) => {
+                self.sysops
+                    .add_firewall_rule_with_lease(
+                        req,
+                        exec_ctx.has_capability(NodeLeaseCapability::FirewallAndHardening),
+                    )
+                    .await
+            }
+            AgentCommand::DeleteFirewallRule(req) => {
+                self.sysops
+                    .delete_firewall_rule_with_lease(
+                        req,
+                        exec_ctx.has_capability(NodeLeaseCapability::FirewallAndHardening),
+                    )
+                    .await
+            }
             AgentCommand::ListHostPackages(req) => self.sysops.list_packages(req).await,
             AgentCommand::RefreshAptIndex(req) => self.sysops.refresh_apt_index(req).await,
             AgentCommand::UpgradeHostPackages(req) => self.sysops.upgrade_packages(req).await,
@@ -241,7 +297,14 @@ impl AgentDispatcher {
             AgentCommand::ReadHostNginxVhost(req) => self.sysops.read_nginx_vhost(req).await,
             AgentCommand::ApplyHostNginxVhost(req) => self.sysops.apply_nginx_vhost(req).await,
             AgentCommand::DeleteHostNginxVhost(req) => self.sysops.delete_nginx_vhost(req).await,
-            AgentCommand::IssueNginxTlsCert(req) => self.sysops.issue_nginx_tls_cert(req).await,
+            AgentCommand::IssueNginxTlsCert(req) => {
+                self.sysops
+                    .issue_nginx_tls_cert_with_lease(
+                        req,
+                        exec_ctx.has_capability(NodeLeaseCapability::CertbotIssue),
+                    )
+                    .await
+            }
             AgentCommand::InspectHostNginxTraffic(req) => {
                 self.sysops.inspect_nginx_traffic(req).await
             }
@@ -251,14 +314,38 @@ impl AgentDispatcher {
             AgentCommand::ReadKernelAndPriorityJournal(req) => {
                 self.diagnostics.read_kernel_and_priority_journal(req).await
             }
-            AgentCommand::InspectSysctl(req) => self.diagnostics.inspect_sysctl(req).await,
-            AgentCommand::ApplySysctlDropIn(req) => self.diagnostics.apply_sysctl_dropin(req).await,
+            AgentCommand::InspectSysctl(req) => {
+                self.diagnostics
+                    .inspect_sysctl_with_lease(
+                        req,
+                        exec_ctx.has_capability(NodeLeaseCapability::SysctlWrite),
+                    )
+                    .await
+            }
+            AgentCommand::ApplySysctlDropIn(req) => {
+                self.diagnostics
+                    .apply_sysctl_dropin_with_lease(
+                        req,
+                        exec_ctx.has_capability(NodeLeaseCapability::SysctlWrite),
+                    )
+                    .await
+            }
             AgentCommand::AuditHostSshAndUsers => self.diagnostics.audit_ssh_and_users().await,
-            AgentCommand::ApplyHostSecurityHardening(_) => AgentResponse::Error {
-                code: ErrorCode::InvalidInput,
-                message: "host security hardening is not yet enabled on this agent build"
-                    .to_owned(),
-            },
+            AgentCommand::ApplyHostSecurityHardening(req) => {
+                let dry_run = req.dry_run;
+                let res = self
+                    .sysops
+                    .apply_host_security_hardening(
+                        req,
+                        exec_ctx.has_capability(NodeLeaseCapability::FirewallAndHardening),
+                        swarm_active,
+                    )
+                    .await;
+                if !dry_run && matches!(res, AgentResponse::HostSecurityHardeningResult(_)) {
+                    self.telemetry.trigger_discovery_refresh();
+                }
+                res
+            }
             other => return DispatchOutcome::unhandled(other),
         };
         DispatchOutcome::handled(resp)

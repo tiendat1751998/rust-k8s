@@ -26,7 +26,11 @@ use url::Url;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::config::{AgentConfig, read_private_key_0600, read_regular_cert_pem};
+use crate::config::{
+    AgentConfig, read_private_key_0600, read_regular_cert_pem, verify_or_pin_command_verify_pubkey,
+};
+use ed25519_dalek::VerifyingKey;
+use serde::Deserialize;
 
 pub const DEFAULT_MTLS_RENEW_RATIO_PCT: u8 = 50;
 pub const MIN_MTLS_RENEW_RATIO_PCT: u8 = 10;
@@ -47,6 +51,15 @@ pub struct MtlsIdentity {
     pub ca_chain_pem: String,
     pub not_before: DateTime<Utc>,
     pub not_after: DateTime<Utc>,
+    pub command_verify_pubkey: Option<VerifyingKey>,
+}
+
+#[derive(Deserialize)]
+struct EnrollResponseWire {
+    #[serde(flatten)]
+    enroll: AgentEnrollResponse,
+    #[serde(default)]
+    command_verify_pubkey_hex: Option<String>,
 }
 
 impl fmt::Debug for MtlsIdentity {
@@ -202,12 +215,21 @@ pub async fn bootstrap_mtls_identity(config: &AgentConfig) -> anyhow::Result<Opt
             body.chars().take(256).collect::<String>()
         );
     }
-    let env: ApiEnvelope<AgentEnrollResponse> =
+    let env: ApiEnvelope<EnrollResponseWire> =
         resp.json().await.context("decoding AgentEnrollResponse")?;
+    let env_pinned_pubkey = if config.zero_ssh.command_verify_pubkey_from_env {
+        config.zero_ssh.command_verify_pubkey
+    } else {
+        None
+    };
     let identity = validate_and_persist_response(
         &config.mtls_cert_dir,
+        &config.zero_ssh.state_dir,
         config.workspace_id,
-        env.data,
+        None,
+        env.data.enroll,
+        env.data.command_verify_pubkey_hex,
+        env_pinned_pubkey,
         &key,
         key_pem,
     )
@@ -260,12 +282,21 @@ pub async fn renew_once(
             body.chars().take(256).collect::<String>()
         );
     }
-    let env: ApiEnvelope<AgentEnrollResponse> =
+    let env: ApiEnvelope<EnrollResponseWire> =
         resp.json().await.context("decoding AgentEnrollResponse")?;
+    let env_pinned_pubkey = if config.zero_ssh.command_verify_pubkey_from_env {
+        config.zero_ssh.command_verify_pubkey
+    } else {
+        None
+    };
     let renewed = validate_and_persist_response(
         &config.mtls_cert_dir,
+        &config.zero_ssh.state_dir,
         config.workspace_id,
-        env.data,
+        Some(current.node_id),
+        env.data.enroll,
+        env.data.command_verify_pubkey_hex,
+        env_pinned_pubkey,
         &new_key,
         new_key_pem,
     )
@@ -320,10 +351,15 @@ pub fn spawn_renewal_task(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn validate_and_persist_response(
     cert_dir: &Path,
+    state_dir: &Path,
     expected_ws: WorkspaceId,
+    expected_node_id: Option<NodeId>,
     resp: AgentEnrollResponse,
+    command_verify_pubkey_hex: Option<String>,
+    env_pinned_pubkey: Option<VerifyingKey>,
     expected_key: &P256SigningKey,
     key_pem: Zeroizing<String>,
 ) -> anyhow::Result<MtlsIdentity> {
@@ -333,6 +369,14 @@ async fn validate_and_persist_response(
         resp.workspace_id,
         expected_ws
     );
+    if let Some(expected_nid) = expected_node_id {
+        ensure!(
+            resp.node_id == expected_nid,
+            "control-plane renewal returned node_id {} != pinned {}",
+            resp.node_id,
+            expected_nid
+        );
+    }
     verify_cert_matches_key(&resp.cert_pem, expected_key)
         .map_err(|e| anyhow::anyhow!("issued leaf certificate SPKI mismatch: {e}"))?;
     let meta = extract_cert_metadata(&resp.cert_pem)
@@ -347,14 +391,32 @@ async fn validate_and_persist_response(
     );
 
     let dir_owned = cert_dir.to_path_buf();
+    let state_dir_owned = state_dir.to_path_buf();
     let cert_clone = resp.cert_pem.clone();
     let key_clone = key_pem.clone();
     let ca_clone = resp.ca_chain_pem.clone();
-    tokio::task::spawn_blocking(move || {
-        persist_bundle_0600(&dir_owned, &cert_clone, &key_clone, &ca_clone)
-    })
-    .await
-    .context("persist mTLS cert bundle join failed")??;
+    let pinned_pubkey =
+        tokio::task::spawn_blocking(move || -> anyhow::Result<Option<VerifyingKey>> {
+            // Verify strict TOFU / env pin BEFORE persisting rotated certificates so a key mismatch fails closed.
+            let pinned = if let Some(ref pub_hex) = command_verify_pubkey_hex {
+                let trimmed = pub_hex.trim();
+                if !trimmed.is_empty() {
+                    Some(verify_or_pin_command_verify_pubkey(
+                        &state_dir_owned,
+                        env_pinned_pubkey,
+                        trimmed,
+                    )?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            persist_bundle_0600(&dir_owned, &cert_clone, &key_clone, &ca_clone)?;
+            Ok(pinned)
+        })
+        .await
+        .context("persist mTLS cert bundle join failed")??;
 
     Ok(MtlsIdentity {
         node_id: resp.node_id,
@@ -364,6 +426,7 @@ async fn validate_and_persist_response(
         ca_chain_pem: resp.ca_chain_pem,
         not_before: meta.not_before,
         not_after: meta.not_after,
+        command_verify_pubkey: pinned_pubkey,
     })
 }
 
@@ -410,6 +473,7 @@ fn load_identity_from_disk(
         ca_chain_pem,
         not_before: meta.not_before,
         not_after: meta.not_after,
+        command_verify_pubkey: None,
     })
 }
 

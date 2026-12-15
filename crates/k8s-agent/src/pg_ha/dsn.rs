@@ -8,7 +8,7 @@ use secrecy::SecretString;
 use url::Url;
 use zeroize::Zeroizing;
 
-use crate::backup::{BackupExecError, resolve_agent_secret};
+use crate::backup::{BackupExecError, resolve_agent_secret_with_unsealed};
 
 pub(super) const MAX_ERROR_MESSAGE_CHARS: usize = 1024;
 const MIN_SCRUB_SECRET_LEN: usize = 4;
@@ -100,22 +100,26 @@ pub(super) fn resolve_dsn_env(
     secret_ref: &SecretRefName,
     secrets_env_path: Option<&Path>,
     secret_overrides: Option<&HashMap<String, SecretString>>,
+    unsealed_secrets: Option<&BTreeMap<String, Zeroizing<String>>>,
 ) -> PgHaResult<(PgEnvPairs, SecretScrubContext)> {
-    let raw_dsn =
-        resolve_agent_secret(secret_ref, secrets_env_path, secret_overrides).map_err(|err| {
-            match err {
-                BackupExecError::SecretMissing(_)
-                | BackupExecError::InsecureSecretsFile(_)
-                | BackupExecError::InvalidInput(_) => (
-                    ErrorCode::InvalidInput,
-                    InStreamRedactor::redact_str(&err.to_string()),
-                ),
-                other => (
-                    ErrorCode::InternalError,
-                    InStreamRedactor::redact_str(&other.to_string()),
-                ),
-            }
-        })?;
+    let raw_dsn = resolve_agent_secret_with_unsealed(
+        secret_ref,
+        secrets_env_path,
+        secret_overrides,
+        unsealed_secrets,
+    )
+    .map_err(|err| match err {
+        BackupExecError::SecretMissing(_)
+        | BackupExecError::InsecureSecretsFile(_)
+        | BackupExecError::InvalidInput(_) => (
+            ErrorCode::InvalidInput,
+            InStreamRedactor::redact_str(&err.to_string()),
+        ),
+        other => (
+            ErrorCode::InternalError,
+            InStreamRedactor::redact_str(&other.to_string()),
+        ),
+    })?;
 
     let env_pairs = extract_psql_env(&raw_dsn)?;
     let scrub_ctx = SecretScrubContext::from_dsn_and_env(raw_dsn, &env_pairs);

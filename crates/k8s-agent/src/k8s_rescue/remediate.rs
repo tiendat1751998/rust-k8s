@@ -1,5 +1,6 @@
 //! Fail-closed, shell-free Kubernetes node rescue remediation executor (`RemediateK8sNode`).
 
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -14,10 +15,14 @@ use crate::config::k8s_rescue::{
     DEFAULT_K8S_RESCUE_KUBEADM_TIMEOUT, DEFAULT_K8S_RESCUE_REMEDIATE_STD_TIMEOUT,
     PRUNE_MAX_CONTAINERS,
 };
-use crate::host_ops::{build_systemctl_args, validate_systemd_unit_policy};
+use crate::config::zero_ssh::{DEFAULT_ADMIN_KUBECONFIG_PATH, DEFAULT_AGENT_STATE_DIR};
+use crate::host_ops::{
+    build_systemctl_args, validate_systemd_unit_denylist_only, validate_systemd_unit_policy,
+};
 
 #[cfg(any(test, feature = "test-support"))]
 use super::K8sRescueOverrides;
+use super::etcd_repair::{EtcdRepairPaths, execute_repair_etcd_data_dir};
 use super::{
     CriStateKind, MAX_SUMMARY_BYTES, crictl_prefix_args, err_resp, remaining_budget,
     run_cmd_mapped, sanitize_single_line_bytes, sanitize_text_block_bytes,
@@ -25,6 +30,8 @@ use super::{
 
 const MAX_CONTAINER_ID_LEN: usize = 128;
 const REMEDIATE_LABEL: &str = "remediation";
+const CLOSED_K8S_RESTART_UNITS: [&str; 3] =
+    ["kubelet.service", "containerd.service", "etcd.service"];
 
 #[derive(Default)]
 struct RemediateOpts<'a> {
@@ -33,6 +40,10 @@ struct RemediateOpts<'a> {
     kubeadm_bin: Option<&'a str>,
     swapoff_bin: Option<&'a str>,
     remediate_timeout: Option<Duration>,
+    lease_granted: bool,
+    state_dir: Option<&'a Path>,
+    admin_kubeconfig_path: Option<&'a Path>,
+    etcd_repair_paths: Option<&'a EtcdRepairPaths>,
 }
 
 /// Executes a fail-closed, allowlisted Kubernetes node remediation action without shell invocation.
@@ -44,6 +55,24 @@ pub async fn remediate_k8s_node(
     remediate_k8s_node_inner(req, cfg, allowed_systemd_units, RemediateOpts::default()).await
 }
 
+/// Executes a Kubernetes node remediation honoring an optional signed `K8sControlPlaneRescue` lease.
+pub async fn remediate_k8s_node_with_lease(
+    req: RemediateK8sNodeRequest,
+    cfg: &K8sRescueAgentConfig,
+    allowed_systemd_units: &[String],
+    lease_granted: bool,
+    state_dir: &Path,
+    admin_kubeconfig_path: &Path,
+) -> AgentResponse {
+    let opts = RemediateOpts {
+        lease_granted,
+        state_dir: Some(state_dir),
+        admin_kubeconfig_path: Some(admin_kubeconfig_path),
+        ..RemediateOpts::default()
+    };
+    remediate_k8s_node_inner(req, cfg, allowed_systemd_units, opts).await
+}
+
 /// Test-only entrypoint permitting CLI binary and timeout overrides without mutating global env.
 #[cfg(any(test, feature = "test-support"))]
 pub async fn remediate_k8s_node_with_overrides(
@@ -52,6 +81,29 @@ pub async fn remediate_k8s_node_with_overrides(
     allowed_systemd_units: &[String],
     overrides: Option<&K8sRescueOverrides>,
 ) -> AgentResponse {
+    remediate_k8s_node_with_overrides_and_lease(
+        req,
+        cfg,
+        allowed_systemd_units,
+        overrides,
+        false,
+        None,
+        None,
+    )
+    .await
+}
+
+/// Test-only entrypoint permitting CLI/path overrides plus explicit signed capability lease flag.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn remediate_k8s_node_with_overrides_and_lease(
+    req: RemediateK8sNodeRequest,
+    cfg: &K8sRescueAgentConfig,
+    allowed_systemd_units: &[String],
+    overrides: Option<&K8sRescueOverrides>,
+    lease_granted: bool,
+    state_dir: Option<&Path>,
+    admin_kubeconfig_path: Option<&Path>,
+) -> AgentResponse {
     let opts = overrides
         .map(|o| RemediateOpts {
             systemctl_bin: o.systemctl_bin.as_deref(),
@@ -59,8 +111,17 @@ pub async fn remediate_k8s_node_with_overrides(
             kubeadm_bin: o.kubeadm_bin.as_deref(),
             swapoff_bin: o.swapoff_bin.as_deref(),
             remediate_timeout: o.remediate_timeout,
+            lease_granted,
+            state_dir,
+            admin_kubeconfig_path,
+            etcd_repair_paths: o.etcd_repair_paths.as_ref(),
         })
-        .unwrap_or_default();
+        .unwrap_or(RemediateOpts {
+            lease_granted,
+            state_dir,
+            admin_kubeconfig_path,
+            ..RemediateOpts::default()
+        });
     remediate_k8s_node_inner(req, cfg, allowed_systemd_units, opts).await
 }
 
@@ -74,11 +135,11 @@ async fn remediate_k8s_node_inner(
         return err_resp(ErrorCode::InvalidInput, &err.to_string());
     }
     let action_name = req.action.as_allowlist_name();
-    if !cfg.allowed_remediations.contains(action_name) {
+    if !opts.lease_granted && !cfg.allowed_remediations.contains(action_name) {
         return err_resp(
             ErrorCode::Forbidden,
             &format!(
-                "remediation '{action_name}' is not enabled in AGENT_ALLOWED_K8S_REMEDIATIONS"
+                "remediation '{action_name}' requires a signed K8sControlPlaneRescue lease or AGENT_ALLOWED_K8S_REMEDIATIONS"
             ),
         );
     }
@@ -96,6 +157,7 @@ async fn remediate_k8s_node_inner(
                     opts.systemctl_bin.unwrap_or("systemctl"),
                     unit,
                     allowed_systemd_units,
+                    opts.lease_granted,
                     std_timeout,
                 )
                 .await
@@ -125,10 +187,25 @@ async fn remediate_k8s_node_inner(
                 .unwrap_or(DEFAULT_K8S_RESCUE_KUBEADM_TIMEOUT);
             exec_renew_kubeadm_certs(opts.kubeadm_bin.unwrap_or("kubeadm"), dry_run, timeout).await
         }
-        K8sRemediationAction::RepairEtcdDataDir { .. } => Err((
-            ErrorCode::InvalidInput,
-            "repair_etcd_data_dir remediation is not yet enabled on this agent build".to_owned(),
-        )),
+        K8sRemediationAction::RepairEtcdDataDir {
+            allow_clean_rebootstrap_on_unrecoverable,
+        } => {
+            let owned_paths;
+            let repair_paths = if let Some(custom) = opts.etcd_repair_paths {
+                custom
+            } else {
+                let state_dir = opts
+                    .state_dir
+                    .unwrap_or_else(|| Path::new(DEFAULT_AGENT_STATE_DIR));
+                let admin_kc = opts
+                    .admin_kubeconfig_path
+                    .unwrap_or_else(|| Path::new(DEFAULT_ADMIN_KUBECONFIG_PATH));
+                owned_paths = EtcdRepairPaths::from_agent_paths(cfg, state_dir, admin_kc);
+                &owned_paths
+            };
+            execute_repair_etcd_data_dir(repair_paths, allow_clean_rebootstrap_on_unrecoverable)
+                .await
+        }
     };
 
     let (dry_run, summary, output) = match outcome {
@@ -159,11 +236,25 @@ async fn exec_restart_unit(
     systemctl_bin: &str,
     unit_name: &str,
     allowed_systemd_units: &[String],
+    lease_granted: bool,
     timeout: Duration,
 ) -> Result<(bool, String, String), (ErrorCode, String)> {
+    if !CLOSED_K8S_RESTART_UNITS.contains(&unit_name) {
+        return Err((
+            ErrorCode::Forbidden,
+            format!("unit '{unit_name}' is outside the closed K8s rescue restart allowlist"),
+        ));
+    }
     let unit = ValidatedUnitName::parse(unit_name)
         .map_err(|e| (ErrorCode::InvalidInput, e.to_string()))?;
-    validate_systemd_unit_policy(&unit, allowed_systemd_units)?;
+    // Always enforce immutable permanent denylist (ssh/sshd/openssh/k8s-agent).
+    validate_systemd_unit_denylist_only(&unit)?;
+    // Fix double-gate bug: when a K8sControlPlaneRescue lease is active OR AGENT_ALLOWED_SYSTEMD_UNITS
+    // is empty, do NOT reject the closed 3-unit K8s rescue restart allowlist. When no lease is active
+    // and an explicit non-empty AGENT_ALLOWED_SYSTEMD_UNITS restriction is configured, still respect it.
+    if !lease_granted && !allowed_systemd_units.is_empty() {
+        validate_systemd_unit_policy(&unit, allowed_systemd_units)?;
+    }
     let arg_refs = build_systemctl_args(&unit, SystemdAction::Restart);
     let args = [arg_refs[0].to_owned(), arg_refs[1].to_owned()];
     let out = run_cmd_mapped(systemctl_bin, &args, timeout).await?;

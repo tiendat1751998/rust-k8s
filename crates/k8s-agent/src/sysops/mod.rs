@@ -2,6 +2,7 @@
 
 pub mod certbot;
 pub mod firewall;
+pub mod hardening;
 pub mod nginx;
 pub mod nginx_dns;
 mod nginx_fs;
@@ -20,12 +21,12 @@ use std::time::Duration;
 
 use common::{
     AddFirewallRuleRequest, AgentResponse, ApplyHostNginxVhostRequest, DeleteFirewallRuleRequest,
-    DeleteHostNginxVhostRequest, DeleteManagedCronJobRequest, ErrorCode, InStreamRedactor,
-    InspectHostFirewallRequest, InspectHostNginxRequest, InspectHostNginxTrafficRequest,
-    IssueNginxTlsCertRequest, ListHostPackagesRequest, ListHostSchedulesRequest,
-    MAX_SYSOPS_OUTPUT_BYTES, QueryHostNginxLogsRequest, ReadHostNginxVhostRequest,
-    RefreshAptIndexRequest, SignalHostProcessRequest, UpgradeHostPackagesRequest,
-    UpsertManagedCronJobRequest,
+    DeleteHostNginxVhostRequest, DeleteManagedCronJobRequest, ErrorCode,
+    HostSecurityHardeningRequest, InStreamRedactor, InspectHostFirewallRequest,
+    InspectHostNginxRequest, InspectHostNginxTrafficRequest, IssueNginxTlsCertRequest,
+    ListHostPackagesRequest, ListHostSchedulesRequest, MAX_SYSOPS_OUTPUT_BYTES,
+    QueryHostNginxLogsRequest, ReadHostNginxVhostRequest, RefreshAptIndexRequest,
+    SignalHostProcessRequest, UpgradeHostPackagesRequest, UpsertManagedCronJobRequest,
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
@@ -48,6 +49,7 @@ const MAX_ERR_DETAIL_BYTES: usize = 1024;
 pub struct HostSysOpsService {
     pub(crate) cfg: SysOpsAgentConfig,
     pub(crate) proc_root: PathBuf,
+    pub(crate) allow_host_hardening: bool,
     pub(crate) apt_sem: Arc<Semaphore>,
     pub(crate) nginx_sem: Arc<Semaphore>,
     pub(crate) ufw_sem: Arc<Semaphore>,
@@ -59,6 +61,7 @@ impl HostSysOpsService {
         Self {
             cfg: config.sysops.clone(),
             proc_root: config.proc_root.clone(),
+            allow_host_hardening: config.zero_ssh.allow_host_hardening,
             apt_sem: Arc::new(Semaphore::new(1)),
             nginx_sem: Arc::new(Semaphore::new(1)),
             ufw_sem: Arc::new(Semaphore::new(1)),
@@ -92,17 +95,50 @@ impl HostSysOpsService {
     }
 
     pub async fn add_firewall_rule(&self, req: AddFirewallRuleRequest) -> AgentResponse {
-        if !self.cfg.allow_firewall {
+        self.add_firewall_rule_with_lease(req, false).await
+    }
+
+    pub async fn add_firewall_rule_with_lease(
+        &self,
+        req: AddFirewallRuleRequest,
+        lease_granted: bool,
+    ) -> AgentResponse {
+        if !self.cfg.allow_firewall && !lease_granted {
             return disabled_err("firewall");
         }
         firewall::add_firewall_rule(&self.cfg, &self.ufw_sem, req).await
     }
 
     pub async fn delete_firewall_rule(&self, req: DeleteFirewallRuleRequest) -> AgentResponse {
-        if !self.cfg.allow_firewall {
+        self.delete_firewall_rule_with_lease(req, false).await
+    }
+
+    pub async fn delete_firewall_rule_with_lease(
+        &self,
+        req: DeleteFirewallRuleRequest,
+        lease_granted: bool,
+    ) -> AgentResponse {
+        if !self.cfg.allow_firewall && !lease_granted {
             return disabled_err("firewall");
         }
         firewall::delete_firewall_rule(&self.cfg, &self.ufw_sem, req).await
+    }
+
+    pub async fn apply_host_security_hardening(
+        &self,
+        req: HostSecurityHardeningRequest,
+        lease_granted: bool,
+        swarm_active: bool,
+    ) -> AgentResponse {
+        hardening::apply_host_security_hardening(
+            &self.cfg,
+            &self.ufw_sem,
+            req,
+            self.allow_host_hardening,
+            lease_granted,
+            swarm_active,
+        )
+        .await
     }
 
     pub async fn list_packages(&self, _req: ListHostPackagesRequest) -> AgentResponse {
@@ -195,10 +231,19 @@ impl HostSysOpsService {
     }
 
     pub async fn issue_nginx_tls_cert(&self, req: IssueNginxTlsCertRequest) -> AgentResponse {
-        if !self.cfg.allow_nginx {
+        self.issue_nginx_tls_cert_with_lease(req, false).await
+    }
+
+    pub async fn issue_nginx_tls_cert_with_lease(
+        &self,
+        req: IssueNginxTlsCertRequest,
+        lease_granted: bool,
+    ) -> AgentResponse {
+        if !self.cfg.allow_nginx && !lease_granted {
             return disabled_err("nginx");
         }
-        certbot::issue_nginx_tls_cert(&self.cfg, &self.nginx_sem, req).await
+        certbot::issue_nginx_tls_cert_with_lease(&self.cfg, &self.nginx_sem, req, lease_granted)
+            .await
     }
 
     pub async fn inspect_nginx_traffic(

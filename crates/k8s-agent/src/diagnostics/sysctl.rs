@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use crate::config::SysOpsAgentConfig;
 use crate::config::sysops::{SYSCTL_APPLY_TIMEOUT, SYSOPS_DEFAULT_FILE_MODE};
-use crate::sysops::{busy_err, run_sysops_command, truncate_utf8_bytes};
+use crate::sysops::{SysOpsCmdError, busy_err, run_sysops_command, truncate_utf8_bytes};
 
 const INSPECT_SUBTREES: [&str; 4] = ["net", "vm", "fs", "kernel"];
 const WRITABLE_PREFIXES: [&str; 3] = ["net.", "vm.", "fs."];
@@ -50,11 +50,13 @@ pub(crate) fn is_writable_sysctl_key(key: &str) -> bool {
     !DENYLISTED_WRITABLE_KEYS.contains(&key)
 }
 
-/// Inspects `/proc/sys/{net,vm,fs,kernel}` safely (`O_NOFOLLOW`, `<= 256` entries, `<= 256B` value).
-pub(super) async fn inspect_sysctl(
+/// Inspects `/proc/sys/{net,vm,fs,kernel}` safely (`O_NOFOLLOW`, `<= 256` entries, `<= 256B` value),
+/// honoring an optional signed `SysctlWrite` lease for `writable` reporting.
+pub(super) async fn inspect_sysctl_with_lease(
     proc_root: &Path,
     cfg: &SysOpsAgentConfig,
     req: InspectSysctlRequest,
+    lease_granted: bool,
 ) -> AgentResponse {
     if let Err(err) = req.validate() {
         return AgentResponse::Error {
@@ -65,7 +67,7 @@ pub(super) async fn inspect_sysctl(
 
     let proc_root = proc_root.to_path_buf();
     let dropin_dir = cfg.sysctl_dropin_dir.clone();
-    let allow_write = cfg.allow_sysctl_write;
+    let allow_write = cfg.allow_sysctl_write || lease_granted;
 
     let res = tokio::task::spawn_blocking(move || {
         inspect_sysctl_blocking(&proc_root, &dropin_dir, allow_write, &req)
@@ -90,13 +92,16 @@ pub(super) async fn inspect_sysctl(
     }
 }
 
-/// Applies validated `sysctl` entries atomically to `99-k8sagents-managed.conf` with full file + live kernel rollback on failure.
-pub(super) async fn apply_sysctl_dropin(
+/// Applies validated `sysctl` entries atomically to `99-k8sagents-managed.conf` with full file + live
+/// kernel rollback on failure, honoring an optional signed `SysctlWrite` lease, Debian `/usr/sbin/sysctl`
+/// PATH search, and direct `/proc/sys` fallback when `sysctl` binary is absent.
+pub(super) async fn apply_sysctl_dropin_with_lease(
     proc_root: &Path,
     cfg: &SysOpsAgentConfig,
     sysctl_sem: &Arc<Semaphore>,
     req: ApplySysctlDropInRequest,
     sysctl_bin: &str,
+    lease_granted: bool,
 ) -> AgentResponse {
     if let Err(err) = req.validate() {
         return AgentResponse::Error {
@@ -105,11 +110,11 @@ pub(super) async fn apply_sysctl_dropin(
         };
     }
 
-    if !cfg.allow_sysctl_write {
+    if !cfg.allow_sysctl_write && !lease_granted {
         return AgentResponse::Error {
             code: ErrorCode::Forbidden,
             message:
-                "sysctl mutations are disabled fail-closed (AGENT_ALLOW_SYSCTL_WRITE is false)"
+                "sysctl mutations require a signed SysctlWrite lease or AGENT_ALLOW_SYSCTL_WRITE=true"
                     .to_owned(),
         };
     }
@@ -130,6 +135,7 @@ pub(super) async fn apply_sysctl_dropin(
         return busy_err("sysctl");
     };
 
+    let resolved_sysctl = resolve_sysctl_binary(sysctl_bin);
     let dropin_path = cfg.sysctl_dropin_dir.join(MANAGED_SYSCTL_FILENAME);
     let dropin_path_str = dropin_path.to_string_lossy().into_owned();
 
@@ -148,11 +154,48 @@ pub(super) async fn apply_sysctl_dropin(
         for kv in &req.entries {
             args.push(format!("{}={}", kv.key, kv.value));
         }
-        return match run_sysops_command(cfg, sysctl_bin, &args, &[], SYSCTL_APPLY_TIMEOUT).await {
+        return match run_sysops_command(cfg, &resolved_sysctl, &args, &[], SYSCTL_APPLY_TIMEOUT)
+            .await
+        {
             Ok(out) if out.success => finish_apply_response(req.entries, dropin_path_str, false),
+            Err(SysOpsCmdError::NotFound(_)) => {
+                let proc_w = proc_root.to_path_buf();
+                let entries_w = req.entries.clone();
+                let fallback_res = tokio::task::spawn_blocking(move || {
+                    write_live_sysctl_values_to_proc(&proc_w, &entries_w)
+                })
+                .await;
+                match fallback_res {
+                    Ok(Ok(())) => finish_apply_response(req.entries, dropin_path_str, false),
+                    Ok(Err(err_msg)) => {
+                        let live_note = if !live_snapshot.is_empty() {
+                            restore_live_sysctl_values(
+                                proc_root,
+                                cfg,
+                                &resolved_sysctl,
+                                &live_snapshot,
+                            )
+                            .await
+                        } else {
+                            String::new()
+                        };
+                        AgentResponse::Error {
+                            code: ErrorCode::InternalError,
+                            message: format!(
+                                "direct /proc/sys fallback failed: {err_msg}{live_note}"
+                            ),
+                        }
+                    }
+                    Err(join_err) => AgentResponse::Error {
+                        code: ErrorCode::InternalError,
+                        message: format!("direct /proc/sys fallback task failed: {join_err}"),
+                    },
+                }
+            }
             other => {
                 let live_note = if req.entries.len() > 1 && !live_snapshot.is_empty() {
-                    restore_live_sysctl_values(cfg, sysctl_bin, &live_snapshot).await
+                    restore_live_sysctl_values(proc_root, cfg, &resolved_sysctl, &live_snapshot)
+                        .await
                 } else {
                     String::new()
                 };
@@ -166,7 +209,7 @@ pub(super) async fn apply_sysctl_dropin(
                         ),
                     },
                     Err(err) => {
-                        let (code, msg) = err.into_err(sysctl_bin);
+                        let (code, msg) = err.into_err(&resolved_sysctl);
                         AgentResponse::Error {
                             code,
                             message: format!("{msg}{live_note}"),
@@ -195,11 +238,61 @@ pub(super) async fn apply_sysctl_dropin(
     };
 
     let apply_args = vec!["-p".to_owned(), dropin_path_str.clone()];
-    let apply_res =
-        run_sysops_command(cfg, sysctl_bin, &apply_args, &[], SYSCTL_APPLY_TIMEOUT).await;
+    let apply_res = run_sysops_command(
+        cfg,
+        &resolved_sysctl,
+        &apply_args,
+        &[],
+        SYSCTL_APPLY_TIMEOUT,
+    )
+    .await;
 
     match apply_res {
         Ok(out) if out.success => finish_apply_response(req.entries, dropin_path_str, true),
+        Err(SysOpsCmdError::NotFound(_)) => {
+            let proc_w = proc_root.to_path_buf();
+            let entries_w = req.entries.clone();
+            let fallback_res = tokio::task::spawn_blocking(move || {
+                write_live_sysctl_values_to_proc(&proc_w, &entries_w)
+            })
+            .await;
+            match fallback_res {
+                Ok(Ok(())) => finish_apply_response(req.entries, dropin_path_str, true),
+                Ok(Err(err_msg)) => {
+                    let dir_rb = cfg.sysctl_dropin_dir.clone();
+                    let rb_res = tokio::task::spawn_blocking(move || {
+                        rollback_managed_dropin_blocking(&dir_rb, staged)
+                    })
+                    .await;
+                    let mut rollback_note = match rb_res {
+                        Ok(Ok(())) => "managed drop-in atomically rolled back".to_owned(),
+                        Ok(Err(e)) => format!("rollback file restore failed: {e}"),
+                        Err(e) => format!("rollback task panicked: {e}"),
+                    };
+                    if !live_snapshot.is_empty() {
+                        rollback_note.push_str(
+                            &restore_live_sysctl_values(
+                                proc_root,
+                                cfg,
+                                &resolved_sysctl,
+                                &live_snapshot,
+                            )
+                            .await,
+                        );
+                    }
+                    AgentResponse::Error {
+                        code: ErrorCode::InternalError,
+                        message: format!(
+                            "direct /proc/sys fallback failed: {err_msg} ({rollback_note})"
+                        ),
+                    }
+                }
+                Err(join_err) => AgentResponse::Error {
+                    code: ErrorCode::InternalError,
+                    message: format!("direct /proc/sys fallback task failed: {join_err}"),
+                },
+            }
+        }
         other => {
             let had_prior = staged.prior_bytes.is_some();
             let dir_rb = cfg.sysctl_dropin_dir.clone();
@@ -215,8 +308,14 @@ pub(super) async fn apply_sysctl_dropin(
             };
 
             if had_prior {
-                match run_sysops_command(cfg, sysctl_bin, &apply_args, &[], SYSCTL_APPLY_TIMEOUT)
-                    .await
+                match run_sysops_command(
+                    cfg,
+                    &resolved_sysctl,
+                    &apply_args,
+                    &[],
+                    SYSCTL_APPLY_TIMEOUT,
+                )
+                .await
                 {
                     Ok(re) if re.success => {
                         rollback_note.push_str("; prior sysctl profile re-applied");
@@ -234,8 +333,10 @@ pub(super) async fn apply_sysctl_dropin(
             }
 
             if !live_snapshot.is_empty() {
-                rollback_note
-                    .push_str(&restore_live_sysctl_values(cfg, sysctl_bin, &live_snapshot).await);
+                rollback_note.push_str(
+                    &restore_live_sysctl_values(proc_root, cfg, &resolved_sysctl, &live_snapshot)
+                        .await,
+                );
             }
 
             match other {
@@ -248,7 +349,7 @@ pub(super) async fn apply_sysctl_dropin(
                     ),
                 },
                 Err(err) => {
-                    let (code, msg) = err.into_err(sysctl_bin);
+                    let (code, msg) = err.into_err(&resolved_sysctl);
                     AgentResponse::Error {
                         code,
                         message: format!("{msg} ({rollback_note})"),
@@ -257,6 +358,77 @@ pub(super) async fn apply_sysctl_dropin(
             }
         }
     }
+}
+
+/// Resolves Debian/Linux `sysctl` binary path (`/usr/sbin/sysctl` -> `/sbin/sysctl` -> `/usr/bin/sysctl` -> `/bin/sysctl` -> fallback).
+pub(crate) fn resolve_sysctl_binary(requested: &str) -> String {
+    if requested != "sysctl" {
+        return requested.to_owned();
+    }
+    for candidate in [
+        "/usr/sbin/sysctl",
+        "/sbin/sysctl",
+        "/usr/bin/sysctl",
+        "/bin/sysctl",
+    ] {
+        if Path::new(candidate).is_file() {
+            return candidate.to_owned();
+        }
+    }
+    requested.to_owned()
+}
+
+fn write_live_sysctl_values_to_proc(
+    proc_root: &Path,
+    entries: &[common::SysctlKeyValue],
+) -> Result<(), String> {
+    let sys_root = proc_root.join("sys");
+    for kv in entries {
+        let rel_path: PathBuf = kv.key.split('.').collect();
+        let full_path = sys_root.join(rel_path);
+        let mut file = open_regular_write_nofollow(&full_path).map_err(|err| {
+            format!(
+                "opening `{}` for sysctl key `{}` failed: {err}",
+                full_path.display(),
+                kv.key
+            )
+        })?;
+        file.write_all(format!("{}\n", kv.value).as_bytes())
+            .map_err(|err| format!("writing sysctl key `{}` failed: {err}", kv.key))?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn open_regular_write_nofollow(path: &Path) -> io::Result<File> {
+    use rustix::fs::{CWD, FileType, Mode, OFlags, fstat, openat};
+    let fd = openat(
+        CWD,
+        path,
+        OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|err| io::Error::from_raw_os_error(err.raw_os_error()))?;
+    let st = fstat(&fd).map_err(|err| io::Error::from_raw_os_error(err.raw_os_error()))?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok(File::from(fd))
+}
+
+#[cfg(not(unix))]
+fn open_regular_write_nofollow(path: &Path) -> io::Result<File> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular non-symlink file",
+        ));
+    }
+    fs::OpenOptions::new().write(true).truncate(true).open(path)
 }
 
 fn snapshot_live_sysctl_values(proc_root: &Path, keys: &[String]) -> Vec<common::SysctlKeyValue> {
@@ -279,6 +451,7 @@ fn snapshot_live_sysctl_values(proc_root: &Path, keys: &[String]) -> Vec<common:
 }
 
 async fn restore_live_sysctl_values(
+    proc_root: &Path,
     cfg: &SysOpsAgentConfig,
     sysctl_bin: &str,
     snapshot: &[common::SysctlKeyValue],
@@ -290,6 +463,18 @@ async fn restore_live_sysctl_values(
     }
     match run_sysops_command(cfg, sysctl_bin, &args, &[], SYSCTL_APPLY_TIMEOUT).await {
         Ok(res) if res.success => "; live kernel values restored".to_owned(),
+        Err(SysOpsCmdError::NotFound(_)) => {
+            let root = proc_root.to_path_buf();
+            let snap = snapshot.to_vec();
+            match tokio::task::spawn_blocking(move || {
+                write_live_sysctl_values_to_proc(&root, &snap)
+            })
+            .await
+            {
+                Ok(Ok(())) => "; live kernel values restored via /proc/sys".to_owned(),
+                _ => "; warning: restoring live kernel values via /proc/sys failed".to_owned(),
+            }
+        }
         Ok(res) => format!(
             "; warning: restoring live kernel values exited with code {}",
             res.exit_code

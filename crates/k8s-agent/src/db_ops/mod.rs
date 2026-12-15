@@ -12,6 +12,7 @@ pub mod sql_guard;
 pub mod staging;
 pub mod transport;
 
+use std::collections::BTreeMap;
 #[cfg(any(test, feature = "test-support"))]
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -32,9 +33,10 @@ use secrecy::{ExposeSecret, SecretString};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::backup::aws_creds::AwsCredentialProvider;
-use crate::backup::resolve_agent_secret;
+use crate::backup::resolve_agent_secret_with_unsealed;
 use crate::backup::s3_writer::{S3WriteOnlyClient, S3WriterConfig};
 use crate::config::AgentConfig;
 use crate::config::db_ops::{
@@ -64,6 +66,7 @@ pub struct DbOpsService {
     secrets_env_path: Option<PathBuf>,
     #[cfg(any(test, feature = "test-support"))]
     secret_overrides: Option<Arc<HashMap<String, SecretString>>>,
+    unsealed_secrets: Option<Arc<BTreeMap<String, Zeroizing<String>>>>,
     s3_writer: Option<S3WriterConfig>,
     aws_creds: Option<Arc<AwsCredentialProvider>>,
     pub(crate) db_ops_sem: Arc<Semaphore>,
@@ -85,6 +88,7 @@ impl DbOpsService {
             secrets_env_path: config.secrets_env_path.clone(),
             #[cfg(any(test, feature = "test-support"))]
             secret_overrides: None,
+            unsealed_secrets: None,
             s3_writer: config.s3_writer.clone(),
             aws_creds,
             db_ops_sem: Arc::new(Semaphore::new(max_conc)),
@@ -115,7 +119,28 @@ impl DbOpsService {
         Ok(())
     }
 
-    /// Resolves `env:<KEY>` password references strictly in agent memory (checking `secrets.env` `0600`),
+    /// Returns an ephemeral per-RPC clone sharing concurrency semaphores & staged upload/restore
+    /// registries while honoring a signed `DbMutations` capability lease and in-RAM `vault:<uuid>` secrets.
+    pub fn scoped_for_rpc(
+        &self,
+        lease_db_mutations: bool,
+        unsealed_secrets: &BTreeMap<String, Zeroizing<String>>,
+    ) -> Self {
+        if !lease_db_mutations && unsealed_secrets.is_empty() {
+            return self.clone();
+        }
+        let mut next = self.clone();
+        if lease_db_mutations {
+            next.cfg.enabled = true;
+            next.cfg.allow_mutations = true;
+        }
+        if !unsealed_secrets.is_empty() {
+            next.unsealed_secrets = Some(Arc::new(unsealed_secrets.clone()));
+        }
+        next
+    }
+
+    /// Resolves `env:<KEY>` and in-RAM `vault:<uuid>` password references strictly in agent memory,
     /// passing direct passwords through untouched.
     pub(crate) fn resolve_credentials(
         &self,
@@ -125,7 +150,7 @@ impl DbOpsService {
             return Ok(raw.clone());
         };
         let pw_str = pw.expose_secret();
-        if !pw_str.starts_with("env:") {
+        if !pw_str.starts_with("env:") && !pw_str.starts_with("vault:") {
             return Ok(raw.clone());
         }
         let secret_ref = SecretRefName::parse(pw_str).map_err(|err| {
@@ -139,14 +164,18 @@ impl DbOpsService {
         #[cfg(not(any(test, feature = "test-support")))]
         let overrides = None;
 
-        let resolved =
-            resolve_agent_secret(&secret_ref, self.secrets_env_path.as_deref(), overrides)
-                .map_err(|err| {
-                    Box::new(AgentResponse::Error {
-                        code: err.error_code(),
-                        message: err.to_string(),
-                    })
-                })?;
+        let resolved = resolve_agent_secret_with_unsealed(
+            &secret_ref,
+            self.secrets_env_path.as_deref(),
+            overrides,
+            self.unsealed_secrets.as_deref(),
+        )
+        .map_err(|err| {
+            Box::new(AgentResponse::Error {
+                code: err.error_code(),
+                message: err.to_string(),
+            })
+        })?;
         Ok(DbConnectionCredentials {
             username: raw.username.clone(),
             password: Some(SecretString::from(resolved.as_str().to_owned())),

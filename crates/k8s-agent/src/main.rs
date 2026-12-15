@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -11,6 +12,10 @@ use tracing_subscriber::EnvFilter;
 
 use k8s_agent::config::AgentConfig;
 use k8s_agent::config::host_telemetry::HEALTH_SUMMARY_SAMPLE_INTERVAL;
+use k8s_agent::config::zero_ssh::{
+    DEFAULT_DISCOVERY_REFRESH_INTERVAL, DEFAULT_K8S_MANIFESTS_DIR, ETCD_QUARANTINE_SUBDIR,
+};
+use k8s_agent::discovery::{DiscoveryProbePaths, spawn_discovery_probe};
 use k8s_agent::docker_ops::DockerOps;
 use k8s_agent::health::{AgentTelemetryState, bind_health_server};
 use k8s_agent::health_summary::spawn_health_summary_sampler;
@@ -32,6 +37,28 @@ async fn main() -> anyhow::Result<()> {
 
     let _swept_etcd =
         k8s_agent::backup::sweep_orphan_etcd_snapshots(&config.etcd_backup.scratch_dir);
+    let etcd_quarantine_dir = config.zero_ssh.state_dir.join(ETCD_QUARANTINE_SUBDIR);
+    match k8s_agent::k8s_rescue::recover_orphaned_etcd_manifest(
+        Path::new(DEFAULT_K8S_MANIFESTS_DIR),
+        &etcd_quarantine_dir,
+    ) {
+        Ok(true) => {
+            tracing::warn!(
+                manifests_dir = DEFAULT_K8S_MANIFESTS_DIR,
+                quarantine_dir = %etcd_quarantine_dir.display(),
+                "recovered orphaned etcd.yaml.paused manifest on agent startup"
+            );
+        }
+        Ok(false) => {}
+        Err(err) => {
+            tracing::error!(
+                manifests_dir = DEFAULT_K8S_MANIFESTS_DIR,
+                quarantine_dir = %etcd_quarantine_dir.display(),
+                error = %err,
+                "failed recovering orphaned etcd.yaml.paused manifest on agent startup"
+            );
+        }
+    }
 
     let telemetry = Arc::new(AgentTelemetryState::new());
     let docker = DockerOps::connect_with_exec_idle_timeout(
@@ -82,6 +109,18 @@ async fn main() -> anyhow::Result<()> {
         shutdown.child_token(),
     );
 
+    let discovery_paths = DiscoveryProbePaths::from_agent_paths(
+        config.proc_root.clone(),
+        config.zero_ssh.admin_kubeconfig_path.clone(),
+    );
+    let discovery_handle = spawn_discovery_probe(
+        discovery_paths,
+        docker.clone(),
+        telemetry.clone(),
+        DEFAULT_DISCOVERY_REFRESH_INTERVAL,
+        shutdown.child_token(),
+    );
+
     let live_token = Arc::new(LiveAgentToken::from_config(&config));
     let log_sources = config.resolve_log_sources();
     let dispatcher = Arc::new(
@@ -101,7 +140,18 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("bootstrapping k8s-agent mTLS identity")?;
     if let Some(ref identity) = initial_mtls {
-        dispatcher.set_node_identity(identity.workspace_id, identity.node_id);
+        dispatcher
+            .set_node_identity(identity.workspace_id, identity.node_id)
+            .map_err(anyhow::Error::msg)
+            .context("pinning mTLS SPIFFE node identity")?;
+        if !config.zero_ssh.command_verify_pubkey_from_env
+            && let Some(vk) = identity.command_verify_pubkey
+        {
+            dispatcher
+                .set_command_verify_pubkey(vk)
+                .map_err(anyhow::Error::msg)
+                .context("pinning control-plane command verify pubkey from mTLS enrollment")?;
+        }
     }
     let (mtls_state, renewal_handle) = if initial_mtls.is_some() {
         let state = Arc::new(RwLock::new(initial_mtls));
@@ -141,6 +191,9 @@ async fn main() -> anyhow::Result<()> {
     }
     if let Err(err) = health_summary_handle.await {
         tracing::warn!(error = %err, "health summary sampler task join failed");
+    }
+    if let Err(err) = discovery_handle.await {
+        tracing::warn!(error = %err, "capability discovery probe task join failed");
     }
     if let Err(err) = tunnel_handle.await {
         tracing::warn!(error = %err, "tunnel client task join failed");

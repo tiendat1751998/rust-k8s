@@ -22,9 +22,10 @@ pub use jail::{HostFileError, HostFileJail};
 use staging::StagedUploadManager;
 
 /// Cohesive dispatcher service owning root confinement jail, bounded `du` semaphore, and staged uploads.
+#[derive(Clone)]
 pub struct HostFileService {
     jail: HostFileJail,
-    staging: StagedUploadManager,
+    staging: Arc<StagedUploadManager>,
     du_sem: Arc<Semaphore>,
 }
 
@@ -32,8 +33,20 @@ impl HostFileService {
     pub fn from_agent_config(config: &AgentConfig) -> Self {
         Self {
             jail: HostFileJail::from_agent_config(config),
-            staging: StagedUploadManager::new(),
+            staging: Arc::new(StagedUploadManager::new()),
             du_sem: Arc::new(Semaphore::new(2)),
+        }
+    }
+
+    /// Returns a cheap per-RPC clone sharing staged uploads & semaphores, applying the `HostFilesMutate` lease jail when active.
+    pub fn scoped_for_lease(&self, lease_granted: bool) -> Self {
+        if !lease_granted {
+            return self.clone();
+        }
+        Self {
+            jail: self.jail.with_leased_host_files_mutate(),
+            staging: Arc::clone(&self.staging),
+            du_sem: Arc::clone(&self.du_sem),
         }
     }
 

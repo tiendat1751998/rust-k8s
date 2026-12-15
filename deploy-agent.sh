@@ -36,6 +36,8 @@ Canonical Phase 1 static musl rollout for k8s-agent:
 Environment:
   BUILDER=zigbuild|cross|musl          Compiler frontend (default: zigbuild)
   TARGET_TRIPLE=x86_64|aarch64-...     Target triple override (musl: x86_64-unknown-linux-musl)
+  AGENT_ENROLL_TOKEN                   Optional bootstrap enrollment token in /etc/k8s-agent/secrets.env
+  AGENT_COMMAND_VERIFY_PUBKEY          Optional 64-hex Ed25519 control-plane command verify key in secrets.env
 EOF
 }
 
@@ -194,6 +196,8 @@ fi
 for var_name in \
   AGENT_CA_CERT_PATH \
   AGENT_MTLS_CERT_DIR \
+  AGENT_STATE_DIR \
+  AGENT_COMMAND_VERIFY_PUBKEY \
   AGENT_ALLOWED_VOLUME_ROOTS \
   AGENT_ALLOWED_LOCAL_NFS_ROOTS \
   AGENT_ALLOWED_SYSTEMD_UNITS; do
@@ -203,6 +207,31 @@ for var_name in \
     exit 1
   fi
 done
+
+cfg_cmd_verify_pubkey="$(read_secret_env_var AGENT_COMMAND_VERIFY_PUBKEY)"
+if [[ -n "$cfg_cmd_verify_pubkey" ]]; then
+  if [[ ! "$cfg_cmd_verify_pubkey" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "ERROR: AGENT_COMMAND_VERIFY_PUBKEY in /etc/k8s-agent/secrets.env must be 64 lowercase hex characters" >&2
+    exit 1
+  fi
+fi
+
+cfg_state_dir="$(read_secret_env_var AGENT_STATE_DIR)"
+cfg_state_dir="${cfg_state_dir:-/var/lib/k8s-agent}"
+if [[ "$cfg_state_dir" != /* ]]; then
+  echo "ERROR: AGENT_STATE_DIR '$cfg_state_dir' must be an absolute path" >&2
+  exit 1
+fi
+if $SUDO test -L "$cfg_state_dir"; then
+  echo "ERROR: AGENT_STATE_DIR '$cfg_state_dir' must not be a symlink" >&2
+  exit 1
+fi
+if ! $SUDO test -d "$cfg_state_dir"; then
+  $SUDO install -d -o root -g root -m 0700 "$cfg_state_dir"
+else
+  $SUDO chown root:root "$cfg_state_dir"
+  $SUDO chmod 0700 "$cfg_state_dir"
+fi
 
 cfg_ca_cert_path="$(read_secret_env_var AGENT_CA_CERT_PATH)"
 if [[ -n "$cfg_ca_cert_path" ]]; then
@@ -320,6 +349,25 @@ if ! $SUDO test -f /etc/systemd/system/k8s-agent.service || ! $SUDO cmp -s "$sta
   unit_stage_target="/etc/systemd/system/.k8s-agent.service.new.$$"
   $SUDO install -o root -g root -m 0644 "$stage_unit" "$unit_stage_target"
   $SUDO mv -f "$unit_stage_target" /etc/systemd/system/k8s-agent.service
+fi
+
+# Remove legacy Stage 5 manual override drop-in superseded by Stage 10 signed capability leases & hardened unit.
+legacy_stage5_dropin="/etc/systemd/system/k8s-agent.service.d/stage5-ops.conf"
+if $SUDO test -f "$legacy_stage5_dropin" || $SUDO test -L "$legacy_stage5_dropin"; then
+  $SUDO rm -f "$legacy_stage5_dropin"
+  $SUDO rmdir /etc/systemd/system/k8s-agent.service.d 2>/dev/null || true
+fi
+
+# Pre-create /etc/systemd/system/docker.service.d when Docker is installed so ReadWritePaths=-/... mounts RW.
+if command -v docker >/dev/null 2>&1 || $SUDO test -f /usr/lib/systemd/system/docker.service || $SUDO test -f /lib/systemd/system/docker.service; then
+  docker_dropin_dir="/etc/systemd/system/docker.service.d"
+  if $SUDO test -L "$docker_dropin_dir"; then
+    echo "ERROR: ${docker_dropin_dir} must not be a symlink" >&2
+    exit 1
+  fi
+  if ! $SUDO test -d "$docker_dropin_dir"; then
+    $SUDO install -d -o root -g root -m 0755 "$docker_dropin_dir"
+  fi
 fi
 
 bin_stage_target="/usr/local/bin/.k8s-agent.new.$$"

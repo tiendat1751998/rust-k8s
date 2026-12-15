@@ -7,8 +7,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::{
-    AgentCommand, AgentResponse, ErrorCode, FrameKind, STREAM_OUTPUT_CHANNEL_CAP,
-    StreamOutputChunk, TUNNEL_PROTOCOL_VERSION, TunnelFrame, ValidatedUnitName,
+    AgentCommand, AgentResponse, ErrorCode, FrameKind, NodeLeaseCapability,
+    STREAM_OUTPUT_CHANNEL_CAP, StreamOutputChunk, TUNNEL_PROTOCOL_VERSION, TunnelFrame,
+    ValidatedUnitName,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -22,6 +23,7 @@ use crate::host_ops::validate_systemd_unit_denylist_only;
 use crate::process_guard::{
     ChildEnvMode, StreamEmitter, StreamingCommandSpec, run_streaming_command,
 };
+use crate::rpc_auth::RpcExecutionContext;
 use crate::script_runner::ScriptRunner;
 use crate::sysops::HostSysOpsService;
 
@@ -152,6 +154,7 @@ pub(crate) struct StreamDispatchDeps<'a> {
     pub(crate) docker_compose: &'a DockerComposeRunner,
     pub(crate) git_deploy: &'a GitDeployService,
     pub(crate) db_ops: &'a DbOpsService,
+    pub(crate) exec_ctx: &'a RpcExecutionContext,
     pub(crate) stall_timeout: Duration,
     pub(crate) active_streams_sem: &'a Arc<Semaphore>,
     pub(crate) tail_streams_sem: &'a Arc<Semaphore>,
@@ -192,10 +195,13 @@ pub(crate) fn dispatch_streaming_command(
             )
         }
         AgentCommand::StreamScriptExecution(req) => {
-            if !deps.script_runner.is_enabled() {
+            let lease_script = deps
+                .exec_ctx
+                .has_capability(NodeLeaseCapability::ScriptRunner);
+            if !deps.script_runner.is_enabled() && !lease_script {
                 return AgentResponse::Error {
                     code: ErrorCode::Forbidden,
-                    message: "script runner is disabled (AGENT_ENABLE_SCRIPT_RUNNER is false)"
+                    message: "script runner requires a signed ScriptRunner lease or AGENT_ENABLE_SCRIPT_RUNNER=true"
                         .to_owned(),
                 };
             }
@@ -208,7 +214,9 @@ pub(crate) fn dispatch_streaming_command(
                 deps.active_streams_sem,
                 None,
                 move |em, cancel| async move {
-                    runner.run_script_stream(req, &em, &cancel).await;
+                    runner
+                        .run_script_stream_with_lease(req, &em, &cancel, lease_script)
+                        .await;
                 },
             )
         }
@@ -316,13 +324,17 @@ pub(crate) fn dispatch_streaming_command(
             )
         }
         AgentCommand::StreamDbDump(req) => {
-            if !deps.db_ops.is_enabled() {
+            let db_ops = deps.db_ops.scoped_for_rpc(
+                deps.exec_ctx
+                    .has_capability(NodeLeaseCapability::DbMutations),
+                &deps.exec_ctx.unsealed_secrets,
+            );
+            if !db_ops.is_enabled() {
                 return AgentResponse::Error {
                     code: ErrorCode::Forbidden,
                     message: "db ops is disabled (AGENT_ENABLE_DB_OPS is false)".to_owned(),
                 };
             }
-            let db_ops = deps.db_ops.clone();
             spawn_chunk_stream(
                 stream_id,
                 deps.stall_timeout,

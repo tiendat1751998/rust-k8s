@@ -1,5 +1,6 @@
 //! Git-to-Deploy, encrypted backup/restore, and log query/stream/archive RPC dispatch.
 
+use std::collections::BTreeMap;
 #[cfg(any(test, feature = "test-support"))]
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -8,15 +9,17 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use common::{
-    AgentCommand, AgentResponse, ErrorCode, InStreamRedactor, LogBatchItem, LogLevel, TunnelFrame,
+    AgentCommand, AgentResponse, ErrorCode, InStreamRedactor, LogBatchItem, LogLevel,
+    NodeLeaseCapability, TunnelFrame,
 };
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
 
 use crate::backup::{
     BackupExecOptions, BackupRequest, BackupRuntimeConfig, RestoreExecRequest,
-    execute_run_backup_with_options, execute_run_restore_with_options,
+    execute_run_backup_with_context, execute_run_restore_with_context,
 };
 #[cfg(any(test, feature = "test-support"))]
 use crate::config::child_env::MIN_TEST_ARCHIVE_INTERVAL;
@@ -27,6 +30,7 @@ use crate::logs_query::{
 };
 use crate::logs_rotated::collect_log_sources_info;
 use crate::logs_watcher::{LogProducer, spawn_log_watcher};
+use crate::rpc_auth::RpcExecutionContext;
 
 use super::{AgentDispatcher, DispatchOutcome};
 
@@ -190,6 +194,7 @@ impl AgentDispatcher {
         &self,
         stream_id: u64,
         cmd: AgentCommand,
+        exec_ctx: &RpcExecutionContext,
         outbound: &mpsc::Sender<TunnelFrame>,
     ) -> DispatchOutcome {
         let resp = match cmd {
@@ -305,6 +310,10 @@ impl AgentDispatcher {
                 timeout_secs,
                 driver_options,
             } => {
+                let mut etcd_backup = self.etcd_backup.clone();
+                if exec_ctx.has_capability(NodeLeaseCapability::EtcdSnapshot) {
+                    etcd_backup.allow_etcd_snapshot = true;
+                }
                 execute_backup_cmd(
                     &self.backup_cfg,
                     &self.backup_sem,
@@ -327,8 +336,9 @@ impl AgentDispatcher {
                         docker_sock_path: Some(self.docker_sock_path.clone()),
                         min_free_bytes: None,
                         allowed_systemd_units: self.allowed_systemd_units.clone(),
-                        etcd_backup: self.etcd_backup.clone(),
+                        etcd_backup,
                     },
+                    &exec_ctx.unsealed_secrets,
                 )
                 .await
             }
@@ -348,6 +358,10 @@ impl AgentDispatcher {
                 timeout_secs,
                 driver_options,
             } => {
+                let mut etcd_backup = self.etcd_backup.clone();
+                if exec_ctx.has_capability(NodeLeaseCapability::EtcdSnapshot) {
+                    etcd_backup.allow_etcd_snapshot = true;
+                }
                 execute_restore_cmd(
                     &self.backup_cfg,
                     &self.backup_sem,
@@ -373,8 +387,9 @@ impl AgentDispatcher {
                         docker_sock_path: Some(self.docker_sock_path.clone()),
                         min_free_bytes: None,
                         allowed_systemd_units: self.allowed_systemd_units.clone(),
-                        etcd_backup: self.etcd_backup.clone(),
+                        etcd_backup,
                     },
+                    &exec_ctx.unsealed_secrets,
                 )
                 .await
             }
@@ -389,6 +404,7 @@ async fn execute_backup_cmd(
     sem: &Arc<Semaphore>,
     req: BackupRequest,
     opts: BackupExecOptions,
+    unsealed_secrets: &BTreeMap<String, Zeroizing<String>>,
 ) -> AgentResponse {
     let Ok(_permit) = Arc::clone(sem).acquire_owned().await else {
         return AgentResponse::Error {
@@ -396,7 +412,7 @@ async fn execute_backup_cmd(
             message: "backup execution semaphore closed".to_owned(),
         };
     };
-    match execute_run_backup_with_options(cfg, req, opts).await {
+    match execute_run_backup_with_context(cfg, req, opts, unsealed_secrets).await {
         Ok(manifest) => AgentResponse::BackupManifest(manifest),
         Err(err) => AgentResponse::Error {
             code: err.error_code(),
@@ -410,6 +426,7 @@ async fn execute_restore_cmd(
     sem: &Arc<Semaphore>,
     req: RestoreExecRequest,
     opts: BackupExecOptions,
+    unsealed_secrets: &BTreeMap<String, Zeroizing<String>>,
 ) -> AgentResponse {
     let Ok(_permit) = Arc::clone(sem).acquire_owned().await else {
         return AgentResponse::Error {
@@ -417,7 +434,7 @@ async fn execute_restore_cmd(
             message: "backup execution semaphore closed".to_owned(),
         };
     };
-    match execute_run_restore_with_options(cfg, req, opts).await {
+    match execute_run_restore_with_context(cfg, req, opts, unsealed_secrets).await {
         Ok(message) => AgentResponse::CommandOk {
             message: Some(message),
             detail: None,

@@ -648,8 +648,22 @@ impl DockerOps {
         outbound: mpsc::Sender<TunnelFrame>,
         streams: &StreamRegistry,
     ) -> AgentResponse {
+        self.exec_container_with_root_lease(stream_id, opts, outbound, streams, false)
+            .await
+    }
+
+    /// Launches a container exec session, honoring an optional signed `RootContainerExec` lease.
+    pub async fn exec_container_with_root_lease(
+        &self,
+        stream_id: u64,
+        opts: ExecContainerOpts<'_>,
+        outbound: mpsc::Sender<TunnelFrame>,
+        streams: &StreamRegistry,
+        lease_root_exec: bool,
+    ) -> AgentResponse {
+        let allow_root = self.allow_root_container_exec || lease_root_exec;
         if let Some(u) = opts.user
-            && let Err(msg) = validate_exec_user_policy(u, self.allow_root_container_exec)
+            && let Err(msg) = validate_exec_user_policy(u, allow_root)
         {
             return AgentResponse::Error {
                 code: ErrorCode::Forbidden,
@@ -663,13 +677,13 @@ impl DockerOps {
                 stream_id,
                 opts,
                 self.exec_idle_timeout,
-                self.allow_root_container_exec,
+                allow_root,
                 outbound,
                 streams,
             )
             .await;
         }
-        let _unused = (stream_id, opts, outbound, streams);
+        let _unused = (stream_id, opts, outbound, streams, allow_root);
         runtime_unavailable()
     }
 

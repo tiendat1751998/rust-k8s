@@ -1,5 +1,6 @@
 //! Valkey/Redis streaming `--rdb -` backup, pure-Rust `CRC-64/Jones` RDB verification, and AOF-aware stop-swap auto-rollback driver.
 
+use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -31,7 +32,8 @@ use super::storage_guard::{BackupProgressEmitter, check_disk_headroom};
 use super::{
     BackupExecError, BackupExecOptions, BackupRequest, BackupRuntimeConfig, BlockingChannelReader,
     BlockingChannelWriter, DriverRestoreStream, ProgressReader, ProgressWriter, RestoreExecRequest,
-    execute_backup_sink_pipeline, is_missing_binary_error, remaining_budget, resolve_agent_secret,
+    execute_backup_sink_pipeline, is_missing_binary_error, remaining_budget,
+    resolve_agent_secret_with_unsealed,
 };
 use crate::docker_ops::DockerOps;
 use crate::host_ops::{systemd_op_with_allowlist, validate_systemd_unit_policy};
@@ -249,6 +251,7 @@ pub(crate) async fn execute_valkey_backup(
     pub_key: [u8; 32],
     emitter: &BackupProgressEmitter,
     deadline: tokio::time::Instant,
+    unsealed_secrets: Option<&BTreeMap<String, Zeroizing<String>>>,
 ) -> Result<BackupManifestInfo, BackupExecError> {
     let target = validate_valkey_target_for_op(cfg, &req.target_path_or_db, opts)?;
     let location = match target {
@@ -258,10 +261,11 @@ pub(crate) async fn execute_valkey_backup(
             socket_path: opts.docker_sock_path.clone(),
         },
     };
-    let secret = resolve_agent_secret(
+    let secret = resolve_agent_secret_with_unsealed(
         &req.secret_ref,
         cfg.secrets_env_path.as_deref(),
         Some(&cfg.secret_overrides),
+        unsealed_secrets,
     )?;
     parse_valkey_secret(&secret)?;
 
@@ -749,8 +753,9 @@ pub(crate) async fn execute_valkey_restore(
     opts: &BackupExecOptions,
     stream: DriverRestoreStream,
     emitter: &BackupProgressEmitter,
+    unsealed_secrets: Option<&BTreeMap<String, Zeroizing<String>>>,
 ) -> Result<String, BackupExecError> {
-    execute_valkey_restore_core(cfg, req, opts, stream, emitter, None).await
+    execute_valkey_restore_core(cfg, req, opts, stream, emitter, unsealed_secrets, None).await
 }
 
 /// Test-support entrypoint exercising the full real-filesystem Valkey AOF stop-swap auto-rollback state machine.
@@ -809,9 +814,16 @@ pub async fn execute_valkey_restore_with_hooks_for_test(
             expected_manifest,
             deadline,
         };
-        let restore_res =
-            execute_valkey_restore_core(cfg, &req, &opts, restore_stream, &emitter, Some(&hooks))
-                .await;
+        let restore_res = execute_valkey_restore_core(
+            cfg,
+            &req,
+            &opts,
+            restore_stream,
+            &emitter,
+            None,
+            Some(&hooks),
+        )
+        .await;
         source_task
             .await
             .map_err(|e| BackupExecError::Process(format!("source task failed: {e}")))??;
@@ -907,6 +919,7 @@ async fn execute_valkey_restore_core(
     opts: &BackupExecOptions,
     stream: DriverRestoreStream,
     emitter: &BackupProgressEmitter,
+    unsealed_secrets: Option<&BTreeMap<String, Zeroizing<String>>>,
     #[cfg(any(test, feature = "test-support"))] test_hooks: Option<&ValkeyServiceHooks>,
     #[cfg(not(any(test, feature = "test-support")))] _test_hooks: Option<()>,
 ) -> Result<String, BackupExecError> {
@@ -959,10 +972,11 @@ async fn execute_valkey_restore_core(
         ));
     }
 
-    let secret = resolve_agent_secret(
+    let secret = resolve_agent_secret_with_unsealed(
         &req.secret_ref,
         cfg.secrets_env_path.as_deref(),
         Some(&cfg.secret_overrides),
+        unsealed_secrets,
     )?;
     parse_valkey_secret(&secret)?;
 

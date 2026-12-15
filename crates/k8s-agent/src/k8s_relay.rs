@@ -25,6 +25,12 @@ use url::Host;
 use zeroize::Zeroizing;
 
 use crate::config::AgentConfig;
+use crate::config::zero_ssh::DEFAULT_ADMIN_KUBECONFIG_PATH;
+use crate::k8s_kubeconfig::DEFAULT_K8S_PKI_ROOT;
+#[cfg(not(any(test, feature = "test-support")))]
+use crate::k8s_kubeconfig::load_host_local_kubeconfig;
+#[cfg(any(test, feature = "test-support"))]
+use crate::k8s_kubeconfig::load_host_local_kubeconfig_for_tests;
 
 pub const MAX_CONCURRENT_K8S_PROXY: usize = 8;
 pub const K8S_RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -57,6 +63,9 @@ pub struct K8sRelayConfig {
     pub allow_cidrs: Vec<IpCidr>,
     pub in_cluster: bool,
     pub sa_dir: PathBuf,
+    pub allow_host_local_kubeconfig: bool,
+    pub host_kubeconfig_path: PathBuf,
+    pub host_pki_dir: PathBuf,
     #[cfg(any(test, feature = "test-support"))]
     allow_loopback_for_tests: bool,
 }
@@ -69,6 +78,11 @@ impl K8sRelayConfig {
             cfg.k8s_in_cluster,
             cfg.k8s_sa_dir.clone(),
         )
+        .with_host_kubeconfig(
+            cfg.zero_ssh.allow_host_local_kubeconfig,
+            cfg.zero_ssh.admin_kubeconfig_path.clone(),
+        )
+        .with_host_pki_dir(cfg.k8s_rescue.pki_dir.clone())
     }
 
     /// Builds a production fail-closed [`K8sRelayConfig`] (loopback HTTP/ephemeral ports disabled).
@@ -77,9 +91,25 @@ impl K8sRelayConfig {
             allow_cidrs,
             in_cluster,
             sa_dir,
+            allow_host_local_kubeconfig: false,
+            host_kubeconfig_path: PathBuf::from(DEFAULT_ADMIN_KUBECONFIG_PATH),
+            host_pki_dir: PathBuf::from(DEFAULT_K8S_PKI_ROOT),
             #[cfg(any(test, feature = "test-support"))]
             allow_loopback_for_tests: false,
         }
+    }
+
+    /// Configures host-local kubeconfig relay permission and path (`/etc/kubernetes/admin.conf`).
+    pub fn with_host_kubeconfig(mut self, allow: bool, path: PathBuf) -> Self {
+        self.allow_host_local_kubeconfig = allow;
+        self.host_kubeconfig_path = path;
+        self
+    }
+
+    /// Configures the PKI root directory confining file-based kubeconfig cert/key references.
+    pub fn with_host_pki_dir(mut self, pki_dir: PathBuf) -> Self {
+        self.host_pki_dir = pki_dir;
+        self
     }
 
     /// Test-only helper enabling loopback (`127.0.0.1` / `::1`) HTTP and ephemeral TLS ports while keeping IMDS/private SSRF blocks intact.
@@ -93,6 +123,9 @@ impl K8sRelayConfig {
             allow_cidrs,
             in_cluster,
             sa_dir,
+            allow_host_local_kubeconfig: false,
+            host_kubeconfig_path: PathBuf::from(DEFAULT_ADMIN_KUBECONFIG_PATH),
+            host_pki_dir: PathBuf::from(DEFAULT_K8S_PKI_ROOT),
             allow_loopback_for_tests: true,
         }
     }
@@ -129,9 +162,19 @@ impl K8sRelayProxy {
     }
 
     /// Validates, SSRF-pins, and executes one `K8sApiProxyRequest` within bounded concurrency and deadlines.
-    #[tracing::instrument(skip(self, req), fields(method = %req.method, path = %req.path_and_query, in_cluster = req.use_in_cluster_sa))]
+    #[tracing::instrument(skip(self, req), fields(method = %req.method, path = %req.path_and_query, in_cluster = req.use_in_cluster_sa, host_kubeconfig = req.use_host_local_kubeconfig))]
     pub async fn execute(&self, req: K8sApiProxyRequest) -> AgentResponse {
-        match self.execute_inner(req).await {
+        self.execute_with_lease(req, false).await
+    }
+
+    /// Executes one `K8sApiProxyRequest`, honoring an optional signed `K8sLocalRelay` capability lease.
+    #[tracing::instrument(skip(self, req), fields(method = %req.method, path = %req.path_and_query, in_cluster = req.use_in_cluster_sa, host_kubeconfig = req.use_host_local_kubeconfig, lease = allow_host_local_lease))]
+    pub async fn execute_with_lease(
+        &self,
+        req: K8sApiProxyRequest,
+        allow_host_local_lease: bool,
+    ) -> AgentResponse {
+        match self.execute_inner(req, allow_host_local_lease).await {
             Ok(resp) => AgentResponse::K8sApiProxied(resp),
             Err(err) => err.into_agent_response(),
         }
@@ -140,6 +183,7 @@ impl K8sRelayProxy {
     async fn execute_inner(
         &self,
         req: K8sApiProxyRequest,
+        allow_host_local_lease: bool,
     ) -> Result<K8sApiProxyResponse, RelayError> {
         req.validate()
             .map_err(|err| RelayError::invalid_input(err.to_string(), None))?;
@@ -149,28 +193,52 @@ impl K8sRelayProxy {
                 "in-cluster ServiceAccount auth is disabled (AGENT_K8S_IN_CLUSTER=false)",
             ));
         }
-        if req.use_host_local_kubeconfig {
-            return Err(RelayError::invalid_input(
-                "host_local_kubeconfig relay execution is not yet enabled on this agent build",
-                None,
-            ));
-        }
 
-        let target =
-            parse_and_validate_target(&req.api_server_url, &req.path_and_query, &self.cfg)?;
-
-        if let Some(ca_pem) = req.ca_pem.as_deref() {
-            validate_ca_pem(ca_pem)?;
-        }
-        if let (Some(cert_pem), Some(key_pem)) =
-            (req.client_cert_pem.as_deref(), req.client_key_pem.as_ref())
-        {
-            validate_client_cert_and_key_pem(cert_pem, key_pem)?;
-        }
-
-        let req_body = decode_request_body(req.body_b64.as_deref())?;
-
-        let (effective_token, sa_ca_pem) = if req.use_in_cluster_sa {
+        let (
+            effective_url,
+            effective_ca_owned,
+            effective_cert_owned,
+            effective_key_owned,
+            effective_token,
+        ) = if req.use_host_local_kubeconfig {
+            if !allow_host_local_lease && !self.cfg.allow_host_local_kubeconfig {
+                return Err(RelayError::forbidden(
+                    "host_local_kubeconfig relay requires a signed K8sLocalRelay lease or AGENT_K8S_ALLOW_HOST_KUBECONFIG=true",
+                ));
+            }
+            let kc_path = self.cfg.host_kubeconfig_path.clone();
+            let pki_dir = self.cfg.host_pki_dir.clone();
+            #[cfg(any(test, feature = "test-support"))]
+            let allow_ephemeral = self.cfg.allow_loopback_tests();
+            let creds = tokio::task::spawn_blocking(move || {
+                #[cfg(any(test, feature = "test-support"))]
+                {
+                    load_host_local_kubeconfig_for_tests(&kc_path, &pki_dir, allow_ephemeral)
+                }
+                #[cfg(not(any(test, feature = "test-support")))]
+                {
+                    load_host_local_kubeconfig(&kc_path, &pki_dir)
+                }
+            })
+            .await
+            .map_err(|err| {
+                RelayError::internal(format!("reading host local kubeconfig failed: {err}"), None)
+            })?
+            .map_err(|msg| {
+                if msg.contains("SSRF") {
+                    RelayError::forbidden(msg)
+                } else {
+                    RelayError::invalid_input(msg, None)
+                }
+            })?;
+            (
+                creds.server_url,
+                creds.ca_pem,
+                creds.client_cert_pem,
+                creds.client_key_pem,
+                creds.bearer_token,
+            )
+        } else if req.use_in_cluster_sa {
             let sa_dir = self.cfg.sa_dir.clone();
             let req_has_ca = req.ca_pem.is_some();
             let creds =
@@ -182,12 +250,37 @@ impl K8sRelayProxy {
                             None,
                         )
                     })??;
-            (Some(creds.token), creds.ca_pem)
+            (
+                req.api_server_url.clone(),
+                req.ca_pem.clone().or(creds.ca_pem),
+                req.client_cert_pem.clone(),
+                req.client_key_pem.clone(),
+                Some(creds.token),
+            )
         } else {
-            (req.bearer_token.clone(), None)
+            (
+                req.api_server_url.clone(),
+                req.ca_pem.clone(),
+                req.client_cert_pem.clone(),
+                req.client_key_pem.clone(),
+                req.bearer_token.clone(),
+            )
         };
 
-        let effective_ca = req.ca_pem.as_deref().or(sa_ca_pem.as_deref());
+        let target = parse_and_validate_target(&effective_url, &req.path_and_query, &self.cfg)?;
+
+        if let Some(ca_pem) = effective_ca_owned.as_deref() {
+            validate_ca_pem(ca_pem)?;
+        }
+        if let (Some(cert_pem), Some(key_pem)) = (
+            effective_cert_owned.as_deref(),
+            effective_key_owned.as_ref(),
+        ) {
+            validate_client_cert_and_key_pem(cert_pem, key_pem)?;
+        }
+
+        let req_body = decode_request_body(req.body_b64.as_deref())?;
+        let effective_ca = effective_ca_owned.as_deref();
         let token_for_scrub = effective_token.as_ref().map(|z| z.as_str().to_owned());
 
         let deadline_fut = tokio::time::timeout(K8S_RELAY_TOTAL_TIMEOUT, async {
@@ -195,8 +288,13 @@ impl K8sRelayProxy {
                 RelayError::internal("k8s proxy concurrency semaphore closed", None)
             })?;
 
-            let pinned_addrs =
-                resolve_and_validate_target(&target, &self.cfg, req.use_in_cluster_sa).await?;
+            let pinned_addrs = resolve_and_validate_target(
+                &target,
+                &self.cfg,
+                req.use_in_cluster_sa,
+                req.use_host_local_kubeconfig,
+            )
+            .await?;
 
             #[cfg(all(target_os = "windows", target_env = "gnu"))]
             if target.scheme_https {
@@ -210,8 +308,8 @@ impl K8sRelayProxy {
                 &target,
                 &pinned_addrs,
                 effective_ca,
-                req.client_cert_pem.as_deref(),
-                req.client_key_pem.as_ref(),
+                effective_cert_owned.as_deref(),
+                effective_key_owned.as_ref(),
                 token_for_scrub.as_deref(),
             )?;
 
@@ -528,10 +626,22 @@ async fn resolve_and_validate_target(
     target: &ParsedTarget,
     cfg: &K8sRelayConfig,
     use_in_cluster_sa: bool,
+    use_host_local_kubeconfig: bool,
 ) -> Result<Vec<SocketAddr>, RelayError> {
     if let Some(ip) = target.literal_ip {
-        validate_resolved_ip(ip, target, cfg, use_in_cluster_sa)?;
+        validate_resolved_ip(
+            ip,
+            target,
+            cfg,
+            use_in_cluster_sa,
+            use_host_local_kubeconfig,
+        )?;
         return Ok(vec![SocketAddr::new(ip, target.port)]);
+    }
+    if use_host_local_kubeconfig {
+        return Err(RelayError::forbidden(
+            "host_local_kubeconfig server must be a literal loopback or RFC1918 IP",
+        ));
     }
 
     let lookup = tokio::time::timeout(
@@ -557,7 +667,13 @@ async fn resolve_and_validate_target(
         ));
     }
     for addr in &addrs {
-        validate_resolved_ip(addr.ip(), target, cfg, use_in_cluster_sa)?;
+        validate_resolved_ip(
+            addr.ip(),
+            target,
+            cfg,
+            use_in_cluster_sa,
+            use_host_local_kubeconfig,
+        )?;
     }
     Ok(addrs)
 }
@@ -567,7 +683,17 @@ fn validate_resolved_ip(
     target: &ParsedTarget,
     cfg: &K8sRelayConfig,
     use_in_cluster_sa: bool,
+    use_host_local_kubeconfig: bool,
 ) -> Result<(), RelayError> {
+    if use_host_local_kubeconfig {
+        let is_rfc1918 = IN_CLUSTER_RFC1918_CIDRS.iter().any(|c| c.contains(ip));
+        if target.literal_ip.is_some() && (is_loopback_ip(ip) || is_rfc1918) {
+            return Ok(());
+        }
+        return Err(RelayError::forbidden(format!(
+            "host_local_kubeconfig IP {ip} is outside loopback and RFC1918 private LAN scope"
+        )));
+    }
     let allow_loopback = cfg.allow_loopback_tests() && target.is_loopback_target;
     if allow_loopback {
         let blocked = if target.literal_ip.is_none() && !is_loopback_ip(ip) {
@@ -1045,18 +1171,18 @@ mod tests {
         .map_err(|e| e.message)?;
 
         let cluster_ip: IpAddr = "10.96.0.1".parse().map_err(|e| format!("{e}"))?;
-        assert!(validate_resolved_ip(cluster_ip, &parsed, &cfg_in_cluster, true).is_ok());
+        assert!(validate_resolved_ip(cluster_ip, &parsed, &cfg_in_cluster, true, false).is_ok());
         assert!(
-            validate_resolved_ip(cluster_ip, &parsed, &cfg_in_cluster, false).is_err(),
+            validate_resolved_ip(cluster_ip, &parsed, &cfg_in_cluster, false, false).is_err(),
             "RFC1918 must remain blocked when use_in_cluster_sa=false and allow_cidrs is empty"
         );
 
         let imds_v4: IpAddr = "169.254.169.254".parse().map_err(|e| format!("{e}"))?;
         let imds_v6: IpAddr = "fd00:ec2::254".parse().map_err(|e| format!("{e}"))?;
         let loopback: IpAddr = "127.0.0.1".parse().map_err(|e| format!("{e}"))?;
-        assert!(validate_resolved_ip(imds_v4, &parsed, &cfg_in_cluster, true).is_err());
-        assert!(validate_resolved_ip(imds_v6, &parsed, &cfg_in_cluster, true).is_err());
-        assert!(validate_resolved_ip(loopback, &parsed, &cfg_in_cluster, true).is_err());
+        assert!(validate_resolved_ip(imds_v4, &parsed, &cfg_in_cluster, true, false).is_err());
+        assert!(validate_resolved_ip(imds_v6, &parsed, &cfg_in_cluster, true, false).is_err());
+        assert!(validate_resolved_ip(loopback, &parsed, &cfg_in_cluster, true, false).is_err());
 
         let cidr = IpCidr::parse("10.96.0.0/12")?;
         let cfg_disabled_with_cidr = K8sRelayConfig::new(
@@ -1075,7 +1201,8 @@ mod tests {
                 cluster_ip,
                 &parsed_with_cidr,
                 &cfg_disabled_with_cidr,
-                false
+                false,
+                false,
             )
             .is_ok()
         );
@@ -1085,7 +1212,8 @@ mod tests {
                 outside_ip,
                 &parsed_with_cidr,
                 &cfg_disabled_with_cidr,
-                false
+                false,
+                false,
             )
             .is_err()
         );

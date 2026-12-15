@@ -965,7 +965,7 @@ async fn class4_post_startup_symlink_and_junction_escape_rejected_everywhere() {
     // 4. Also assert mismatched x-workspace-id is ignored cleanly by dispatcher
     let wrong_ws = WorkspaceId::new_v4();
     let bogus_node = NodeId::new_v4();
-    dispatcher.set_node_identity(wrong_ws, bogus_node);
+    assert!(dispatcher.set_node_identity(wrong_ws, bogus_node).is_err());
     assert_eq!(dispatcher.node_identity().1, None);
     assert_ne!(dispatcher.node_identity().0, wrong_ws);
 

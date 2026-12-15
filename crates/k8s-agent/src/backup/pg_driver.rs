@@ -1,6 +1,7 @@
 //! Shell-free `pg_dump`, `pg_restore`, and `psql` standby lag drivers (`Host` + `docker:<container>/<db>`).
 
 use core::fmt;
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read};
 use std::path::{Path, PathBuf};
@@ -22,7 +23,8 @@ use super::path_jail::verify_manifest_constant_time;
 use super::storage_guard::BackupProgressEmitter;
 use super::{
     BackupExecError, BackupExecOptions, BackupRequest, BackupRuntimeConfig, BlockingChannelReader,
-    RestoreExecRequest, execute_backup_sink_pipeline, remaining_budget, resolve_agent_secret,
+    RestoreExecRequest, execute_backup_sink_pipeline, remaining_budget,
+    resolve_agent_secret_with_unsealed,
 };
 
 const PG_REPLICA_QUERY: &str = "SELECT pg_is_in_recovery(), EXTRACT(EPOCH FROM (now() - pg_last_xact_replay_timestamp()))::bigint";
@@ -304,11 +306,13 @@ pub(crate) async fn execute_postgres_backup(
     pub_key: [u8; 32],
     emitter: &BackupProgressEmitter,
     deadline: tokio::time::Instant,
+    unsealed_secrets: Option<&BTreeMap<String, Zeroizing<String>>>,
 ) -> Result<BackupManifestInfo, BackupExecError> {
-    let dsn = resolve_agent_secret(
+    let dsn = resolve_agent_secret_with_unsealed(
         &req.secret_ref,
         cfg.secrets_env_path.as_deref(),
         Some(&cfg.secret_overrides),
+        unsealed_secrets,
     )?;
     let mut run_metadata = serde_json::Value::Null;
     if opts.driver_options.prefer_replica {
@@ -396,6 +400,7 @@ pub(crate) async fn execute_postgres_restore(
     opts: &BackupExecOptions,
     stream: PostgresRestoreStream,
     emitter: &BackupProgressEmitter,
+    unsealed_secrets: Option<&BTreeMap<String, Zeroizing<String>>>,
 ) -> Result<String, BackupExecError> {
     let PostgresRestoreStream {
         rx_in,
@@ -445,10 +450,11 @@ pub(crate) async fn execute_postgres_restore(
     // Enforce verified EOF (`is_final`) + manifest digest BEFORE touching or spawning pg_restore.
     verify_manifest_constant_time(&dec_res.sha256_manifest, &expected_manifest)?;
 
-    let dsn = resolve_agent_secret(
+    let dsn = resolve_agent_secret_with_unsealed(
         &req.secret_ref,
         cfg.secrets_env_path.as_deref(),
         Some(&cfg.secret_overrides),
+        unsealed_secrets,
     )?;
     let spec = build_pg_restore_exec_spec(
         &req.target_path_or_db,
@@ -763,6 +769,7 @@ mod tests {
             *pk.as_bytes(),
             &emitter,
             shared_deadline,
+            None,
         )
         .await;
         assert!(matches!(backup_res, Err(BackupExecError::Timeout(_))));
@@ -816,6 +823,7 @@ mod tests {
                 deadline: tokio::time::Instant::now() + Duration::from_millis(500),
             },
             &restore_emitter,
+            None,
         )
         .await;
         assert!(matches!(restore_res, Err(BackupExecError::Timeout(_))));

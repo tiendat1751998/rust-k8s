@@ -720,17 +720,17 @@ fn k8s_rescue_etcd_repair_and_host_local_kubeconfig_and_heartbeat_discovery() {
         );
     }
 
-    // Strict local HTTPS kubeconfig server helper checks
+    // Strict local HTTPS kubeconfig server helper checks (literal loopback IP only; no DNS `localhost`)
     assert!(is_local_https_k8s_endpoint("https://127.0.0.1:6443"));
     assert!(is_local_https_k8s_endpoint("https://127.0.0.1:6443/"));
     assert!(is_local_https_k8s_endpoint("https://[::1]:6443"));
-    assert!(is_local_https_k8s_endpoint("https://localhost:6443"));
     for bad_ep in [
         "",
         "   ",
         " https://127.0.0.1:6443",
         "https://127.0.0.1:6443 ",
         "https://127.0.0.1:6443\r\n",
+        "https://localhost:6443",
         "https://@127.0.0.1:6443",
         "https://@127.0.0.1:6443?x=1",
         "https://user@127.0.0.1:6443",

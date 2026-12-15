@@ -305,23 +305,22 @@ fn validate_std_base64_max_bytes(
     Ok(decoded_len)
 }
 
-/// Strictly validates that a kubeconfig server endpoint is a bare local HTTPS loopback Kubernetes API URI
-/// with zero userinfo (`@`), query string, fragment, control chars, or non-root path.
-pub fn is_local_https_k8s_endpoint(raw: &str) -> bool {
-    if raw.is_empty() || raw.len() > 2048 || raw != raw.trim() || raw.chars().any(char::is_control)
+fn parse_strict_https_k8s_origin(raw: &str, allowed_ports: &[u16]) -> Option<url::Url> {
+    if raw.is_empty()
+        || raw.len() > 2048
+        || raw != raw.trim()
+        || raw.chars().any(char::is_control)
+        || raw.contains('\\')
+        || raw.contains("..")
     {
-        return false;
+        return None;
     }
-    let Some(after_scheme) = raw.strip_prefix("https://") else {
-        return false;
-    };
+    let after_scheme = raw.strip_prefix("https://")?;
     let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
     if authority.is_empty() || authority.contains('@') {
-        return false;
+        return None;
     }
-    let Ok(parsed) = url::Url::parse(raw) else {
-        return false;
-    };
+    let parsed = url::Url::parse(raw).ok()?;
     if parsed.scheme() != "https"
         || !parsed.username().is_empty()
         || parsed.password().is_some()
@@ -329,18 +328,119 @@ pub fn is_local_https_k8s_endpoint(raw: &str) -> bool {
         || parsed.fragment().is_some()
         || !matches!(parsed.path(), "" | "/")
     {
-        return false;
+        return None;
     }
-    let Some(port) = parsed.port_or_known_default() else {
+    let port = parsed.port_or_known_default()?;
+    if !allowed_ports.contains(&port) {
+        return None;
+    }
+    Some(parsed)
+}
+
+/// Strictly validates that a kubeconfig server endpoint is a bare local HTTPS literal-loopback Kubernetes API URI
+/// with zero userinfo (`@`), query string, fragment, control chars, `\` / `..`, non-root path, or DNS hostname (`localhost`).
+pub fn is_local_https_k8s_endpoint(raw: &str) -> bool {
+    let Some(parsed) = parse_strict_https_k8s_origin(raw, &[443, 6443, 8443, 10443]) else {
         return false;
     };
-    if !matches!(port, 443 | 6443 | 8443 | 10443) {
-        return false;
-    }
     match parsed.host() {
         Some(url::Host::Ipv4(v4)) => v4.is_loopback(),
         Some(url::Host::Ipv6(v6)) => v6.is_loopback(),
-        Some(url::Host::Domain(d)) => d.trim_end_matches('.').eq_ignore_ascii_case("localhost"),
-        None => false,
+        Some(url::Host::Domain(_)) | None => false,
+    }
+}
+
+/// Strictly validates a host-local kubeconfig `server:` endpoint (`https://` origin-only, no `@`/userinfo/query/fragment/`\`/`..`,
+/// path `""` or `"/"`, port `443`/`6443`/`8443`, literal loopback or RFC1918 private LAN IP — never `localhost`, IMDS, or public hosts).
+pub fn is_host_kubeconfig_https_endpoint(raw: &str) -> bool {
+    let Some(parsed) = parse_strict_https_k8s_origin(raw, &[443, 6443, 8443]) else {
+        return false;
+    };
+    match parsed.host() {
+        Some(url::Host::Ipv4(v4)) => v4.is_loopback() || v4.is_private(),
+        Some(url::Host::Ipv6(v6)) => {
+            v6.is_loopback()
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| v4.is_loopback() || v4.is_private())
+        }
+        Some(url::Host::Domain(_)) | None => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_host_kubeconfig_https_endpoint, is_local_https_k8s_endpoint};
+
+    #[test]
+    fn local_and_host_kubeconfig_endpoint_validators_enforce_strict_origin_and_rfc1918() {
+        for ok_local in [
+            "https://127.0.0.1:6443",
+            "https://127.0.0.1:6443/",
+            "https://[::1]:6443",
+            "https://127.0.0.1:8443",
+            "https://127.0.0.1:443",
+        ] {
+            assert!(
+                is_local_https_k8s_endpoint(ok_local),
+                "expected local valid: {ok_local}"
+            );
+            assert!(
+                is_host_kubeconfig_https_endpoint(ok_local),
+                "expected host kubeconfig valid: {ok_local}"
+            );
+        }
+
+        for ok_lan in [
+            "https://10.10.10.60:6443",
+            "https://10.0.0.1:443",
+            "https://172.16.5.10:8443",
+            "https://192.168.1.50:6443/",
+            "https://[::ffff:10.10.10.60]:6443",
+        ] {
+            assert!(
+                !is_local_https_k8s_endpoint(ok_lan),
+                "LAN IP must not pass loopback-only validator: {ok_lan}"
+            );
+            assert!(
+                is_host_kubeconfig_https_endpoint(ok_lan),
+                "RFC1918 LAN IP must pass host kubeconfig validator: {ok_lan}"
+            );
+        }
+
+        assert!(is_local_https_k8s_endpoint("https://127.0.0.1:10443"));
+        assert!(!is_host_kubeconfig_https_endpoint(
+            "https://127.0.0.1:10443"
+        ));
+
+        for bad in [
+            "http://127.0.0.1:6443",
+            "http://10.10.10.60:6443",
+            "https://localhost:6443",
+            "https://localhost.:6443",
+            "https://127.0.0.1:6443\\evil",
+            "https://127.0.0.1:6443/..",
+            "https://10.10.10.60:6443/api/v1",
+            "https://10.10.10.60:6443?foo=bar",
+            "https://10.10.10.60:6443#frag",
+            "https://user@10.10.10.60:6443",
+            "https://169.254.169.254:443",
+            "https://[fd00:ec2::254]:443",
+            "https://[fe80::1]:6443",
+            "https://8.8.8.8:6443",
+            "https://evil.example.com:6443",
+            "https://10.10.10.60:2375",
+            "https://127.0.0.1:9100",
+            "https://0.0.0.0:6443",
+        ] {
+            assert!(
+                !is_local_https_k8s_endpoint(bad),
+                "must reject in local validator: {bad}"
+            );
+            assert!(
+                !is_host_kubeconfig_https_endpoint(bad),
+                "must reject in host kubeconfig validator: {bad}"
+            );
+        }
     }
 }

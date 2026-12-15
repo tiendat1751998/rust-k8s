@@ -114,20 +114,38 @@ impl HostDiagnosticsService {
     }
 
     pub async fn inspect_sysctl(&self, req: InspectSysctlRequest) -> AgentResponse {
-        sysctl::inspect_sysctl(&self.proc_root, &self.sysops_cfg, req).await
+        self.inspect_sysctl_with_lease(req, false).await
+    }
+
+    pub async fn inspect_sysctl_with_lease(
+        &self,
+        req: InspectSysctlRequest,
+        lease_granted: bool,
+    ) -> AgentResponse {
+        sysctl::inspect_sysctl_with_lease(&self.proc_root, &self.sysops_cfg, req, lease_granted)
+            .await
     }
 
     pub async fn apply_sysctl_dropin(&self, req: ApplySysctlDropInRequest) -> AgentResponse {
+        self.apply_sysctl_dropin_with_lease(req, false).await
+    }
+
+    pub async fn apply_sysctl_dropin_with_lease(
+        &self,
+        req: ApplySysctlDropInRequest,
+        lease_granted: bool,
+    ) -> AgentResponse {
         #[cfg(any(test, feature = "test-support"))]
         let bin = self.sysctl_override.as_deref().unwrap_or("sysctl");
         #[cfg(not(any(test, feature = "test-support")))]
         let bin = "sysctl";
-        sysctl::apply_sysctl_dropin(
+        sysctl::apply_sysctl_dropin_with_lease(
             &self.proc_root,
             &self.sysops_cfg,
             &self.sysctl_sem,
             req,
             bin,
+            lease_granted,
         )
         .await
     }

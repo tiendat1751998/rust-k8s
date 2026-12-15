@@ -1,9 +1,10 @@
 //! Docker, Swarm, Compose, container exec, volumes, networks, and images RPC dispatch.
 
-use common::{AgentCommand, TunnelFrame};
+use common::{AgentCommand, NodeLeaseCapability, TunnelFrame};
 use tokio::sync::mpsc;
 
 use crate::docker_ops::ExecContainerOpts;
+use crate::rpc_auth::RpcExecutionContext;
 use crate::stream_dispatcher::StreamRegistry;
 
 use super::{AgentDispatcher, DispatchOutcome};
@@ -21,6 +22,7 @@ impl AgentDispatcher {
         &self,
         stream_id: u64,
         cmd: AgentCommand,
+        exec_ctx: &RpcExecutionContext,
         outbound: &mpsc::Sender<TunnelFrame>,
         streams: &StreamRegistry,
     ) -> DispatchOutcome {
@@ -95,7 +97,7 @@ impl AgentDispatcher {
                 user,
             } => {
                 self.docker
-                    .exec_container(
+                    .exec_container_with_root_lease(
                         stream_id,
                         ExecContainerOpts {
                             container_id: &container_id,
@@ -107,6 +109,7 @@ impl AgentDispatcher {
                         },
                         outbound.clone(),
                         streams,
+                        exec_ctx.has_capability(NodeLeaseCapability::RootContainerExec),
                     )
                     .await
             }

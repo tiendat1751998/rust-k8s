@@ -11,7 +11,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use common::{AgentCommand, AgentResponse, NodeId, TunnelFrame, WorkspaceId};
+use chrono::Utc;
+use common::{AgentCommand, AgentResponse, NodeId, RpcRequest, TunnelFrame, WorkspaceId};
+use ed25519_dalek::VerifyingKey;
 use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
@@ -39,6 +41,7 @@ use crate::logs_ring::LogRingSlab;
 use crate::logs_watcher::LogSourceSpec;
 #[cfg(any(test, feature = "test-support"))]
 use crate::pty_session::PtyCommandSpec;
+use crate::rpc_auth::{AgentRpcAuthEngine, RpcExecutionContext};
 use crate::script_runner::ScriptRunner;
 pub use crate::stream_dispatcher::StreamRegistry;
 use crate::stream_dispatcher::{StreamDispatchDeps, dispatch_streaming_command};
@@ -135,9 +138,29 @@ pub trait CommandHandler: Send + Sync {
         self.handle_command(stream_id, cmd, outbound)
     }
 
+    fn handle_rpc_request(
+        &self,
+        stream_id: u64,
+        req: RpcRequest,
+        outbound: mpsc::Sender<TunnelFrame>,
+        streams: &StreamRegistry,
+    ) -> impl Future<Output = AgentResponse> + Send {
+        self.handle_command_with_context(stream_id, req.cmd, outbound, streams)
+    }
+
+    fn x25519_pubkey_hex(&self) -> Option<String> {
+        None
+    }
+
     fn on_stream_close(&self, _stream_id: u64) {}
 
-    fn on_tunnel_handshake(&self, _workspace_id: WorkspaceId, _node_id: NodeId) {}
+    fn on_tunnel_handshake(
+        &self,
+        _workspace_id: WorkspaceId,
+        _node_id: NodeId,
+    ) -> Result<(), String> {
+        Ok(())
+    }
 
     fn on_tunnel_connected(
         &self,
@@ -198,7 +221,11 @@ pub struct AgentDispatcher {
     pub(super) backup_sem: Arc<Semaphore>,
     pub(super) k8s_relay: K8sRelayProxy,
     pub(super) k8s_rescue: K8sRescueAgentConfig,
+    pub(super) k8s_remediate_sem: Arc<Semaphore>,
     pub(super) live_token: Arc<LiveAgentToken>,
+    pub(super) rpc_auth: Arc<AgentRpcAuthEngine>,
+    pub(super) state_dir: PathBuf,
+    pub(super) admin_kubeconfig_path: PathBuf,
     pub(super) host_files: HostFileService,
     pub(super) script_runner: ScriptRunner,
     pub(super) sysops: HostSysOpsService,
@@ -231,7 +258,11 @@ impl AgentDispatcher {
         let slab = LogRingSlab::new(&config.hostname)
             .ok()
             .map(|s| Arc::new(Mutex::new(s)));
-        Self::build_from_parts(config, telemetry, slab, Vec::new(), docker)
+        let rpc_auth = Arc::new(AgentRpcAuthEngine::new(
+            config.zero_ssh.command_verify_pubkey,
+            Some(&config.zero_ssh.state_dir),
+        ));
+        Self::build_from_parts(config, telemetry, slab, Vec::new(), docker, rpc_auth)
     }
 
     pub fn try_from_config(
@@ -249,12 +280,17 @@ impl AgentDispatcher {
         docker: DockerOps,
     ) -> anyhow::Result<Self> {
         let slab = Arc::new(Mutex::new(LogRingSlab::new(&config.hostname)?));
+        let rpc_auth = Arc::new(AgentRpcAuthEngine::try_new(
+            config.zero_ssh.command_verify_pubkey,
+            Some(&config.zero_ssh.state_dir),
+        )?);
         Ok(Self::build_from_parts(
             config,
             telemetry,
             Some(slab),
             log_sources,
             docker,
+            rpc_auth,
         ))
     }
 
@@ -264,6 +300,7 @@ impl AgentDispatcher {
         slab: Option<Arc<Mutex<LogRingSlab>>>,
         log_sources: Vec<LogSourceSpec>,
         mut docker: DockerOps,
+        rpc_auth: Arc<AgentRpcAuthEngine>,
     ) -> Self {
         docker.apply_config_exec_idle_timeout(config.exec_idle_timeout);
         docker.apply_allow_root_container_exec(config.allow_root_container_exec);
@@ -324,7 +361,11 @@ impl AgentDispatcher {
             backup_sem: Arc::new(Semaphore::new(1)),
             k8s_relay: K8sRelayProxy::new(K8sRelayConfig::from_agent_config(config)),
             k8s_rescue: config.k8s_rescue.clone(),
+            k8s_remediate_sem: Arc::new(Semaphore::new(1)),
             live_token: Arc::new(LiveAgentToken::from_config(config)),
+            rpc_auth,
+            state_dir: config.zero_ssh.state_dir.clone(),
+            admin_kubeconfig_path: config.zero_ssh.admin_kubeconfig_path.clone(),
             host_files: HostFileService::from_agent_config(config),
             script_runner: ScriptRunner::from_agent_config(
                 config,
@@ -364,21 +405,32 @@ impl AgentDispatcher {
         self
     }
 
-    /// Updates `(workspace_id, node_id)` in place, refusing cross-workspace overwrites.
-    pub fn set_node_identity(&self, workspace_id: WorkspaceId, node_id: NodeId) {
+    /// Establishes `(workspace_id, node_id)` in place, failing closed on mismatched `workspace_id`
+    /// or any attempt to overwrite an already-pinned `node_id` (from mTLS SPIFFE cert, `AGENT_NODE_ID`, or first handshake).
+    pub fn set_node_identity(
+        &self,
+        workspace_id: WorkspaceId,
+        node_id: NodeId,
+    ) -> Result<(), String> {
         let mut guard = self
             .identity
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if guard.0 != workspace_id {
-            tracing::warn!(
-                configured_workspace_id = %guard.0,
-                incoming_workspace_id = %workspace_id,
-                "ignoring node identity update for mismatched workspace_id"
-            );
-            return;
+            return Err(format!(
+                "mismatched workspace_id {workspace_id} != configured {}",
+                guard.0
+            ));
+        }
+        if let Some(existing) = guard.1
+            && existing != node_id
+        {
+            return Err(format!(
+                "refusing to overwrite pinned node_id {existing} with mismatched node_id {node_id}"
+            ));
         }
         guard.1 = Some(node_id);
+        Ok(())
     }
 
     /// Returns current `(workspace_id, node_id)` identity known to this dispatcher.
@@ -407,10 +459,104 @@ impl AgentDispatcher {
         Arc::clone(&self.live_token)
     }
 
+    /// Returns this agent's ephemeral in-RAM 64-character hex X25519 public key.
+    pub fn x25519_pubkey_hex(&self) -> String {
+        self.rpc_auth.x25519_pubkey_hex().to_owned()
+    }
+
+    /// Configures or updates the pinned Ed25519 control-plane command verification public key,
+    /// failing closed if a different key is already pinned.
+    pub fn set_command_verify_pubkey(&self, vk: VerifyingKey) -> Result<(), String> {
+        self.rpc_auth.set_verify_pubkey(vk)
+    }
+
+    /// Builder-style helper configuring the Ed25519 command verification key (used in tests/bootstrap).
+    pub fn with_command_verify_pubkey(self, vk: VerifyingKey) -> Self {
+        if let Err(err) = self.rpc_auth.set_verify_pubkey(vk) {
+            tracing::warn!(error = %err, "ignored conflicting command verify pubkey in builder");
+        }
+        self
+    }
+
+    /// Verifies `RpcRequest.auth` (Ed25519 signature, anti-replay, lease, ephemeral secret unseal)
+    /// and dispatches the command with the resulting [`RpcExecutionContext`].
+    pub async fn handle_authenticated_rpc(
+        &self,
+        stream_id: u64,
+        req: RpcRequest,
+        outbound: mpsc::Sender<TunnelFrame>,
+        streams: &StreamRegistry,
+    ) -> AgentResponse {
+        if let Err(err) = req.cmd.validate() {
+            return AgentResponse::Error {
+                code: err.error_code(),
+                message: err.to_string(),
+            };
+        }
+        let (workspace_id, node_id) = self.node_identity();
+        let exec_ctx = match self
+            .rpc_auth
+            .authorize_rpc_async(
+                workspace_id,
+                node_id,
+                &req.cmd,
+                req.auth.as_ref(),
+                Utc::now().timestamp_millis(),
+            )
+            .await
+        {
+            Ok(ctx) => ctx,
+            Err((code, message)) => return AgentResponse::Error { code, message },
+        };
+        self.dispatch_with_exec_ctx(stream_id, req.cmd, &exec_ctx, outbound, streams)
+            .await
+    }
+
+    async fn dispatch_with_exec_ctx(
+        &self,
+        stream_id: u64,
+        cmd: AgentCommand,
+        exec_ctx: &RpcExecutionContext,
+        outbound: mpsc::Sender<TunnelFrame>,
+        streams: &StreamRegistry,
+    ) -> AgentResponse {
+        let cmd = match self
+            .try_dispatch_sysops(stream_id, cmd, exec_ctx, &outbound, streams)
+            .await
+        {
+            DispatchOutcome::Handled(resp) => return *resp,
+            DispatchOutcome::Unhandled(cmd) => *cmd,
+        };
+        let cmd = match self
+            .try_dispatch_docker(stream_id, cmd, exec_ctx, &outbound, streams)
+            .await
+        {
+            DispatchOutcome::Handled(resp) => return *resp,
+            DispatchOutcome::Unhandled(cmd) => *cmd,
+        };
+        let cmd = match self.try_dispatch_db_ops(cmd, exec_ctx).await {
+            DispatchOutcome::Handled(resp) => return *resp,
+            DispatchOutcome::Unhandled(cmd) => *cmd,
+        };
+        let cmd = match self.try_dispatch_host_files(cmd, exec_ctx).await {
+            DispatchOutcome::Handled(resp) => return *resp,
+            DispatchOutcome::Unhandled(cmd) => *cmd,
+        };
+        let cmd = match self
+            .try_dispatch_deploy_backup(stream_id, cmd, exec_ctx, &outbound)
+            .await
+        {
+            DispatchOutcome::Handled(resp) => return *resp,
+            DispatchOutcome::Unhandled(cmd) => *cmd,
+        };
+        self.dispatch_stream(stream_id, cmd, exec_ctx, outbound, streams)
+    }
+
     fn dispatch_stream(
         &self,
         stream_id: u64,
         cmd: AgentCommand,
+        exec_ctx: &RpcExecutionContext,
         outbound: mpsc::Sender<TunnelFrame>,
         streams: &StreamRegistry,
     ) -> AgentResponse {
@@ -424,6 +570,7 @@ impl AgentDispatcher {
                 docker_compose: &self.docker_compose,
                 git_deploy: &self.git_deploy,
                 db_ops: &self.db_ops,
+                exec_ctx,
                 stall_timeout: self.stream_stall_timeout,
                 active_streams_sem: &self.active_streams_sem,
                 tail_streams_sem: &self.tail_streams_sem,
@@ -461,36 +608,24 @@ impl CommandHandler for AgentDispatcher {
                 message: err.to_string(),
             };
         }
-        let cmd = match self
-            .try_dispatch_sysops(stream_id, cmd, &outbound, streams)
+        let empty = RpcExecutionContext::default();
+        self.dispatch_with_exec_ctx(stream_id, cmd, &empty, outbound, streams)
             .await
-        {
-            DispatchOutcome::Handled(resp) => return *resp,
-            DispatchOutcome::Unhandled(cmd) => *cmd,
-        };
-        let cmd = match self
-            .try_dispatch_docker(stream_id, cmd, &outbound, streams)
+    }
+
+    async fn handle_rpc_request(
+        &self,
+        stream_id: u64,
+        req: RpcRequest,
+        outbound: mpsc::Sender<TunnelFrame>,
+        streams: &StreamRegistry,
+    ) -> AgentResponse {
+        self.handle_authenticated_rpc(stream_id, req, outbound, streams)
             .await
-        {
-            DispatchOutcome::Handled(resp) => return *resp,
-            DispatchOutcome::Unhandled(cmd) => *cmd,
-        };
-        let cmd = match self.try_dispatch_db_ops(cmd).await {
-            DispatchOutcome::Handled(resp) => return *resp,
-            DispatchOutcome::Unhandled(cmd) => *cmd,
-        };
-        let cmd = match self.try_dispatch_host_files(cmd).await {
-            DispatchOutcome::Handled(resp) => return *resp,
-            DispatchOutcome::Unhandled(cmd) => *cmd,
-        };
-        let cmd = match self
-            .try_dispatch_deploy_backup(stream_id, cmd, &outbound)
-            .await
-        {
-            DispatchOutcome::Handled(resp) => return *resp,
-            DispatchOutcome::Unhandled(cmd) => *cmd,
-        };
-        self.dispatch_stream(stream_id, cmd, outbound, streams)
+    }
+
+    fn x25519_pubkey_hex(&self) -> Option<String> {
+        Some(self.rpc_auth.x25519_pubkey_hex().to_owned())
     }
 
     fn live_auth_token(&self) -> Option<Arc<LiveAgentToken>> {
@@ -501,8 +636,12 @@ impl CommandHandler for AgentDispatcher {
         self.stream_hub.cancel_stream(stream_id);
     }
 
-    fn on_tunnel_handshake(&self, workspace_id: WorkspaceId, node_id: NodeId) {
-        self.set_node_identity(workspace_id, node_id);
+    fn on_tunnel_handshake(
+        &self,
+        workspace_id: WorkspaceId,
+        node_id: NodeId,
+    ) -> Result<(), String> {
+        self.set_node_identity(workspace_id, node_id)
     }
 
     fn on_tunnel_disconnected(&self) {

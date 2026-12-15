@@ -9,6 +9,7 @@ use common::{ErrorCode, validate_host_file_path};
 use thiserror::Error;
 
 use crate::config::AgentConfig;
+use crate::config::zero_ssh::LEASED_DEFAULT_HOST_FILE_ROOTS;
 
 #[cfg(unix)]
 use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, Stat, fstat, openat, statat};
@@ -22,6 +23,7 @@ pub(crate) const TEMP_FILE_PREFIX: &str = ".k8sagents-tmp-";
 
 /// Unconditional permanent path denylist enforced regardless of `AGENT_ALLOWED_FILE_ROOTS`.
 const PERMANENT_DENIED_PATHS: &[&str] = &[
+    "/boot",
     "/proc",
     "/sys",
     "/dev",
@@ -142,6 +144,7 @@ pub struct ResolvedJailPath {
 pub struct HostFileJail {
     allowed_roots: Vec<PathBuf>,
     dynamic_denied_paths: Vec<PathBuf>,
+    allow_k8s_manifests_subroot: bool,
 }
 
 impl HostFileJail {
@@ -169,15 +172,43 @@ impl HostFileJail {
         if let Some(ref p) = config.etcd_backup.key_path {
             dynamic_denied.push(p.clone());
         }
+        dynamic_denied.push(config.zero_ssh.state_dir.clone());
+        dynamic_denied.push(config.zero_ssh.admin_kubeconfig_path.clone());
 
         Self {
             allowed_roots: config.host_files.allowed_roots.clone(),
             dynamic_denied_paths: dynamic_denied,
+            allow_k8s_manifests_subroot: false,
         }
     }
 
     pub fn is_enabled(&self) -> bool {
         !self.allowed_roots.is_empty()
+    }
+
+    /// Returns a per-RPC jail clone honoring a verified `HostFilesMutate` capability lease.
+    ///
+    /// When `AGENT_ALLOWED_FILE_ROOTS` is empty, unlocks safe operational roots
+    /// `["/var/log", "/opt", "/srv", "/etc/nginx", "/etc/kubernetes/manifests"]` while
+    /// keeping ALL permanent anti-brick & secret denylists (`/etc/shadow`, `/etc/gshadow`,
+    /// `/etc/sudoers*`, `/root/.ssh`, `/boot`, `/var/lib/k8s-agent`, `/etc/kubernetes/pki`,
+    /// `/etc/kubernetes/*.conf`, etc.) strictly enforced!
+    pub fn with_leased_host_files_mutate(&self) -> Self {
+        let mut next = self.clone();
+        if next.allowed_roots.is_empty() {
+            next.allowed_roots = LEASED_DEFAULT_HOST_FILE_ROOTS
+                .iter()
+                .map(PathBuf::from)
+                .collect();
+            next.allow_k8s_manifests_subroot = true;
+        } else if next
+            .allowed_roots
+            .iter()
+            .any(|r| normalize_slash_str(&r.to_string_lossy()) == "/etc/kubernetes/manifests")
+        {
+            next.allow_k8s_manifests_subroot = true;
+        }
+        next
     }
 
     /// Builds a read-only jail confined strictly to a single configured root (e.g. `/var/log/nginx`),
@@ -186,6 +217,7 @@ impl HostFileJail {
         Self {
             allowed_roots: vec![root],
             dynamic_denied_paths: Vec::new(),
+            allow_k8s_manifests_subroot: false,
         }
     }
 
@@ -496,6 +528,12 @@ impl HostFileJail {
             ));
         }
         for denied in PERMANENT_DENIED_PATHS {
+            if *denied == "/etc/kubernetes"
+                && self.allow_k8s_manifests_subroot
+                && slash_path_matches_prefix(&norm, "/etc/kubernetes/manifests")
+            {
+                continue;
+            }
             if slash_path_matches_prefix(&norm, denied)
                 || (for_delete && slash_path_matches_prefix(denied, &norm))
             {
@@ -553,6 +591,12 @@ impl HostFileJail {
         }
         let norm_str = normalize_slash_str(&norm_path.to_string_lossy());
         for denied in PERMANENT_DENIED_PATHS {
+            if *denied == "/etc/kubernetes"
+                && self.allow_k8s_manifests_subroot
+                && slash_path_matches_prefix(&norm_str, "/etc/kubernetes/manifests")
+            {
+                continue;
+            }
             let denied_path = Path::new(denied);
             let denied_canon = canonicalize_with_ancestor(denied_path)
                 .map(|p| normalize_slash_str(&normalize_for_compare(&p).to_string_lossy()))

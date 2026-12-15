@@ -117,10 +117,20 @@ impl ScriptRunner {
         req: RunHostScriptRequest,
         session_cancel: &CancellationToken,
     ) -> AgentResponse {
-        if !self.cfg.enabled {
+        self.run_script_with_lease(req, session_cancel, false).await
+    }
+
+    /// Executes [`RunHostScriptRequest`] honoring an optional signed `ScriptRunner` capability lease.
+    pub async fn run_script_with_lease(
+        &self,
+        req: RunHostScriptRequest,
+        session_cancel: &CancellationToken,
+        lease_granted: bool,
+    ) -> AgentResponse {
+        if !self.cfg.enabled && !lease_granted {
             return AgentResponse::Error {
                 code: ErrorCode::Forbidden,
-                message: "script runner is disabled (AGENT_ENABLE_SCRIPT_RUNNER is false)"
+                message: "script runner requires a signed ScriptRunner lease or AGENT_ENABLE_SCRIPT_RUNNER=true"
                     .to_owned(),
             };
         }
@@ -266,11 +276,23 @@ impl ScriptRunner {
         emitter: &StreamEmitter,
         cancel: &CancellationToken,
     ) {
-        if !self.cfg.enabled {
+        self.run_script_stream_with_lease(req, emitter, cancel, false)
+            .await;
+    }
+
+    /// Streaming variant of [`run_script_with_lease`] honoring an optional signed `ScriptRunner` lease.
+    pub async fn run_script_stream_with_lease(
+        &self,
+        req: RunHostScriptRequest,
+        emitter: &StreamEmitter,
+        cancel: &CancellationToken,
+        lease_granted: bool,
+    ) {
+        if !self.cfg.enabled && !lease_granted {
             emitter
                 .finish_error(
                     ErrorCode::Forbidden,
-                    "script runner is disabled (AGENT_ENABLE_SCRIPT_RUNNER is false)",
+                    "script runner requires a signed ScriptRunner lease or AGENT_ENABLE_SCRIPT_RUNNER=true",
                 )
                 .await;
             return;

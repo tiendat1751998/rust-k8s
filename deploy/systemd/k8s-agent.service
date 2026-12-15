@@ -19,15 +19,16 @@ MemoryHigh=64M
 MemoryMax=512M
 NoNewPrivileges=yes
 ProtectSystem=strict
-ProtectHome=true
+ProtectHome=yes
 PrivateTmp=yes
 ProtectKernelModules=true
-ProtectKernelLogs=true
+ProtectKernelLogs=false
 LockPersonality=true
 ReadOnlyPaths=/proc
 StateDirectory=k8s-agent
 StateDirectoryMode=0700
-ReadWritePaths=-/run/docker.sock -/var/run/docker.sock -/run/systemd/private -/run/dbus/system_bus_socket
+ReadWritePaths=-/var/lib/k8s-agent -/var/log -/run/docker.sock -/var/run/docker.sock -/run/containerd/containerd.sock -/etc/kubernetes -/var/lib/etcd -/var/lib/kubelet -/etc/sysctl.d -/proc/sys -/etc/nginx -/etc/letsencrypt -/var/lib/letsencrypt -/etc/cron.d -/etc/ufw -/etc/fstab -/etc/systemd/system/docker.service.d
+ReadWritePaths=-/run/systemd/private -/run/dbus/system_bus_socket
 # Operators enabling local_nfs, volume_dir restores, or opt-in Host PTY should add a drop-in via:
 #   sudo systemctl edit k8s-agent
 # setting e.g. ReadWritePaths=/srv/backups ... and/or ProtectHome=read-only (or false).

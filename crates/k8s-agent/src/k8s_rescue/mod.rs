@@ -1,11 +1,15 @@
 //! Stage 3 M7 local Kubernetes node diagnostics (`InspectK8sNodeHealth`) and fail-closed remediations (`RemediateK8sNode`).
 
+pub mod etcd_repair;
 pub mod findings;
 pub mod inspect;
 pub mod pki;
 pub mod remediate;
+pub mod static_pods;
 
 use std::io::ErrorKind;
+#[cfg(any(test, feature = "test-support"))]
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -18,17 +22,26 @@ use tokio::task::JoinHandle;
 
 use crate::config::k8s_rescue::{DEFAULT_K8S_RESCUE_CMD_MAX_BYTES, MAX_CMD_ERROR_DETAIL_CHARS};
 
+pub use etcd_repair::{
+    EtcdRepairPaths, execute_repair_etcd_data_dir, recover_orphaned_etcd_manifest,
+};
 pub use findings::{
-    FindingsInput, build_diagnostic_findings, evaluate_disk_check, parse_crictl_ps_output,
-    parse_proc_swaps, parse_systemctl_show_output,
+    FindingsInput, build_diagnostic_findings, build_diagnostic_findings_with_static_pods,
+    evaluate_disk_check, parse_crictl_ps_output, parse_proc_swaps, parse_systemctl_show_output,
 };
 pub use inspect::inspect_k8s_node_health;
 #[cfg(any(test, feature = "test-support"))]
 pub use inspect::inspect_k8s_node_health_with_overrides;
 pub use pki::classify_cert_status;
-pub use remediate::remediate_k8s_node;
+pub use remediate::{remediate_k8s_node, remediate_k8s_node_with_lease};
 #[cfg(any(test, feature = "test-support"))]
-pub use remediate::remediate_k8s_node_with_overrides;
+pub use remediate::{
+    remediate_k8s_node_with_overrides, remediate_k8s_node_with_overrides_and_lease,
+};
+pub use static_pods::{
+    detect_etcd_bbolt_corruption_in_logs, inspect_static_pods_and_logs,
+    is_etcd_bbolt_corruption_line,
+};
 
 pub(crate) const MAX_DETAIL_BYTES: usize = 1024;
 pub(crate) const MAX_SUMMARY_BYTES: usize = 512;
@@ -51,6 +64,9 @@ pub struct K8sRescueOverrides {
     pub remediate_timeout: Option<Duration>,
     pub probe_timeout: Option<Duration>,
     pub now_override: Option<DateTime<Utc>>,
+    pub manifests_dir: Option<PathBuf>,
+    pub pod_logs_dir: Option<PathBuf>,
+    pub etcd_repair_paths: Option<EtcdRepairPaths>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -366,10 +366,25 @@ pub async fn systemd_op_with_allowlist(
     action: SystemdAction,
     allowed_units: &[String],
 ) -> AgentResponse {
+    systemd_op_with_allowlist_and_lease(unit, action, allowed_units, false).await
+}
+
+/// Executes a systemd operation honoring an optional signed `SystemdMutate` lease while
+/// ALWAYS enforcing the immutable permanent denylist (`ssh`, `sshd`, `openssh*`, `k8s-agent`, etc.).
+pub async fn systemd_op_with_allowlist_and_lease(
+    unit: &ValidatedUnitName,
+    action: SystemdAction,
+    allowed_units: &[String],
+    lease_granted: bool,
+) -> AgentResponse {
     let policy_res = match action {
         SystemdAction::Status => validate_systemd_unit_denylist_only(unit),
         SystemdAction::Start | SystemdAction::Stop | SystemdAction::Restart => {
-            validate_systemd_unit_policy(unit, allowed_units)
+            if lease_granted {
+                validate_systemd_unit_denylist_only(unit)
+            } else {
+                validate_systemd_unit_policy(unit, allowed_units)
+            }
         }
     };
     if let Err((code, message)) = policy_res {

@@ -6,6 +6,7 @@ use common::{
     K8sCertHealthStatus, K8sCriContainerSummary, K8sDiagnosticFinding, K8sDiskCheck,
     K8sFindingCode, K8sFindingSeverity, K8sPkiCertStatus, K8sPortProbe, K8sRemediationAction,
     K8sServiceStatus, K8sSwapEntry, MAX_K8S_RESCUE_FINDINGS, MAX_K8S_RESCUE_SWAP_ENTRIES,
+    StaticPodDiagnostic,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -249,8 +250,37 @@ fn push_finding(
     });
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StaticPodHealthKind {
+    CrashloopCorrupt,
+    Unhealthy,
+    HealthyOrOther,
+}
+
+impl StaticPodHealthKind {
+    fn from_raw(raw: &str) -> Self {
+        if raw.trim().eq_ignore_ascii_case("crashloop_corrupt") {
+            Self::CrashloopCorrupt
+        } else if raw.trim().eq_ignore_ascii_case("unhealthy") {
+            Self::Unhealthy
+        } else {
+            Self::HealthyOrOther
+        }
+    }
+}
+
 /// Produces deterministic, capped (`<= 32`) [`K8sDiagnosticFinding`] records from inspection signals.
 pub fn build_diagnostic_findings(input: FindingsInput<'_>) -> Vec<K8sDiagnosticFinding> {
+    build_diagnostic_findings_with_static_pods(input, &[], None)
+}
+
+/// Produces deterministic, capped (`<= 32`) [`K8sDiagnosticFinding`] records including pure-Rust
+/// static-pod manifest/log diagnostics and `ETCD_BBOLT_CORRUPTION` findings (zero `crictl` dependency).
+pub fn build_diagnostic_findings_with_static_pods(
+    input: FindingsInput<'_>,
+    static_pod_diagnostics: &[StaticPodDiagnostic],
+    etcd_corruption_detail: Option<&str>,
+) -> Vec<K8sDiagnosticFinding> {
     use K8sFindingCode as C;
     use K8sFindingSeverity as S;
     use K8sRemediationAction as A;
@@ -314,16 +344,35 @@ pub fn build_diagnostic_findings(input: FindingsInput<'_>) -> Vec<K8sDiagnosticF
         || input
             .static_pods
             .iter()
-            .any(|p| p.is_control_plane && p.name.contains("etcd"));
+            .any(|p| p.is_control_plane && p.name.contains("etcd"))
+        || static_pod_diagnostics
+            .iter()
+            .any(|d| d.manifest_present && d.name == "etcd");
     let has_api = has_etcd
         || input
             .static_pods
             .iter()
             .any(|p| p.is_control_plane && p.name.contains("kube-apiserver"))
+        || static_pod_diagnostics
+            .iter()
+            .any(|d| d.manifest_present && d.name == "kube-apiserver")
         || input
             .pki_certs
             .iter()
             .any(|c| c.file_name.ends_with("apiserver.crt"));
+
+    if let Some(detail) = etcd_corruption_detail.filter(|d| !d.trim().is_empty()) {
+        push_finding(
+            &mut out,
+            C::EtcdBboltCorruption,
+            S::Critical,
+            "ETCD_BBOLT_CORRUPTION: etcd bbolt freepages/database corruption detected in pod crash logs",
+            Some(detail),
+            Some(A::RepairEtcdDataDir {
+                allow_clean_rebootstrap_on_unrecoverable: false,
+            }),
+        );
+    }
 
     for p in input.ports.iter().filter(|p| !p.listening) {
         let (expected, action) = match p.port {
@@ -384,6 +433,43 @@ pub fn build_diagnostic_findings(input: FindingsInput<'_>) -> Vec<K8sDiagnosticF
             input.crictl_error,
             None,
         );
+        for diag in static_pod_diagnostics {
+            if !diag.manifest_present {
+                continue;
+            }
+            match StaticPodHealthKind::from_raw(&diag.status) {
+                StaticPodHealthKind::CrashloopCorrupt => {
+                    if etcd_corruption_detail.is_none() {
+                        let m = format!("Static pod {} is crashlooping with corruption", diag.name);
+                        push_finding(
+                            &mut out,
+                            C::ControlPlanePodUnhealthy,
+                            S::Critical,
+                            &m,
+                            diag.last_error.as_deref(),
+                            Some(A::RepairEtcdDataDir {
+                                allow_clean_rebootstrap_on_unrecoverable: false,
+                            }),
+                        );
+                    }
+                }
+                StaticPodHealthKind::Unhealthy => {
+                    let m = format!(
+                        "Static pod {} reported errors in /var/log/pods (pure-Rust probe)",
+                        diag.name
+                    );
+                    push_finding(
+                        &mut out,
+                        C::ControlPlanePodUnhealthy,
+                        S::Warning,
+                        &m,
+                        diag.last_error.as_deref(),
+                        Some(A::RestartKubelet),
+                    );
+                }
+                StaticPodHealthKind::HealthyOrOther => {}
+            }
+        }
     } else {
         for p in input.static_pods.iter().filter(|p| {
             p.is_control_plane && CriStateKind::from_raw(&p.state) != CriStateKind::Running

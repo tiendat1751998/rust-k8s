@@ -63,16 +63,26 @@ pub async fn issue_nginx_tls_cert(
     nginx_sem: &Arc<Semaphore>,
     req: IssueNginxTlsCertRequest,
 ) -> AgentResponse {
-    if !cfg.allow_nginx {
+    issue_nginx_tls_cert_with_lease(cfg, nginx_sem, req, false).await
+}
+
+/// Issues or renews a Let's Encrypt TLS certificate, honoring an optional signed `CertbotIssue` lease.
+pub async fn issue_nginx_tls_cert_with_lease(
+    cfg: &SysOpsAgentConfig,
+    nginx_sem: &Arc<Semaphore>,
+    req: IssueNginxTlsCertRequest,
+    lease_granted: bool,
+) -> AgentResponse {
+    if !cfg.allow_nginx && !lease_granted {
         return AgentResponse::Error {
             code: ErrorCode::Forbidden,
             message: "host sysops `nginx` is disabled (AGENT_ENABLE_SYSOPS/AGENT_SYSOPS_ALLOW_NGINX is false)".to_owned(),
         };
     }
-    if !cfg.allow_certbot {
+    if !cfg.allow_certbot && !lease_granted {
         return AgentResponse::Error {
             code: ErrorCode::Forbidden,
-            message: "certbot TLS issuance is disabled (AGENT_ALLOW_CERTBOT is false)".to_owned(),
+            message: "certbot TLS issuance requires a signed CertbotIssue lease or AGENT_ALLOW_CERTBOT=true".to_owned(),
         };
     }
     if let Err(err) = req.validate() {

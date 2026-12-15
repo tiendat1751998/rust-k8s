@@ -16,7 +16,7 @@ pub mod tar_guard;
 pub mod valkey_driver;
 pub mod volume_tar;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::future::Future;
 use std::io::{self, Read, Write};
@@ -192,12 +192,30 @@ pub fn check_secrets_env_permissions(path: &Path) -> Result<(), BackupExecError>
     }
 }
 
-/// Resolves an `env:VAR` secret strictly inside agent memory after verifying `secrets.env` mode `0600`.
-pub fn resolve_agent_secret(
+/// Resolves an `env:<KEY>` or in-RAM `vault:<uuid>` secret reference strictly inside agent memory.
+///
+/// - For `vault:<uuid>`: reads ONLY from `unsealed_secrets` with ZERO disk I/O, ZERO `overrides`
+///   fallback, and ZERO `std::env::var` fallback, failing closed if absent.
+/// - For `env:<KEY>`: verifies `secrets.env` mode `0600`, then resolves from `overrides`, process env, or `secrets.env`.
+pub fn resolve_agent_secret_with_unsealed(
     secret_ref: &SecretRefName,
     secrets_env_path: Option<&Path>,
     overrides: Option<&HashMap<String, SecretString>>,
+    unsealed_secrets: Option<&BTreeMap<String, Zeroizing<String>>>,
 ) -> Result<Zeroizing<String>, BackupExecError> {
+    if secret_ref.vault_secret_id().is_some() {
+        let key = secret_ref.as_str();
+        if let Some(map) = unsealed_secrets
+            && let Some(val) = map.get(key)
+        {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Ok(Zeroizing::new(trimmed.to_owned()));
+            }
+        }
+        return Err(BackupExecError::SecretMissing(key.to_owned()));
+    }
+
     if let Some(path) = secrets_env_path {
         check_secrets_env_permissions(path)?;
     }
@@ -244,6 +262,15 @@ pub fn resolve_agent_secret(
     Err(BackupExecError::SecretMissing(
         secret_ref.as_str().to_owned(),
     ))
+}
+
+/// Resolves an `env:VAR` (or ephemeral `vault:<uuid>` override) secret strictly inside agent memory.
+pub fn resolve_agent_secret(
+    secret_ref: &SecretRefName,
+    secrets_env_path: Option<&Path>,
+    overrides: Option<&HashMap<String, SecretString>>,
+) -> Result<Zeroizing<String>, BackupExecError> {
+    resolve_agent_secret_with_unsealed(secret_ref, secrets_env_path, overrides, None)
 }
 
 fn strip_matching_quotes(s: &str) -> &str {
@@ -339,13 +366,34 @@ pub async fn execute_run_backup(
     execute_run_backup_with_options(cfg, req, BackupExecOptions::default()).await
 }
 
+/// Executes a backup with per-RPC ephemeral unsealed `vault:<uuid>` secrets strictly in agent RAM.
+pub async fn execute_run_backup_with_context(
+    cfg: &BackupRuntimeConfig,
+    req: BackupRequest,
+    opts: BackupExecOptions,
+    unsealed_secrets: &BTreeMap<String, Zeroizing<String>>,
+) -> Result<BackupManifestInfo, BackupExecError> {
+    execute_run_backup_inner(cfg, req, opts, Some(unsealed_secrets)).await
+}
+
 /// Executes a streaming zero-knowledge backup with `bwlimit_kbps`, `timeout_secs`, `driver_options`, and `BackupProgress` streaming.
 pub async fn execute_run_backup_with_options(
     cfg: &BackupRuntimeConfig,
     req: BackupRequest,
     opts: BackupExecOptions,
 ) -> Result<BackupManifestInfo, BackupExecError> {
-    if let Some(ref p) = cfg.secrets_env_path {
+    execute_run_backup_inner(cfg, req, opts, None).await
+}
+
+async fn execute_run_backup_inner(
+    cfg: &BackupRuntimeConfig,
+    req: BackupRequest,
+    opts: BackupExecOptions,
+    unsealed_secrets: Option<&BTreeMap<String, Zeroizing<String>>>,
+) -> Result<BackupManifestInfo, BackupExecError> {
+    if req.secret_ref.vault_secret_id().is_none()
+        && let Some(ref p) = cfg.secrets_env_path
+    {
         check_secrets_env_permissions(p)?;
     }
     let pub_key = parse_x25519_public_key(&req.x25519_public_key)?;
@@ -405,16 +453,52 @@ pub async fn execute_run_backup_with_options(
                 execute_volume_backup(cfg, &req, &opts, src_dir, pub_key, &emitter).await
             }
             BackupDriver::Postgres => {
-                execute_postgres_backup(cfg, &req, &opts, pub_key, &emitter, deadline).await
+                execute_postgres_backup(
+                    cfg,
+                    &req,
+                    &opts,
+                    pub_key,
+                    &emitter,
+                    deadline,
+                    unsealed_secrets,
+                )
+                .await
             }
             BackupDriver::Mysql => {
-                execute_mysql_backup(cfg, &req, &opts, pub_key, &emitter, deadline).await
+                execute_mysql_backup(
+                    cfg,
+                    &req,
+                    &opts,
+                    pub_key,
+                    &emitter,
+                    deadline,
+                    unsealed_secrets,
+                )
+                .await
             }
             BackupDriver::Mongodb => {
-                execute_mongo_backup(cfg, &req, &opts, pub_key, &emitter, deadline).await
+                execute_mongo_backup(
+                    cfg,
+                    &req,
+                    &opts,
+                    pub_key,
+                    &emitter,
+                    deadline,
+                    unsealed_secrets,
+                )
+                .await
             }
             BackupDriver::Valkey => {
-                execute_valkey_backup(cfg, &req, &opts, pub_key, &emitter, deadline).await
+                execute_valkey_backup(
+                    cfg,
+                    &req,
+                    &opts,
+                    pub_key,
+                    &emitter,
+                    deadline,
+                    unsealed_secrets,
+                )
+                .await
             }
             BackupDriver::Etcd => {
                 execute_etcd_backup(cfg, &req, &opts, pub_key, &emitter, deadline).await
@@ -606,13 +690,34 @@ pub async fn execute_run_restore(
     execute_run_restore_with_options(cfg, req, BackupExecOptions::default()).await
 }
 
+/// Executes a restore with per-RPC ephemeral unsealed `vault:<uuid>` secrets strictly in agent RAM.
+pub async fn execute_run_restore_with_context(
+    cfg: &BackupRuntimeConfig,
+    req: RestoreExecRequest,
+    opts: BackupExecOptions,
+    unsealed_secrets: &BTreeMap<String, Zeroizing<String>>,
+) -> Result<String, BackupExecError> {
+    execute_run_restore_inner(cfg, req, opts, Some(unsealed_secrets)).await
+}
+
 /// Executes a step-up authorized zero-knowledge restore with `bwlimit_kbps`, `timeout_secs`, `driver_options`, and `BackupProgress` streaming.
 pub async fn execute_run_restore_with_options(
     cfg: &BackupRuntimeConfig,
     req: RestoreExecRequest,
     opts: BackupExecOptions,
 ) -> Result<String, BackupExecError> {
-    if let Some(ref p) = cfg.secrets_env_path {
+    execute_run_restore_inner(cfg, req, opts, None).await
+}
+
+async fn execute_run_restore_inner(
+    cfg: &BackupRuntimeConfig,
+    req: RestoreExecRequest,
+    opts: BackupExecOptions,
+    unsealed_secrets: Option<&BTreeMap<String, Zeroizing<String>>>,
+) -> Result<String, BackupExecError> {
+    if req.secret_ref.vault_secret_id().is_none()
+        && let Some(ref p) = cfg.secrets_env_path
+    {
         check_secrets_env_permissions(p)?;
     }
     let expected_manifest =
@@ -800,6 +905,7 @@ pub async fn execute_run_restore_with_options(
                         deadline,
                     },
                     &emitter,
+                    unsealed_secrets,
                 )
                 .await
             }
@@ -815,6 +921,7 @@ pub async fn execute_run_restore_with_options(
                         deadline,
                     },
                     &emitter,
+                    unsealed_secrets,
                 )
                 .await
             }
@@ -830,6 +937,7 @@ pub async fn execute_run_restore_with_options(
                         deadline,
                     },
                     &emitter,
+                    unsealed_secrets,
                 )
                 .await
             }
@@ -845,6 +953,7 @@ pub async fn execute_run_restore_with_options(
                         deadline,
                     },
                     &emitter,
+                    unsealed_secrets,
                 )
                 .await
             }
@@ -1082,6 +1191,7 @@ mod tests {
             [0x11u8; 32],
             &emitter,
             expired,
+            None,
         )
         .await;
         assert!(matches!(my_bk, Err(ref e) if e.error_code() == ErrorCode::UpstreamTimeout));
@@ -1093,6 +1203,7 @@ mod tests {
             [0x11u8; 32],
             &emitter,
             expired,
+            None,
         )
         .await;
         assert!(matches!(mg_bk, Err(ref e) if e.error_code() == ErrorCode::UpstreamTimeout));
@@ -1108,6 +1219,7 @@ mod tests {
             [0x11u8; 32],
             &emitter,
             expired,
+            None,
         )
         .await;
         assert!(matches!(vk_bk, Err(ref e) if e.error_code() == ErrorCode::UpstreamTimeout));
@@ -1139,11 +1251,11 @@ mod tests {
             };
 
         let (my_req, my_stream) = mk_rs(BackupDriver::Mysql, "app", mysql_sec, true);
-        let my_rs = execute_mysql_restore(&cfg, &my_req, &opts, my_stream, &emitter).await;
+        let my_rs = execute_mysql_restore(&cfg, &my_req, &opts, my_stream, &emitter, None).await;
         assert!(matches!(my_rs, Err(ref e) if e.error_code() == ErrorCode::UpstreamTimeout));
 
         let (mg_req, mg_stream) = mk_rs(BackupDriver::Mongodb, "app", mongo_sec, false);
-        let mg_rs = execute_mongo_restore(&cfg, &mg_req, &opts, mg_stream, &emitter).await;
+        let mg_rs = execute_mongo_restore(&cfg, &mg_req, &opts, mg_stream, &emitter, None).await;
         assert!(matches!(mg_rs, Err(ref e) if e.error_code() == ErrorCode::UpstreamTimeout));
 
         let (vk_req, vk_stream) = mk_rs(
@@ -1152,7 +1264,7 @@ mod tests {
             valkey_sec,
             true,
         );
-        let vk_rs = execute_valkey_restore(&cfg, &vk_req, &opts, vk_stream, &emitter).await;
+        let vk_rs = execute_valkey_restore(&cfg, &vk_req, &opts, vk_stream, &emitter, None).await;
         assert!(matches!(vk_rs, Err(ref e) if e.error_code() == ErrorCode::UpstreamTimeout));
         Ok(())
     }

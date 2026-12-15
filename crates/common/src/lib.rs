@@ -287,7 +287,7 @@ pub use ids::{
 pub use k8s_relay::{
     K8sApiProxyRequest, K8sApiProxyResponse, MAX_K8S_PROXY_PATH_AND_QUERY_BYTES,
     MAX_K8S_PROXY_REQUEST_BODY_BYTES, MAX_K8S_PROXY_RESPONSE_BODY_BYTES,
-    is_local_https_k8s_endpoint,
+    is_host_kubeconfig_https_endpoint, is_local_https_k8s_endpoint,
 };
 pub use k8s_rescue::{
     DEFAULT_K8S_RESCUE_JOURNAL_LINES, InspectK8sNodeHealthRequest, K8sCertHealthStatus,

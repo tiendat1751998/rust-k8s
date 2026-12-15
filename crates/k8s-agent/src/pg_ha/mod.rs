@@ -3,7 +3,7 @@
 mod dsn;
 mod psql;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::time::Duration;
 
@@ -14,6 +14,7 @@ use common::{
     PromotePgStandbyRequest, PromotePgStandbyResult,
 };
 use secrecy::SecretString;
+use zeroize::Zeroizing;
 
 use crate::config::pg_ha::{
     DEFAULT_PG_HA_INSPECT_TIMEOUT, DEFAULT_PG_HA_PROMOTE_EXEC_TIMEOUT_BUFFER_SECS,
@@ -64,15 +65,26 @@ const POST_PROMOTE_VERIFY_SQL: &str = "SET default_transaction_read_only = on; \
 
 /// Inspects PostgreSQL streaming replication topology and lag using `env:<KEY>` DSN from process env.
 pub async fn inspect_pg_replication(req: InspectPgReplicationRequest) -> AgentResponse {
-    inspect_pg_replication_inner(req, None, None, None, None).await
+    inspect_pg_replication_inner(req, None, None, None, None, None).await
 }
 
-#[cfg(not(any(test, feature = "test-support")))]
-pub(crate) async fn inspect_pg_replication_with_secrets_path(
+pub(crate) async fn inspect_pg_replication_with_context(
     req: InspectPgReplicationRequest,
     secrets_env_path: Option<&Path>,
+    secret_overrides: Option<&HashMap<String, SecretString>>,
+    unsealed_secrets: Option<&BTreeMap<String, Zeroizing<String>>>,
+    psql_override: Option<&str>,
+    timeout_override: Option<Duration>,
 ) -> AgentResponse {
-    inspect_pg_replication_inner(req, secrets_env_path, None, None, None).await
+    inspect_pg_replication_inner(
+        req,
+        secrets_env_path,
+        secret_overrides,
+        unsealed_secrets,
+        psql_override,
+        timeout_override,
+    )
+    .await
 }
 
 /// Test-only entrypoint permitting isolated `secrets.env`, secret overrides, `psql` binary, and timeout overrides.
@@ -88,6 +100,7 @@ pub async fn inspect_pg_replication_with_options(
         req,
         secrets_env_path,
         secret_overrides,
+        None,
         psql_override,
         timeout_override,
     )
@@ -98,6 +111,7 @@ async fn inspect_pg_replication_inner(
     req: InspectPgReplicationRequest,
     secrets_env_path: Option<&Path>,
     secret_overrides: Option<&HashMap<String, SecretString>>,
+    unsealed_secrets: Option<&BTreeMap<String, Zeroizing<String>>>,
     psql_override: Option<&str>,
     timeout_override: Option<Duration>,
 ) -> AgentResponse {
@@ -108,11 +122,15 @@ async fn inspect_pg_replication_inner(
         );
     }
 
-    let (env_pairs, scrub_ctx) =
-        match resolve_dsn_env(&req.dsn_secret_ref, secrets_env_path, secret_overrides) {
-            Ok(res) => res,
-            Err((code, msg)) => return err_resp(code, msg),
-        };
+    let (env_pairs, scrub_ctx) = match resolve_dsn_env(
+        &req.dsn_secret_ref,
+        secrets_env_path,
+        secret_overrides,
+        unsealed_secrets,
+    ) {
+        Ok(res) => res,
+        Err((code, msg)) => return err_resp(code, msg),
+    };
 
     let psql_bin = psql_override.unwrap_or(DEFAULT_PSQL_BIN);
     let total_timeout = timeout_override.unwrap_or(DEFAULT_PG_HA_INSPECT_TIMEOUT);
@@ -224,15 +242,26 @@ fn scrub_snapshot(scrub_ctx: &SecretScrubContext, snapshot: &mut PgReplicationSn
 
 /// Promotes a standby PostgreSQL instance cleanly after fail-closed recovery precheck and post-verify.
 pub async fn promote_pg_standby(req: PromotePgStandbyRequest) -> AgentResponse {
-    promote_pg_standby_inner(req, None, None, None, None).await
+    promote_pg_standby_inner(req, None, None, None, None, None).await
 }
 
-#[cfg(not(any(test, feature = "test-support")))]
-pub(crate) async fn promote_pg_standby_with_secrets_path(
+pub(crate) async fn promote_pg_standby_with_context(
     req: PromotePgStandbyRequest,
     secrets_env_path: Option<&Path>,
+    secret_overrides: Option<&HashMap<String, SecretString>>,
+    unsealed_secrets: Option<&BTreeMap<String, Zeroizing<String>>>,
+    psql_override: Option<&str>,
+    timeout_override: Option<Duration>,
 ) -> AgentResponse {
-    promote_pg_standby_inner(req, secrets_env_path, None, None, None).await
+    promote_pg_standby_inner(
+        req,
+        secrets_env_path,
+        secret_overrides,
+        unsealed_secrets,
+        psql_override,
+        timeout_override,
+    )
+    .await
 }
 
 /// Test-only entrypoint permitting isolated `secrets.env`, secret overrides, `psql` binary, and timeout overrides.
@@ -248,6 +277,7 @@ pub async fn promote_pg_standby_with_options(
         req,
         secrets_env_path,
         secret_overrides,
+        None,
         psql_override,
         timeout_override,
     )
@@ -258,6 +288,7 @@ async fn promote_pg_standby_inner(
     req: PromotePgStandbyRequest,
     secrets_env_path: Option<&Path>,
     secret_overrides: Option<&HashMap<String, SecretString>>,
+    unsealed_secrets: Option<&BTreeMap<String, Zeroizing<String>>>,
     psql_override: Option<&str>,
     timeout_override: Option<Duration>,
 ) -> AgentResponse {
@@ -276,11 +307,15 @@ async fn promote_pg_standby_inner(
         );
     }
 
-    let (env_pairs, scrub_ctx) =
-        match resolve_dsn_env(&req.dsn_secret_ref, secrets_env_path, secret_overrides) {
-            Ok(res) => res,
-            Err((code, msg)) => return err_resp(code, msg),
-        };
+    let (env_pairs, scrub_ctx) = match resolve_dsn_env(
+        &req.dsn_secret_ref,
+        secrets_env_path,
+        secret_overrides,
+        unsealed_secrets,
+    ) {
+        Ok(res) => res,
+        Err((code, msg)) => return err_resp(code, msg),
+    };
 
     let psql_bin = psql_override.unwrap_or(DEFAULT_PSQL_BIN);
     let precheck_timeout = timeout_override.unwrap_or(DEFAULT_PG_HA_PROMOTE_PRECHECK_TIMEOUT);

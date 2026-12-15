@@ -1,6 +1,7 @@
 //! Shell-free `mongodump` / `mongorestore --archive` and `mongosh` lag-check drivers with `0600` RAII zeroized config guards.
 
 use core::fmt;
+use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -25,7 +26,7 @@ use super::storage_guard::BackupProgressEmitter;
 use super::{
     BackupExecError, BackupExecOptions, BackupRequest, BackupRuntimeConfig, BlockingChannelReader,
     BlockingChannelWriter, DriverRestoreStream, ProgressWriter, RestoreExecRequest,
-    execute_backup_sink_pipeline, remaining_budget, resolve_agent_secret,
+    execute_backup_sink_pipeline, remaining_budget, resolve_agent_secret_with_unsealed,
 };
 use crate::docker_ops::DockerOps;
 
@@ -680,11 +681,13 @@ pub(crate) async fn execute_mongo_backup(
     pub_key: [u8; 32],
     emitter: &BackupProgressEmitter,
     deadline: tokio::time::Instant,
+    unsealed_secrets: Option<&BTreeMap<String, Zeroizing<String>>>,
 ) -> Result<BackupManifestInfo, BackupExecError> {
-    let mut dsn = resolve_agent_secret(
+    let mut dsn = resolve_agent_secret_with_unsealed(
         &req.secret_ref,
         cfg.secrets_env_path.as_deref(),
         Some(&cfg.secret_overrides),
+        unsealed_secrets,
     )?;
     parse_mongo_dsn(&dsn)?;
     let (mut location, _) = parse_mongo_target(&req.target_path_or_db)?;
@@ -779,6 +782,7 @@ pub(crate) async fn execute_mongo_restore(
     opts: &BackupExecOptions,
     stream: DriverRestoreStream,
     emitter: &BackupProgressEmitter,
+    unsealed_secrets: Option<&BTreeMap<String, Zeroizing<String>>>,
 ) -> Result<String, BackupExecError> {
     let DriverRestoreStream {
         rx_in,
@@ -786,10 +790,11 @@ pub(crate) async fn execute_mongo_restore(
         expected_manifest,
         deadline,
     } = stream;
-    let mut dsn = resolve_agent_secret(
+    let mut dsn = resolve_agent_secret_with_unsealed(
         &req.secret_ref,
         cfg.secrets_env_path.as_deref(),
         Some(&cfg.secret_overrides),
+        unsealed_secrets,
     )?;
     parse_mongo_dsn(&dsn)?;
     let (mut location, _) = parse_mongo_target(&req.target_path_or_db)?;

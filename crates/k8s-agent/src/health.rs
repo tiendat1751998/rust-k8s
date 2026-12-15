@@ -6,11 +6,11 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, ensure};
-use common::{NodeHealthSummary, NodeMetricsSample};
+use common::{NodeDiscoveredCapabilities, NodeHealthSummary, NodeMetricsSample};
 use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -28,11 +28,14 @@ pub struct AgentTelemetryState {
     started_at: Instant,
     metrics_tx: watch::Sender<Option<NodeMetricsSample>>,
     health_summary: RwLock<Option<NodeHealthSummary>>,
+    discovered_capabilities_tx: watch::Sender<Option<NodeDiscoveredCapabilities>>,
+    discovery_refresh: Arc<Notify>,
 }
 
 impl AgentTelemetryState {
     pub fn new() -> Self {
         let (metrics_tx, _metrics_rx) = watch::channel(None);
+        let (discovered_capabilities_tx, _caps_rx) = watch::channel(None);
         Self {
             tunnel_connected: AtomicBool::new(false),
             docker_available: AtomicBool::new(false),
@@ -42,7 +45,36 @@ impl AgentTelemetryState {
             started_at: Instant::now(),
             metrics_tx,
             health_summary: RwLock::new(None),
+            discovered_capabilities_tx,
+            discovery_refresh: Arc::new(Notify::new()),
         }
+    }
+
+    /// Publishes the latest background-probed [`NodeDiscoveredCapabilities`] snapshot.
+    pub fn set_discovered_capabilities(&self, caps: Option<NodeDiscoveredCapabilities>) {
+        let _prev = self.discovered_capabilities_tx.send_replace(caps);
+    }
+
+    /// Returns a clone of the latest cached [`NodeDiscoveredCapabilities`], if probed.
+    pub fn discovered_capabilities(&self) -> Option<NodeDiscoveredCapabilities> {
+        self.discovered_capabilities_tx.borrow().clone()
+    }
+
+    /// Subscribes to live [`NodeDiscoveredCapabilities`] updates over `tokio::sync::watch`.
+    pub fn subscribe_discovered_capabilities(
+        &self,
+    ) -> watch::Receiver<Option<NodeDiscoveredCapabilities>> {
+        self.discovered_capabilities_tx.subscribe()
+    }
+
+    /// Signals the background discovery task to re-probe immediately (e.g., after hardening or etcd repair).
+    pub fn trigger_discovery_refresh(&self) {
+        self.discovery_refresh.notify_one();
+    }
+
+    /// Returns the shared [`Notify`] handle awaited by the background capability discovery loop.
+    pub fn discovery_refresh_notifier(&self) -> Arc<Notify> {
+        Arc::clone(&self.discovery_refresh)
     }
 
     /// Updates the cached best-effort [`NodeHealthSummary`] read non-blockingly by heartbeat framing.

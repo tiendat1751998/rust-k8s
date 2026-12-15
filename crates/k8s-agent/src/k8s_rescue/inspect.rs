@@ -20,15 +20,17 @@ use crate::config::k8s_rescue::{
     DEFAULT_K8S_RESCUE_INSPECT_TIMEOUT, DEFAULT_K8S_RESCUE_PROBE_TCP_TIMEOUT,
     K8S_RESCUE_JOURNAL_UNITS, K8S_RESCUE_PORTS, K8S_RESCUE_PROBE_HOST, K8S_RESCUE_SYSTEMD_UNITS,
 };
+use crate::config::zero_ssh::{DEFAULT_K8S_MANIFESTS_DIR, DEFAULT_K8S_POD_LOGS_DIR};
 
 #[cfg(any(test, feature = "test-support"))]
 use super::K8sRescueOverrides;
 pub use super::findings::{
-    FindingsInput, build_diagnostic_findings, evaluate_disk_check, parse_crictl_ps_output,
-    parse_proc_swaps, parse_systemctl_show_output,
+    FindingsInput, build_diagnostic_findings, build_diagnostic_findings_with_static_pods,
+    evaluate_disk_check, parse_crictl_ps_output, parse_proc_swaps, parse_systemctl_show_output,
 };
 pub use super::pki::classify_cert_status;
 use super::pki::scan_pki_dir;
+use super::static_pods::inspect_static_pods_and_logs;
 use super::{
     CommandExecError, MAX_DETAIL_BYTES, MAX_PATH_BYTES, crictl_prefix_args, err_resp,
     remaining_budget, run_bounded_command, sanitize_single_line_bytes, sanitize_text_block_bytes,
@@ -108,7 +110,17 @@ async fn gather_snapshot(
         .map_err(|e| (ErrorCode::InvalidInput, e.to_string()))?;
     let lines = InspectK8sNodeHealthRequest::clamped_journal_lines(req.journal_lines);
     #[cfg(any(test, feature = "test-support"))]
-    let (total_t, probe_t, now, sys_bin, jrn_bin, cri_bin, custom_ports) = (
+    let (
+        total_t,
+        probe_t,
+        now,
+        sys_bin,
+        jrn_bin,
+        cri_bin,
+        custom_ports,
+        manifests_dir,
+        pod_logs_dir,
+    ) = (
         ovr.and_then(|o| o.inspect_timeout)
             .unwrap_or(DEFAULT_K8S_RESCUE_INSPECT_TIMEOUT),
         ovr.and_then(|o| o.probe_timeout)
@@ -121,17 +133,23 @@ async fn gather_snapshot(
         ovr.and_then(|o| o.crictl_bin.as_deref())
             .unwrap_or("crictl"),
         ovr.and_then(|o| o.probe_ports.as_deref()),
+        ovr.and_then(|o| o.manifests_dir.clone())
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_K8S_MANIFESTS_DIR)),
+        ovr.and_then(|o| o.pod_logs_dir.clone())
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_K8S_POD_LOGS_DIR)),
     );
     #[cfg(not(any(test, feature = "test-support")))]
     let custom_ports: Option<&[(u16, String)]> = None;
     #[cfg(not(any(test, feature = "test-support")))]
-    let (total_t, probe_t, now, sys_bin, jrn_bin, cri_bin) = (
+    let (total_t, probe_t, now, sys_bin, jrn_bin, cri_bin, manifests_dir, pod_logs_dir) = (
         DEFAULT_K8S_RESCUE_INSPECT_TIMEOUT,
         DEFAULT_K8S_RESCUE_PROBE_TCP_TIMEOUT,
         Utc::now(),
         "systemctl",
         "journalctl",
         "crictl",
+        PathBuf::from(DEFAULT_K8S_MANIFESTS_DIR),
+        PathBuf::from(DEFAULT_K8S_POD_LOGS_DIR),
     );
 
     let deadline = tokio::time::Instant::now() + total_t;
@@ -165,24 +183,39 @@ async fn gather_snapshot(
             .collect(),
     };
     let ports = probe_loopback_ports(&port_specs, probe_t.min(rem_ports)).await;
+    let ports_for_static = ports.clone();
+    let (static_pod_diagnostics, etcd_corruption_detail) = tokio::task::spawn_blocking(move || {
+        inspect_static_pods_and_logs(&manifests_dir, &pod_logs_dir, &ports_for_static)
+    })
+    .await
+    .map_err(|e| {
+        (
+            ErrorCode::InternalError,
+            format!("static pod inspection task failed: {e}"),
+        )
+    })?;
     let (crictl_available, crictl_error, static_pods) =
         collect_cri(cri_bin, cfg.crictl_endpoint.as_deref(), deadline, total_t).await?;
     let (journal_tails, journal_errors) =
         collect_journals(jrn_bin, lines, deadline, total_t).await?;
 
-    let findings = build_diagnostic_findings(FindingsInput {
-        services: &services,
-        ports: &ports,
-        swaps: &swap_entries,
-        disk_checks: &disk_checks,
-        crictl_available,
-        crictl_error: crictl_error.as_deref(),
-        static_pods: &static_pods,
-        pki_dir_present,
-        pki_dir_err: pki_err.as_deref(),
-        pki_certs: &pki_certs,
-        journal_errors: &journal_errors,
-    });
+    let findings = build_diagnostic_findings_with_static_pods(
+        FindingsInput {
+            services: &services,
+            ports: &ports,
+            swaps: &swap_entries,
+            disk_checks: &disk_checks,
+            crictl_available,
+            crictl_error: crictl_error.as_deref(),
+            static_pods: &static_pods,
+            pki_dir_present,
+            pki_dir_err: pki_err.as_deref(),
+            pki_certs: &pki_certs,
+            journal_errors: &journal_errors,
+        },
+        &static_pod_diagnostics,
+        etcd_corruption_detail.as_deref(),
+    );
     Ok(K8sNodeHealthSnapshot {
         checked_at: now,
         services,
@@ -191,8 +224,8 @@ async fn gather_snapshot(
         swap_entries,
         disk_checks,
         static_pods,
-        static_pod_diagnostics: Vec::new(),
-        etcd_corruption_detail: None,
+        static_pod_diagnostics,
+        etcd_corruption_detail,
         crictl_available,
         crictl_error,
         pki_certs,

@@ -1,7 +1,7 @@
 //! Shell-free `mariadb-dump`/`mysqldump` & `mariadb`/`mysql` streaming backup/restore drivers (`Host` + `docker:<container>/<db>`).
 
 use core::fmt;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufWriter, Read, Write};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -20,7 +20,8 @@ use super::storage_guard::BackupProgressEmitter;
 use super::{
     BackupExecError, BackupExecOptions, BackupRequest, BackupRuntimeConfig, BlockingChannelReader,
     BlockingChannelWriter, DriverRestoreStream, ProgressReader, ProgressWriter, RestoreExecRequest,
-    execute_backup_sink_pipeline, is_missing_binary_error, remaining_budget, resolve_agent_secret,
+    execute_backup_sink_pipeline, is_missing_binary_error, remaining_budget,
+    resolve_agent_secret_with_unsealed,
 };
 use crate::docker_ops::DockerOps;
 
@@ -523,11 +524,13 @@ pub(crate) async fn execute_mysql_backup(
     pub_key: [u8; 32],
     emitter: &BackupProgressEmitter,
     deadline: tokio::time::Instant,
+    unsealed_secrets: Option<&BTreeMap<String, Zeroizing<String>>>,
 ) -> Result<BackupManifestInfo, BackupExecError> {
-    let dsn = resolve_agent_secret(
+    let dsn = resolve_agent_secret_with_unsealed(
         &req.secret_ref,
         cfg.secrets_env_path.as_deref(),
         Some(&cfg.secret_overrides),
+        unsealed_secrets,
     )?;
     parse_mysql_dsn(&dsn)?;
     parse_mysql_target(&req.target_path_or_db)?;
@@ -1378,6 +1381,7 @@ pub(crate) async fn execute_mysql_restore(
     opts: &BackupExecOptions,
     stream: DriverRestoreStream,
     emitter: &BackupProgressEmitter,
+    unsealed_secrets: Option<&BTreeMap<String, Zeroizing<String>>>,
 ) -> Result<String, BackupExecError> {
     let DriverRestoreStream {
         rx_in,
@@ -1430,10 +1434,11 @@ pub(crate) async fn execute_mysql_restore(
         ));
     }
 
-    let dsn = resolve_agent_secret(
+    let dsn = resolve_agent_secret_with_unsealed(
         &req.secret_ref,
         cfg.secrets_env_path.as_deref(),
         Some(&cfg.secret_overrides),
+        unsealed_secrets,
     )?;
     let binary = resolve_mysql_client_binary(
         &req.target_path_or_db,

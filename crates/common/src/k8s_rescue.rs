@@ -483,6 +483,7 @@ pub enum K8sFindingCode {
     DiskPressure,
     CrictlUnavailable,
     ControlPlanePodUnhealthy,
+    EtcdBboltCorruption,
     PkiDirMissing,
     PkiCertExpiringSoon,
     PkiCertCritical,

@@ -48,9 +48,10 @@ fn sample_backoff(attempt: u32, max_backoff: Duration) -> Duration {
     next_backoff_duration_with_max(attempt, jitter, max_backoff)
 }
 
-fn build_heartbeat_frame(
+fn build_heartbeat_frame<H: CommandHandler>(
     config: &AgentConfig,
     telemetry: &AgentTelemetryState,
+    handler: &H,
 ) -> Option<TunnelFrame> {
     let hb = TunnelHeartbeat {
         agent_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -64,8 +65,8 @@ fn build_heartbeat_frame(
         file_manager_enabled: config.host_files.is_enabled(),
         sysops_enabled: config.sysops.is_any_enabled(),
         health_summary: telemetry.health_summary(),
-        agent_x25519_pubkey_hex: None,
-        discovered_capabilities: None,
+        agent_x25519_pubkey_hex: handler.x25519_pubkey_hex(),
+        discovered_capabilities: telemetry.discovered_capabilities(),
     };
     match TunnelFrame::encode_heartbeat(&hb) {
         Ok(frame) => Some(frame),
@@ -262,27 +263,45 @@ where
         .await
         .map_err(|_| TunnelConnectError::Transport("WebSocket connect timed out".to_owned()))??;
 
-    if let Some(node_id) = resp
-        .headers()
-        .get("x-node-id")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<NodeId>().ok())
-    {
-        if let Some(hdr_ws) = resp
-            .headers()
-            .get("x-workspace-id")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<WorkspaceId>().ok())
-            && hdr_ws != config.workspace_id
-        {
-            tracing::warn!(
-                expected_workspace_id = %config.workspace_id,
-                header_workspace_id = %hdr_ws,
-                "ignoring mismatched x-workspace-id header on WebSocket tunnel upgrade"
-            );
-        } else {
-            handler.on_tunnel_handshake(config.workspace_id, node_id);
+    if let Some(hdr_ws_raw) = resp.headers().get("x-workspace-id") {
+        let parsed_ws = hdr_ws_raw
+            .to_str()
+            .ok()
+            .and_then(|s| s.trim().parse::<WorkspaceId>().ok());
+        match parsed_ws {
+            Some(hdr_ws) if hdr_ws == config.workspace_id => {}
+            _ => {
+                return Err(TunnelConnectError::Transport(
+                    "aborting tunnel handshake: mismatched or invalid x-workspace-id header"
+                        .to_owned(),
+                ));
+            }
         }
+    }
+
+    if let Some(hdr_node_raw) = resp.headers().get("x-node-id") {
+        let Some(node_id) = hdr_node_raw
+            .to_str()
+            .ok()
+            .and_then(|s| s.trim().parse::<NodeId>().ok())
+        else {
+            return Err(TunnelConnectError::Transport(
+                "aborting tunnel handshake: malformed x-node-id header".to_owned(),
+            ));
+        };
+        if let Some(mtls_id) = mtls_identity
+            && mtls_id.node_id != node_id
+        {
+            return Err(TunnelConnectError::Transport(format!(
+                "aborting tunnel handshake: x-node-id {node_id} mismatches pinned mTLS SPIFFE node_id {}",
+                mtls_id.node_id
+            )));
+        }
+        handler
+            .on_tunnel_handshake(config.workspace_id, node_id)
+            .map_err(|msg| {
+                TunnelConnectError::Transport(format!("aborting tunnel handshake: {msg}"))
+            })?;
     }
 
     telemetry.set_tunnel_connected(true);
@@ -334,7 +353,7 @@ where
     let (out_tx, mut out_rx) = mpsc::channel::<OutboundWsItem>(OUTBOUND_CHANNEL_CAPACITY);
     let (frame_tx, mut frame_rx) = mpsc::channel::<TunnelFrame>(OUTBOUND_CHANNEL_CAPACITY);
 
-    if let Some(hello) = build_heartbeat_frame(config, telemetry)
+    if let Some(hello) = build_heartbeat_frame(config, telemetry, handler.as_ref())
         && let Err(err) = out_tx.send(OutboundWsItem::Frame(hello)).await
     {
         return Err(TunnelConnectError::Transport(format!(
@@ -497,7 +516,7 @@ where
                     }
                     break Ok(SessionEndReason::HeartbeatTimeout);
                 }
-                if let Some(hb_frame) = build_heartbeat_frame(config, telemetry)
+                if let Some(hb_frame) = build_heartbeat_frame(config, telemetry, handler.as_ref())
                     && let Err(err) = out_tx.try_send(OutboundWsItem::Frame(hb_frame))
                 {
                     tracing::debug!(error = %err, "outbound tunnel saturated skipping heartbeat frame");
@@ -642,15 +661,14 @@ fn handle_inbound_frame<H>(
             let reg = active_streams.clone();
             tokio::spawn(async move {
                 let _permit = permit;
-                let resp = h
-                    .handle_command_with_context(stream_id, req.cmd, tx.clone(), &reg)
-                    .await;
+                let rpc_id = req.id;
+                let resp = h.handle_rpc_request(stream_id, req, tx.clone(), &reg).await;
                 let notify_token_rotated = matches!(
                     resp,
                     AgentResponse::AgentTokenRotated(ref ack) if ack.applied
                 );
                 let (resp_frame, primary_ok) =
-                    encode_rpc_response_or_fallback(req.id, stream_id, resp);
+                    encode_rpc_response_or_fallback(rpc_id, stream_id, resp);
                 if let Some(resp_frame) = resp_frame {
                     if let Err(err) = tx.send(resp_frame).await {
                         tracing::debug!(error = %err, "tunnel closed before RPC response sent");

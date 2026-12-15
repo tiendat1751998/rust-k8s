@@ -80,7 +80,9 @@ jobs:
           exts = {".rs", ".vue", ".ts", ".tsx", ".css"}
           skip = {"target", "node_modules", "dist", ".git"}
           cfg_test_re = re.compile(
-              r"(?m)^[ \t]*#\[cfg\(test\)\][ \t]*(?:\r?\n[ \t]*)*(?:pub(?:\([^)]*\))?[ \t]+)?mod\b"
+              r"(?m)^[ \t]*#\[cfg\(test\)\]"
+              r"(?:\s*(?:#\[[^\]]*\]|//[^\r\n]*))*"
+              r"\s*(?:pub(?:\([^)]*\))?[ \t]+)?mod\b"
           )
           root = pathlib.Path(".")
           bad = []
@@ -125,7 +127,7 @@ jobs:
                   )
               sys.exit(1)
 
-          print(f"All {checked} source files passed Anti-God-File line ceilings.")
+          print(f"All {checked} source files passed Anti-God-File line ceilings (OVER_CEILING=0).")
           PY
 
   supply-chain:

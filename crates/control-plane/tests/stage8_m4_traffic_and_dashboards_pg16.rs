@@ -132,11 +132,16 @@ fn spawn_real_sysops_agent(
     shutdown: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     let (ws_url, verify_pubkey_hex) = cp;
+    let state_dir = nginx_dir
+        .parent()
+        .expect("nginx_dir must have a parent temp root")
+        .join(format!("agent-state-{}", Uuid::new_v4()));
     let vars = [
         ("CONTROL_PLANE_URL", ws_url),
         ("AGENT_AUTH_TOKEN", token),
         ("AGENT_HOSTNAME", hostname),
         ("AGENT_COMMAND_VERIFY_PUBKEY", verify_pubkey_hex),
+        ("AGENT_STATE_DIR", state_dir.to_string_lossy().into_owned()),
         ("AGENT_ENABLE_SYSOPS", "true".to_owned()),
         (
             "AGENT_SYSOPS_NGINX_DIR",
@@ -762,7 +767,7 @@ async fn stage8_m4_class1_real_boundaries_traffic_rollup_matrix_and_escalation()
             assert_eq!(md["counts"]["cron_playbook"].as_u64(), Some(1));
             assert_eq!(md["counts"]["uptime_probe"].as_u64(), Some(1));
             assert_eq!(md["counts"]["host_cron"].as_u64(), Some(1));
-            assert_eq!(md["visible_kinds"].as_array().unwrap().len(), 4);
+            assert_eq!(md["visible_kinds"].as_array().unwrap().len(), 5);
             assert_eq!(md["truncated"].as_bool(), Some(false));
             let item_names: Vec<&str> = md["items"]
                 .as_array()

@@ -19,7 +19,9 @@
 //!   mutation `403`, PG16 signed lease unlocking `db_mutations`, ephemeral X25519 `vault:<uuid>`
 //!   sealing + in-RAM agent unsealing, and cross-node `scoped_node_id` fail-closed `403`.
 
+mod k8s_test_helpers;
 mod pg_test_helpers;
+mod stage10_wave10_6_pg16;
 mod stage6_t3b_support;
 
 use std::fs;

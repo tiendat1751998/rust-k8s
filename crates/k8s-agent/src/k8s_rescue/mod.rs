@@ -1,5 +1,6 @@
 //! Stage 3 M7 local Kubernetes node diagnostics (`InspectK8sNodeHealth`) and fail-closed remediations (`RemediateK8sNode`).
 
+pub mod control_plane_reconcile;
 pub mod etcd_repair;
 pub mod findings;
 pub mod inspect;
@@ -183,6 +184,17 @@ pub(crate) async fn run_bounded_command(
     args: &[String],
     timeout: Duration,
 ) -> Result<BoundedCmdOutput, CommandExecError> {
+    run_bounded_command_with_env(program, args, &[], timeout).await
+}
+
+/// Runs a shell-free subprocess with explicit environment overrides, `kill_on_drop(true)`,
+/// bounded stdout/stderr, and child reaping on timeout.
+pub(crate) async fn run_bounded_command_with_env(
+    program: &str,
+    args: &[String],
+    envs: &[(&str, &str)],
+    timeout: Duration,
+) -> Result<BoundedCmdOutput, CommandExecError> {
     if timeout.is_zero() {
         return Err(CommandExecError::Timeout(timeout));
     }
@@ -192,6 +204,9 @@ pub(crate) async fn run_bounded_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    for &(k, v) in envs {
+        cmd.env(k, v);
+    }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) if e.kind() == ErrorKind::NotFound => {

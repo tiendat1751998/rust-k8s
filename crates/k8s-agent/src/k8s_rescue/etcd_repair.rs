@@ -51,6 +51,8 @@ pub struct EtcdRepairPaths {
     pub ctr_bin: String,
     pub kubeadm_bin: String,
     pub systemctl_bin: String,
+    pub cilium_bin: String,
+    pub helm_bin: String,
 }
 
 impl EtcdRepairPaths {
@@ -86,6 +88,11 @@ impl EtcdRepairPaths {
                 &["/usr/bin/systemctl", "/bin/systemctl"],
                 "systemctl",
             ),
+            cilium_bin: resolve_existing_bin(
+                &["/usr/local/bin/cilium", "/usr/bin/cilium"],
+                "cilium",
+            ),
+            helm_bin: resolve_existing_bin(&["/usr/local/bin/helm", "/usr/bin/helm"], "helm"),
         }
     }
 }
@@ -320,6 +327,12 @@ pub async fn execute_repair_etcd_data_dir(
             "[tier1] {} healthy without bbolt corruption panic",
             paths.etcd_probe_addr
         ));
+        super::control_plane_reconcile::reconcile_control_plane_after_etcd_recovery(
+            paths,
+            false,
+            &mut log_lines,
+        )
+        .await;
         return Ok((
             false,
             "Recovered etcd via Tier 1 forensic quarantine & manifest restart".to_owned(),
@@ -375,6 +388,22 @@ pub async fn execute_repair_etcd_data_dir(
     manifest_guard.restore()?;
     log_lines.push("[tier2] restored etcd.yaml manifest".to_owned());
 
+    let tier2_etcd_ready = poll_etcd_readiness(
+        paths.etcd_probe_addr,
+        &paths.pod_logs_dir,
+        tier2_restore_time,
+        paths.tier1_probe_budget,
+        paths.probe_interval,
+    )
+    .await;
+    log_lines.push(format!(
+        "[tier2] initial etcd readiness ({}): {tier2_etcd_ready}",
+        paths.etcd_probe_addr
+    ));
+    // Immediately restart kubelet after etcd recovers to break kube-apiserver out of
+    // exponential CrashLoopBackOff timers before polling :6443.
+    restart_kubelet_best_effort(paths, &mut log_lines).await;
+
     let (etcd_up, api_up) = poll_control_plane_readiness(
         paths.etcd_probe_addr,
         paths.apiserver_probe_addr,
@@ -400,7 +429,12 @@ pub async fn execute_repair_etcd_data_dir(
         ));
     }
 
-    reconcile_kubeadm_and_kubelet(paths, &mut log_lines).await;
+    super::control_plane_reconcile::reconcile_control_plane_after_etcd_recovery(
+        paths,
+        true,
+        &mut log_lines,
+    )
+    .await;
 
     Ok((
         false,
@@ -540,77 +574,27 @@ async fn poll_control_plane_readiness(
     }
 }
 
-async fn reconcile_kubeadm_and_kubelet(paths: &EtcdRepairPaths, log_lines: &mut Vec<String>) {
-    for phase_args in [
-        ["init", "phase", "upload-config", "all"],
-        ["init", "phase", "addon", "all"],
-    ] {
-        let args: Vec<String> = phase_args.iter().map(|s| (*s).to_owned()).collect();
-        match run_bounded_command(&paths.kubeadm_bin, &args, ETCD_REPAIR_KUBEADM_TIMEOUT).await {
-            Ok(out) => {
-                let text = combine_non_empty(&out.stdout, &out.stderr);
-                log_lines.push(format!(
-                    "[tier2] kubeadm {} ok: {}",
-                    phase_args.join(" "),
-                    if text.is_empty() { "done" } else { &text }
-                ));
-            }
-            Err(CommandExecError::NotFound(_)) => {
-                log_lines.push(format!(
-                    "[tier2] kubeadm binary '{}' not found; skipped {}",
-                    paths.kubeadm_bin,
-                    phase_args.join(" ")
-                ));
-                break;
-            }
-            Err(CommandExecError::ExitFailed { code, detail }) => {
-                let non_fatal = detail.to_ascii_lowercase().contains("already exists");
-                log_lines.push(format!(
-                    "[tier2] kubeadm {} exited {code} (non_fatal={non_fatal}): {detail}",
-                    phase_args.join(" ")
-                ));
-            }
-            Err(err) => {
-                log_lines.push(format!(
-                    "[tier2] kubeadm {} warning: {}",
-                    phase_args.join(" "),
-                    err.into_agent_err(&paths.kubeadm_bin).1
-                ));
-            }
-        }
-    }
-
-    let cni_dir = paths.cni_dir.clone();
-    let cni_files = tokio::task::spawn_blocking(move || list_cni_configs(&cni_dir))
-        .await
-        .unwrap_or_default();
-    log_lines.push(format!(
-        "[tier2] CNI configs under {}: {}",
-        paths.cni_dir.display(),
-        if cni_files.is_empty() {
-            "none found".to_owned()
-        } else {
-            cni_files.join(", ")
-        }
-    ));
-
+pub(crate) async fn restart_kubelet_best_effort(
+    paths: &EtcdRepairPaths,
+    log_lines: &mut Vec<String>,
+) {
     if let Ok(kubelet_unit) = ValidatedUnitName::parse("kubelet.service")
         && validate_systemd_unit_denylist_only(&kubelet_unit).is_ok()
     {
         let args = ["restart".to_owned(), "kubelet.service".to_owned()];
         match run_bounded_command(&paths.systemctl_bin, &args, ETCD_REPAIR_KUBEADM_TIMEOUT).await {
             Ok(_) => {
-                log_lines.push("[tier2] systemctl restart kubelet.service completed".to_owned())
+                log_lines.push("[reconcile] systemctl restart kubelet.service completed".to_owned())
             }
             Err(err) => log_lines.push(format!(
-                "[tier2] systemctl restart kubelet.service warning: {}",
+                "[reconcile] systemctl restart kubelet.service warning: {}",
                 err.into_agent_err(&paths.systemctl_bin).1
             )),
         }
     }
 }
 
-async fn tcp_port_listening(addr: SocketAddr) -> bool {
+pub(crate) async fn tcp_port_listening(addr: SocketAddr) -> bool {
     matches!(
         tokio::time::timeout(ETCD_REPAIR_TCP_TIMEOUT, TcpStream::connect(addr)).await,
         Ok(Ok(_))
@@ -647,7 +631,7 @@ fn resolve_existing_bin(candidates: &[&str], fallback: &str) -> String {
     fallback.to_owned()
 }
 
-fn list_cni_configs(cni_dir: &Path) -> Vec<String> {
+pub(crate) fn list_cni_configs(cni_dir: &Path) -> Vec<String> {
     let Ok(entries) = fs::read_dir(cni_dir) else {
         return Vec::new();
     };
@@ -840,7 +824,7 @@ fn copy_regular_file_0600(src: &Path, dst: &Path) -> Result<u64, String> {
 }
 
 #[cfg(unix)]
-fn open_regular_nofollow(path: &Path) -> io::Result<File> {
+pub(crate) fn open_regular_nofollow(path: &Path) -> io::Result<File> {
     use rustix::fs::{CWD, FileType, Mode, OFlags, fstat, openat};
     let fd = openat(
         CWD,
@@ -860,7 +844,7 @@ fn open_regular_nofollow(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(not(unix))]
-fn open_regular_nofollow(path: &Path) -> io::Result<File> {
+pub(crate) fn open_regular_nofollow(path: &Path) -> io::Result<File> {
     let meta = fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(io::Error::new(
@@ -907,7 +891,7 @@ fn quarantine_and_recreate_etcd_data_dir(
     Ok(moved)
 }
 
-fn combine_non_empty(stdout: &str, stderr: &str) -> String {
+pub(crate) fn combine_non_empty(stdout: &str, stderr: &str) -> String {
     match (stdout.trim().is_empty(), stderr.trim().is_empty()) {
         (true, true) => String::new(),
         (false, true) => stdout.trim().to_owned(),

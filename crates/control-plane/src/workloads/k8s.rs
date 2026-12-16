@@ -88,6 +88,8 @@ pub struct WorkloadSummary {
 pub struct WorkloadsListResponse {
     pub k8s_configured: bool,
     pub items: Vec<WorkloadSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

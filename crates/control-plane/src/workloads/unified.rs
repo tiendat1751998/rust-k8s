@@ -8,8 +8,8 @@ use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use common::{
-    Capability, ClusterId, ContainerShellPreset, DomainError, ErrorCode, NodeId, PageCursor,
-    WorkspaceId, clamp_limit,
+    Capability, ClusterId, ContainerShellPreset, DomainError, ErrorCode, InStreamRedactor, NodeId,
+    PageCursor, WorkspaceId, clamp_limit,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -103,6 +103,23 @@ pub(crate) async fn audit_if_pg(
     Ok(())
 }
 
+fn is_degradable_runtime_err(err: &AppError) -> bool {
+    matches!(
+        err.code(),
+        ErrorCode::AgentUnreachable
+            | ErrorCode::UpstreamTimeout
+            | ErrorCode::NotFound
+            | ErrorCode::InternalError
+    )
+}
+
+fn is_implicit_all_runtime_query(runtime: Option<&str>) -> bool {
+    runtime
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none_or(|r| r.eq_ignore_ascii_case("all"))
+}
+
 /// `GET /api/v1/workloads` (`k8s:read` or `docker:read`) — Merges K8s `:6443` workloads with Docker/Swarm items.
 #[tracing::instrument(skip(state, policy), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id))]
 pub async fn list_unified_workloads(
@@ -118,6 +135,10 @@ pub async fn list_unified_workloads(
         (Capability::DockerRead, WorkspaceRole::Viewer),
     ])?;
     let runtime_norm = prepare_list_scope(&policy, &query)?;
+    let is_implicit_all_runtimes = is_implicit_all_runtime_query(query.runtime.as_deref())
+        && runtime_norm.0
+        && (runtime_norm.1 || runtime_norm.2);
+    let mut warnings: Vec<String> = Vec::new();
     let (k8s_client, resolved_cluster_id) = if runtime_norm.0 {
         let resolved_cluster_id =
             resolve_effective_k8s_cluster_id(&state, ws.workspace_id, query.cluster_id).await?;
@@ -133,7 +154,24 @@ pub async fn list_unified_workloads(
             WorkspaceRole::Viewer,
         )?;
         let client =
-            resolve_workspace_k8s_client_pg(&state, ws.workspace_id, resolved_cluster_id).await?;
+            match resolve_workspace_k8s_client_pg(&state, ws.workspace_id, resolved_cluster_id)
+                .await
+            {
+                Ok(client) => client,
+                Err(err) if is_implicit_all_runtimes && is_degradable_runtime_err(&err) => {
+                    let redacted = InStreamRedactor::redact_str(err.message());
+                    tracing::warn!(
+                        workspace_id = %ws.workspace_id,
+                        cluster_id = ?resolved_cluster_id,
+                        error_code = ?err.code(),
+                        error = %redacted,
+                        "degrading kubernetes client resolution failure in unified workloads view"
+                    );
+                    warnings.push(format!("kubernetes: {redacted}"));
+                    None
+                }
+                Err(err) => return Err(err),
+            };
         (client, resolved_cluster_id)
     } else {
         (None, None)
@@ -148,6 +186,8 @@ pub async fn list_unified_workloads(
         resolved_cluster_id,
         query,
         runtime_norm,
+        is_implicit_all_runtimes,
+        warnings,
     )
     .await
 }
@@ -198,32 +238,51 @@ async fn list_unified_workloads_with_client(
     resolved_cluster_id: Option<ClusterId>,
     query: UnifiedWorkloadsQuery,
     (want_k8s, want_docker, want_swarm): (bool, bool, bool),
+    is_implicit_all_runtimes: bool,
+    mut warnings: Vec<String>,
 ) -> Result<impl IntoResponse, AppError> {
     let limit = clamp_limit(query.limit)?;
-    let k8s_configured = k8s_client.is_some();
+    let k8s_configured =
+        k8s_client.is_some() || (resolved_cluster_id.is_some() && !warnings.is_empty());
 
     let mut items: Vec<WorkloadSummary> = Vec::new();
     if want_k8s && let Some(ref client) = k8s_client {
-        let mut k8s_items = list_k8s_workloads(
+        match list_k8s_workloads(
             client,
             query.namespace.as_deref(),
             query.kind.as_deref(),
             K8S_UNIFIED_FETCH_CAP,
         )
-        .await?;
-        k8s_items.retain(|w| {
-            let target = match w.namespace.as_deref() {
-                Some(ns) => PolicyResource::Cluster {
-                    cluster_id: resolved_cluster_id,
-                    namespace: Some(ns),
-                },
-                None => PolicyResource::K8sClusterScoped {
-                    cluster_id: resolved_cluster_id,
-                },
-            };
-            policy.allows(Capability::K8sRead, target, WorkspaceRole::Viewer)
-        });
-        items.append(&mut k8s_items);
+        .await
+        {
+            Ok(mut k8s_items) => {
+                k8s_items.retain(|w| {
+                    let target = match w.namespace.as_deref() {
+                        Some(ns) => PolicyResource::Cluster {
+                            cluster_id: resolved_cluster_id,
+                            namespace: Some(ns),
+                        },
+                        None => PolicyResource::K8sClusterScoped {
+                            cluster_id: resolved_cluster_id,
+                        },
+                    };
+                    policy.allows(Capability::K8sRead, target, WorkspaceRole::Viewer)
+                });
+                items.append(&mut k8s_items);
+            }
+            Err(err) if is_implicit_all_runtimes && is_degradable_runtime_err(&err) => {
+                let redacted = InStreamRedactor::redact_str(err.message());
+                tracing::warn!(
+                    workspace_id = %ws.workspace_id,
+                    cluster_id = ?resolved_cluster_id,
+                    error_code = ?err.code(),
+                    error = %redacted,
+                    "degrading kubernetes workload listing failure in unified workloads view"
+                );
+                warnings.push(format!("kubernetes: {redacted}"));
+            }
+            Err(err) => return Err(err),
+        }
     }
 
     let allowed_nodes = if want_docker || want_swarm {
@@ -246,71 +305,103 @@ async fn list_unified_workloads_with_client(
 
     let adapter = DockerWorkloadsAdapter::new(state.clone());
     if want_docker {
-        let docker_res = adapter
+        match adapter
             .list_containers(
                 ws.workspace_id,
                 query.node_id,
                 query.all.unwrap_or(true),
                 allowed_nodes.as_ref(),
             )
-            .await?;
-        for c in docker_res.items {
-            let name = c
-                .container
-                .names
-                .first()
-                .map(|n| n.trim_start_matches('/').to_owned())
-                .filter(|n| !n.is_empty())
-                .unwrap_or_else(|| c.container.id.chars().take(12).collect());
-            items.push(WorkloadSummary {
-                id: format!("container:{}:{}", c.node_id, c.container.id),
-                runtime: "docker".to_owned(),
-                kind: "container".to_owned(),
-                name,
-                namespace: None,
-                node_id: Some(c.node_id),
-                node_name: Some(c.hostname),
-                image: Some(c.container.image),
-                status: c.container.state,
-                replicas_desired: None,
-                replicas_ready: None,
-                created_at: c.container.created_at,
-            });
+            .await
+        {
+            Ok(docker_res) => {
+                for c in docker_res.items {
+                    let name = c
+                        .container
+                        .names
+                        .first()
+                        .map(|n| n.trim_start_matches('/').to_owned())
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or_else(|| c.container.id.chars().take(12).collect());
+                    items.push(WorkloadSummary {
+                        id: format!("container:{}:{}", c.node_id, c.container.id),
+                        runtime: "docker".to_owned(),
+                        kind: "container".to_owned(),
+                        name,
+                        namespace: None,
+                        node_id: Some(c.node_id),
+                        node_name: Some(c.hostname),
+                        image: Some(c.container.image),
+                        status: c.container.state,
+                        replicas_desired: None,
+                        replicas_ready: None,
+                        created_at: c.container.created_at,
+                    });
+                }
+            }
+            Err(err) if is_implicit_all_runtimes && is_degradable_runtime_err(&err) => {
+                let redacted = InStreamRedactor::redact_str(err.message());
+                tracing::warn!(
+                    workspace_id = %ws.workspace_id,
+                    node_id = ?query.node_id,
+                    error_code = ?err.code(),
+                    error = %redacted,
+                    "degrading docker container listing failure in unified workloads view"
+                );
+                warnings.push(format!("docker: {redacted}"));
+            }
+            Err(err) => return Err(err),
         }
     }
 
     if want_swarm {
-        let swarm_res = adapter
+        match adapter
             .list_swarm_services(ws.workspace_id, query.node_id, allowed_nodes.as_ref())
-            .await?;
-        for s in swarm_res.items {
-            let desired = s
-                .service
-                .replicas_desired
-                .and_then(|v| i64::try_from(v).ok());
-            let ready = s
-                .service
-                .replicas_running
-                .and_then(|v| i64::try_from(v).ok());
-            let status = if ready.unwrap_or(0) >= desired.unwrap_or(0) {
-                "ready".to_owned()
-            } else {
-                "updating".to_owned()
-            };
-            items.push(WorkloadSummary {
-                id: format!("service:{}:{}", s.node_id, s.service.id),
-                runtime: "swarm".to_owned(),
-                kind: "service".to_owned(),
-                name: s.service.name,
-                namespace: None,
-                node_id: Some(s.node_id),
-                node_name: Some(s.hostname),
-                image: Some(s.service.image),
-                status,
-                replicas_desired: desired,
-                replicas_ready: ready,
-                created_at: None,
-            });
+            .await
+        {
+            Ok(swarm_res) => {
+                for s in swarm_res.items {
+                    let desired = s
+                        .service
+                        .replicas_desired
+                        .and_then(|v| i64::try_from(v).ok());
+                    let ready = s
+                        .service
+                        .replicas_running
+                        .and_then(|v| i64::try_from(v).ok());
+                    let status = if ready.unwrap_or(0) >= desired.unwrap_or(0) {
+                        "ready".to_owned()
+                    } else {
+                        "updating".to_owned()
+                    };
+                    items.push(WorkloadSummary {
+                        id: format!("service:{}:{}", s.node_id, s.service.id),
+                        runtime: "swarm".to_owned(),
+                        kind: "service".to_owned(),
+                        name: s.service.name,
+                        namespace: None,
+                        node_id: Some(s.node_id),
+                        node_name: Some(s.hostname),
+                        image: Some(s.service.image),
+                        status,
+                        replicas_desired: desired,
+                        replicas_ready: ready,
+                        created_at: None,
+                    });
+                }
+            }
+            Err(err) if is_implicit_all_runtimes && is_degradable_runtime_err(&err) => {
+                let redacted = InStreamRedactor::redact_str(err.message());
+                tracing::warn!(
+                    workspace_id = %ws.workspace_id,
+                    node_id = ?query.node_id,
+                    error_code = ?err.code(),
+                    error = %redacted,
+                    "degrading swarm service listing failure in unified workloads view"
+                );
+                warnings.push(format!("swarm: {redacted}"));
+            }
+            Err(err) => return Err(err),
         }
     }
 
@@ -318,6 +409,7 @@ async fn list_unified_workloads_with_client(
         &req_id,
         k8s_configured,
         items,
+        warnings,
         query.cursor.as_deref(),
         limit,
     )
@@ -577,6 +669,7 @@ pub(crate) fn paginate_unified_workloads(
     req_id: &RequestId,
     k8s_configured: bool,
     mut items: Vec<WorkloadSummary>,
+    warnings: Vec<String>,
     cursor: Option<&str>,
     limit: u16,
 ) -> Result<Response, AppError> {
@@ -611,6 +704,7 @@ pub(crate) fn paginate_unified_workloads(
         WorkloadsListResponse {
             k8s_configured,
             items,
+            warnings,
         },
         next_cursor,
         has_more,

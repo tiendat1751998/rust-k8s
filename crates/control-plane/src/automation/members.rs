@@ -1,5 +1,6 @@
 //! Workspace RBAC membership CRUD (`/api/v1/workspaces/members*`) with `FOR UPDATE` `LAST ADMIN` `409` guard.
 
+use core::fmt;
 use std::net::IpAddr;
 
 use axum::Json;
@@ -10,6 +11,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use chrono::{DateTime, Utc};
 use common::{Capability, DomainError, ErrorCode, PageCursor, UserId, WorkspaceId, clamp_limit};
+use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use sqlx::{Postgres, QueryBuilder, Row};
 use uuid::Uuid;
@@ -20,6 +22,7 @@ use crate::approvals::{
     ACTION_MEMBER_ADD_ADMIN, ACTION_MEMBER_DEMOTE_ADMIN, ACTION_MEMBER_PROMOTE_ADMIN,
     ACTION_MEMBER_REMOVE_ADMIN, canonical_payload_sha256,
 };
+use crate::auth::password::{hash_password_for_email, validate_password_policy};
 use crate::auth::policy::{PolicyEngine, fence_workspace_users};
 use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{
@@ -27,7 +30,7 @@ use crate::auth::rbac::{
 };
 use crate::automation::invitations::{
     consume_admin_role_guards_in_tx, consume_mandatory_admin_role_guards_in_tx,
-    ensure_direct_member_add_allowed, uninvited_cross_tenant_err,
+    ensure_direct_member_add_allowed, normalize_invite_email, uninvited_cross_tenant_err,
 };
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
@@ -36,6 +39,52 @@ use crate::http::{ok_json, paginated_json};
 use crate::inventory::hosts::escape_ilike_pattern;
 
 const LAST_ADMIN_MSG: &str = "Cannot remove or demote the last workspace admin";
+const MIN_LOCAL_USER_PASSWORD_CHARS: usize = 12;
+const MAX_LOCAL_USER_PASSWORD_CHARS: usize = 128;
+const MAX_DISPLAY_NAME_CHARS: usize = 120;
+
+struct PreparedLocalUser {
+    email: String,
+    display_name: String,
+    password_hash: String,
+}
+
+fn validate_local_user_email(raw: &str) -> Result<String, AppError> {
+    let email = normalize_invite_email(raw)?;
+    let valid_parts = email.split_once('@').is_some_and(|(local, domain)| {
+        !local.is_empty() && !domain.is_empty() && !domain.contains('@')
+    });
+    if !valid_parts {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "email must be a valid email address",
+        ));
+    }
+    Ok(email)
+}
+
+fn resolve_local_user_display_name(
+    raw: Option<&str>,
+    normalized_email: &str,
+) -> Result<String, AppError> {
+    let candidate = match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) => name,
+        None => normalized_email
+            .split_once('@')
+            .map(|(local, _)| local.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(normalized_email),
+    };
+    let char_len = candidate.chars().count();
+    if !(1..=MAX_DISPLAY_NAME_CHARS).contains(&char_len) || candidate.chars().any(char::is_control)
+    {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "display_name must be 1..=120 printable characters without control characters",
+        ));
+    }
+    Ok(candidate.to_owned())
+}
 
 /// `POST /api/v1/workspaces/members` (`admin`) — Adds an existing active invited user (or any active user by superadmin).
 #[tracing::instrument(skip(state, ctx, payload), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id))]
@@ -73,11 +122,45 @@ pub async fn add_member(
         ));
     }
 
+    let validated_local_input = if let Some(ref pw) = req.password {
+        policy.require_workspace_admin()?;
+        if req.user_id.is_some() {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "user_id must be omitted when creating a new local user with password",
+            ));
+        }
+        let raw_email = req.email.as_deref().ok_or_else(|| {
+            AppError::new(
+                ErrorCode::InvalidInput,
+                "email is required when creating a new local user with password",
+            )
+        })?;
+        let email = validate_local_user_email(raw_email)?;
+        let display_name = resolve_local_user_display_name(req.display_name.as_deref(), &email)?;
+        let pw_str = pw.expose_secret();
+        let pw_chars = pw_str.chars().count();
+        if !(MIN_LOCAL_USER_PASSWORD_CHARS..=MAX_LOCAL_USER_PASSWORD_CHARS).contains(&pw_chars) {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "password must be between 12 and 128 characters",
+            ));
+        }
+        validate_password_policy(pw_str, Some(&email))?;
+        Some((email, display_name))
+    } else {
+        None
+    };
+
     let is_admin_add = req.role == WorkspaceRole::Admin;
-    let bind_target = req.user_id.map_or_else(
-        || email_norm.as_deref().unwrap_or_default().to_owned(),
-        |uid| uid.to_string(),
-    );
+    let bind_target = if let Some((ref local_email, _)) = validated_local_input {
+        local_email.clone()
+    } else {
+        req.user_id.map_or_else(
+            || email_norm.as_deref().unwrap_or_default().to_owned(),
+            |uid| uid.to_string(),
+        )
+    };
     let peeked_step_up = if is_admin_add {
         Some(
             StepUpVerified::peek_with_governance(
@@ -93,7 +176,21 @@ pub async fn add_member(
         None
     };
 
-    // Total lock order: (1) workspaces -> (2) workspace_members -> (3) change_requests -> (4) audit_chain_state.
+    // Compute Argon2id password hash strictly BEFORE opening the DB transaction so KDF latency
+    // never holds the `workspaces FOR UPDATE` row lock.
+    let prepared_local_user =
+        if let (Some((email, display_name)), Some(pw)) = (validated_local_input, &req.password) {
+            let password_hash = hash_password_for_email(pw.expose_secret(), &email).await?;
+            Some(PreparedLocalUser {
+                email,
+                display_name,
+                password_hash,
+            })
+        } else {
+            None
+        };
+
+    // Total lock order: (1) workspaces -> (2) workspace_members -> (3) users -> (4) change_requests -> (5) audit_chain_state.
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     let ws_locked: Option<Uuid> =
         sqlx::query_scalar("SELECT id FROM workspaces WHERE id = $1 FOR UPDATE")
@@ -104,68 +201,130 @@ pub async fn add_member(
         tx.rollback().await?;
         return Err(AppError::new(ErrorCode::NotFound, "workspace not found"));
     }
-    let user_row =
-        match (req.user_id, email_norm.as_deref()) {
-            (Some(uid), Some(email)) => {
-                sqlx::query(
-                    "SELECT id, email, display_name, totp_enabled, is_active \
-                 FROM users WHERE id = $1 AND lower(email) = $2",
+
+    let (target_id, email, display_name, totp_enabled, is_active, created_local_user) =
+        if let Some(local_user) = prepared_local_user {
+            let existing_user: Option<Uuid> =
+                sqlx::query_scalar("SELECT id FROM users WHERE lower(email) = $1")
+                    .bind(&local_user.email)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            if existing_user.is_some() {
+                tx.rollback().await?;
+                return Err(AppError::new(
+                    ErrorCode::Conflict,
+                    "user account already exists; omit password to add existing user",
+                ));
+            }
+            let new_uid = UserId::new_v4();
+            let insert_res = sqlx::query(
+                "INSERT INTO users (id, email, display_name, password_hash, is_superadmin, is_active) \
+                 VALUES ($1, $2, $3, $4, false, true)",
+            )
+            .bind(new_uid.as_uuid())
+            .bind(&local_user.email)
+            .bind(&local_user.display_name)
+            .bind(&local_user.password_hash)
+            .execute(&mut *tx)
+            .await;
+            if let Err(err) = insert_res {
+                let is_unique_violation = matches!(
+                    &err,
+                    sqlx::Error::Database(db_err) if db_err.code().as_deref() == Some("23505")
+                );
+                tx.rollback().await?;
+                if is_unique_violation {
+                    return Err(AppError::new(
+                        ErrorCode::Conflict,
+                        "user account already exists; omit password to add existing user",
+                    ));
+                }
+                return Err(err.into());
+            }
+            (
+                new_uid,
+                local_user.email,
+                local_user.display_name,
+                false,
+                true,
+                true,
+            )
+        } else {
+            let user_row = match (req.user_id, email_norm.as_deref()) {
+                (Some(uid), Some(email)) => {
+                    sqlx::query(
+                        "SELECT id, email, display_name, totp_enabled, is_active \
+                         FROM users WHERE id = $1 AND lower(email) = $2",
+                    )
+                    .bind(uid.as_uuid())
+                    .bind(email)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                }
+                (Some(uid), None) => sqlx::query(
+                    "SELECT id, email, display_name, totp_enabled, is_active FROM users WHERE id = $1",
                 )
                 .bind(uid.as_uuid())
-                .bind(email)
                 .fetch_optional(&mut *tx)
-                .await?
+                .await?,
+                (None, Some(email)) => {
+                    sqlx::query(
+                        "SELECT id, email, display_name, totp_enabled, is_active \
+                         FROM users WHERE lower(email) = $1",
+                    )
+                    .bind(email)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                }
+                (None, None) => None,
+            };
+
+            let Some(user_row) = user_row else {
+                tx.rollback().await?;
+                return Err(uninvited_cross_tenant_err());
+            };
+            let is_active: bool = user_row.try_get("is_active")?;
+            if !is_active {
+                tx.rollback().await?;
+                return Err(uninvited_cross_tenant_err());
             }
-            (Some(uid), None) => sqlx::query(
-                "SELECT id, email, display_name, totp_enabled, is_active FROM users WHERE id = $1",
+            let target_id = UserId::from_uuid(user_row.try_get("id")?);
+            let email: String = user_row.try_get("email")?;
+            if let Err(err) = ensure_direct_member_add_allowed(
+                &mut tx,
+                ws.workspace_id,
+                auth.is_superadmin,
+                &email,
             )
-            .bind(uid.as_uuid())
-            .fetch_optional(&mut *tx)
-            .await?,
-            (None, Some(email)) => {
-                sqlx::query(
-                    "SELECT id, email, display_name, totp_enabled, is_active \
-                 FROM users WHERE lower(email) = $1",
-                )
-                .bind(email)
-                .fetch_optional(&mut *tx)
-                .await?
+            .await
+            {
+                tx.rollback().await?;
+                return Err(err);
             }
-            (None, None) => None,
+
+            let existing_member: Option<String> = sqlx::query_scalar(
+                "SELECT role FROM workspace_members WHERE workspace_id = $1 AND user_id = $2 FOR UPDATE",
+            )
+            .bind(ws.workspace_id.as_uuid())
+            .bind(target_id.as_uuid())
+            .fetch_optional(&mut *tx)
+            .await?;
+            if existing_member.is_some() {
+                tx.rollback().await?;
+                return Err(AppError::new(
+                    ErrorCode::Conflict,
+                    "user is already a member of this workspace",
+                ));
+            }
+            (
+                target_id,
+                email,
+                user_row.try_get("display_name")?,
+                user_row.try_get("totp_enabled")?,
+                is_active,
+                false,
+            )
         };
-
-    let Some(user_row) = user_row else {
-        tx.rollback().await?;
-        return Err(uninvited_cross_tenant_err());
-    };
-    let is_active: bool = user_row.try_get("is_active")?;
-    if !is_active {
-        tx.rollback().await?;
-        return Err(uninvited_cross_tenant_err());
-    }
-    let target_id = UserId::from_uuid(user_row.try_get("id")?);
-    let email: String = user_row.try_get("email")?;
-    if let Err(err) =
-        ensure_direct_member_add_allowed(&mut tx, ws.workspace_id, auth.is_superadmin, &email).await
-    {
-        tx.rollback().await?;
-        return Err(err);
-    }
-
-    let existing_member: Option<String> = sqlx::query_scalar(
-        "SELECT role FROM workspace_members WHERE workspace_id = $1 AND user_id = $2 FOR UPDATE",
-    )
-    .bind(ws.workspace_id.as_uuid())
-    .bind(target_id.as_uuid())
-    .fetch_optional(&mut *tx)
-    .await?;
-    if existing_member.is_some() {
-        tx.rollback().await?;
-        return Err(AppError::new(
-            ErrorCode::Conflict,
-            "user is already a member of this workspace",
-        ));
-    }
 
     let created_at: DateTime<Utc> = sqlx::query_scalar(
         "INSERT INTO workspace_members (workspace_id, user_id, role) \
@@ -203,9 +362,9 @@ pub async fn add_member(
         workspace_id: ws.workspace_id,
         user_id: target_id,
         email: email.clone(),
-        display_name: user_row.try_get("display_name")?,
+        display_name: display_name.clone(),
         role: req.role,
-        totp_enabled: user_row.try_get("totp_enabled")?,
+        totp_enabled,
         is_active,
         created_at,
     };
@@ -214,6 +373,28 @@ pub async fn add_member(
         audit
             .record(&mut tx, state.audit_chain_key.as_bytes())
             .await?;
+    }
+    if created_local_user {
+        record_audit_event(
+            &mut tx,
+            state.audit_chain_key.as_bytes(),
+            AuditEventInsert {
+                workspace_id: ws.workspace_id,
+                actor_user_id: Some(auth.user_id),
+                request_id: req_id.as_uuid(),
+                step_up: step_up_used,
+                action: "workspace_member.local_user_created",
+                target_type: "user",
+                target_id: &target_id.to_string(),
+                metadata: serde_json::json!({
+                    "role": req.role.as_str(),
+                    "email": email,
+                    "display_name": display_name,
+                }),
+                ip_addr,
+            },
+        )
+        .await?;
     }
     record_audit_event(
         &mut tx,
@@ -226,7 +407,11 @@ pub async fn add_member(
             action: "workspace_member.added",
             target_type: "workspace_member",
             target_id: &target_id.to_string(),
-            metadata: serde_json::json!({ "role": req.role.as_str(), "email": email }),
+            metadata: serde_json::json!({
+                "role": req.role.as_str(),
+                "email": email,
+                "local_user_created": created_local_user,
+            }),
             ip_addr,
         },
     )
@@ -466,12 +651,14 @@ pub async fn update_member_role(
     Ok(ok_json(&req_id, dto))
 }
 
-/// `DELETE /api/v1/workspaces/members/{user_id}` (`admin`) — Removes member with `FOR UPDATE` `LAST ADMIN` `409`, mandatory 4-Eyes on peer-admin removal, & revokes sessions.
-#[tracing::instrument(skip(state, ctx), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id, target_user_id = %raw_uid))]
+/// `DELETE /api/v1/workspaces/members/{user_id}` (`admin`) — Removes member with `FOR UPDATE` `LAST ADMIN` `409`,
+/// mandatory 4-Eyes on peer-admin removal, IAM role/grant cleanup, session revocation, and optional orphan user purge.
+#[tracing::instrument(skip(state, ctx), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id, target_user_id = %raw_uid, purge_orphan_user = query.purge_orphan_user))]
 pub async fn remove_member(
     State(state): State<AppState>,
     ctx: MemberAuditCtx,
     Path(raw_uid): Path<String>,
+    Query(query): Query<RemoveMemberQuery>,
 ) -> Result<impl IntoResponse, AppError> {
     let MemberAuditCtx {
         req_id,
@@ -482,6 +669,9 @@ pub async fn remove_member(
         headers,
     } = ctx;
     policy.require_workspace(Capability::IamManage, WorkspaceRole::Admin)?;
+    if query.purge_orphan_user {
+        policy.require_workspace_admin()?;
+    }
     let target_id: UserId = raw_uid.parse()?;
     if !policy.is_workspace_admin() && target_id == auth.user_id {
         return Err(AppError::new(
@@ -491,7 +681,7 @@ pub async fn remove_member(
     }
     let target_str = target_id.to_string();
 
-    // Total lock order: (1) workspaces -> (2) workspace_members -> (3) change_requests -> (4) audit_chain_state.
+    // Total lock order: (1) workspaces -> (2) workspace_members -> (3) iam_* -> (4) users -> (5) change_requests -> (6) audit_chain_state.
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     let ws_locked: Option<Uuid> =
         sqlx::query_scalar("SELECT id FROM workspaces WHERE id = $1 FOR UPDATE")
@@ -561,6 +751,16 @@ pub async fn remove_member(
         None
     };
 
+    sqlx::query("DELETE FROM iam_member_roles WHERE workspace_id = $1 AND user_id = $2")
+        .bind(ws.workspace_id.as_uuid())
+        .bind(target_id.as_uuid())
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM iam_resource_grants WHERE workspace_id = $1 AND user_id = $2")
+        .bind(ws.workspace_id.as_uuid())
+        .bind(target_id.as_uuid())
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("DELETE FROM workspace_members WHERE workspace_id = $1 AND user_id = $2")
         .bind(ws.workspace_id.as_uuid())
         .bind(target_id.as_uuid())
@@ -576,6 +776,73 @@ pub async fn remove_member(
     .await?;
 
     let revoked = revoke_workspace_user_sessions(&mut *tx, ws.workspace_id, target_id).await?;
+
+    let mut user_purged = false;
+    let mut user_deactivated = false;
+    if query.purge_orphan_user {
+        let is_superadmin: Option<bool> =
+            sqlx::query_scalar("SELECT is_superadmin FROM users WHERE id = $1 FOR UPDATE")
+                .bind(target_id.as_uuid())
+                .fetch_optional(&mut *tx)
+                .await?;
+        if is_superadmin == Some(true) {
+            tx.rollback().await?;
+            return Err(AppError::new(
+                ErrorCode::Forbidden,
+                "cannot purge a superadmin user account",
+            ));
+        }
+        let remaining_memberships: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM workspace_members WHERE user_id = $1")
+                .bind(target_id.as_uuid())
+                .fetch_one(&mut *tx)
+                .await?;
+        if remaining_memberships == 0 && is_superadmin == Some(false) {
+            sqlx::query("SAVEPOINT purge_orphan_user")
+                .execute(&mut *tx)
+                .await?;
+            match sqlx::query(
+                "DELETE FROM users \
+                 WHERE id = $1 AND is_superadmin = false \
+                   AND NOT EXISTS (SELECT 1 FROM workspace_members WHERE user_id = $1)",
+            )
+            .bind(target_id.as_uuid())
+            .execute(&mut *tx)
+            .await
+            {
+                Ok(res) => {
+                    sqlx::query("RELEASE SAVEPOINT purge_orphan_user")
+                        .execute(&mut *tx)
+                        .await?;
+                    user_purged = res.rows_affected() == 1;
+                }
+                Err(sqlx::Error::Database(db_err)) if db_err.code().as_deref() == Some("23503") => {
+                    sqlx::query("ROLLBACK TO SAVEPOINT purge_orphan_user")
+                        .execute(&mut *tx)
+                        .await?;
+                    sqlx::query("RELEASE SAVEPOINT purge_orphan_user")
+                        .execute(&mut *tx)
+                        .await?;
+                    sqlx::query(
+                        "UPDATE users SET is_active = false, updated_at = now() \
+                         WHERE id = $1 AND is_superadmin = false",
+                    )
+                    .bind(target_id.as_uuid())
+                    .execute(&mut *tx)
+                    .await?;
+                    sqlx::query("DELETE FROM auth_sessions WHERE user_id = $1")
+                        .bind(target_id.as_uuid())
+                        .execute(&mut *tx)
+                        .await?;
+                    user_deactivated = true;
+                }
+                Err(err) => {
+                    return Err(err.into());
+                }
+            }
+        }
+    }
+
     let (four_eyes_audit, step_up_used) = if removing_admin {
         let payload_sha256 = canonical_payload_sha256(&serde_json::json!({
             "previous_role": "admin",
@@ -619,6 +886,8 @@ pub async fn remove_member(
             metadata: serde_json::json!({
                 "previous_role": cur_role.as_str(),
                 "revoked_sessions": revoked,
+                "user_purged": user_purged,
+                "user_deactivated": user_deactivated,
             }),
             ip_addr,
         },
@@ -633,6 +902,8 @@ pub async fn remove_member(
             "user_id": target_id,
             "removed": true,
             "revoked_sessions": revoked,
+            "user_purged": user_purged,
+            "user_deactivated": user_deactivated,
         }),
     ))
 }
@@ -661,7 +932,13 @@ pub struct ListMembersQuery {
     pub q: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
+pub struct RemoveMemberQuery {
+    #[serde(default)]
+    pub purge_orphan_user: bool,
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AddWorkspaceMemberRequest {
     #[serde(default)]
@@ -669,6 +946,22 @@ pub struct AddWorkspaceMemberRequest {
     #[serde(default)]
     pub email: Option<String>,
     pub role: WorkspaceRole,
+    #[serde(default)]
+    pub password: Option<SecretString>,
+    #[serde(default)]
+    pub display_name: Option<String>,
+}
+
+impl fmt::Debug for AddWorkspaceMemberRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AddWorkspaceMemberRequest")
+            .field("user_id", &self.user_id)
+            .field("email", &self.email)
+            .field("role", &self.role)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("display_name", &self.display_name)
+            .finish()
+    }
 }
 
 #[derive(Debug, Deserialize)]

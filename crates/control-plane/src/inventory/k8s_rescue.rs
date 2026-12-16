@@ -39,6 +39,7 @@ const DEFAULT_JOURNAL_LINES: u16 = 50;
 const MAX_JOURNAL_LINES: u16 = 200;
 const DEFAULT_STREAM_JOURNAL_LINES: u32 = 100;
 const MAX_STREAM_JOURNAL_LINES: u32 = 2_000;
+const MAX_K8S_RESCUE_ERR_CHARS: usize = 512;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -141,6 +142,27 @@ fn map_scrubbed_command_ok(resp: AgentResponse) -> Result<(String, Option<Value>
             Err(map_agent_err(code, &InStreamRedactor::redact_str(&message)))
         }
         other => Err(unexpected_resp_err(other)),
+    }
+}
+
+/// Preserves bounded, already-redacted agent diagnostic text for K8s rescue remediation errors
+/// (`UpstreamTimeout`, `UnprocessableEntity`, `Conflict`, `InternalError`) instead of collapsing
+/// them into generic gateway messages.
+fn map_k8s_rescue_agent_err(code: ErrorCode, redacted_msg: &str) -> AppError {
+    let detail: String = redacted_msg
+        .trim()
+        .chars()
+        .take(MAX_K8S_RESCUE_ERR_CHARS)
+        .collect();
+    if detail.is_empty() {
+        return map_agent_err(code, redacted_msg);
+    }
+    match code {
+        ErrorCode::UpstreamTimeout
+        | ErrorCode::UnprocessableEntity
+        | ErrorCode::Conflict
+        | ErrorCode::InternalError => AppError::new(code, detail),
+        _ => map_agent_err(code, &detail),
     }
 }
 
@@ -891,9 +913,10 @@ pub async fn remediate_k8s_node(
                 result.redact_in_place();
                 result.validate().map_err(AppError::from).map(|()| result)
             }
-            Ok(AgentResponse::Error { code, message }) => {
-                Err(map_agent_err(code, &InStreamRedactor::redact_str(&message)))
-            }
+            Ok(AgentResponse::Error { code, message }) => Err(map_k8s_rescue_agent_err(
+                code,
+                &InStreamRedactor::redact_str(&message),
+            )),
             Ok(other) => Err(unexpected_resp_err(other)),
             Err(err) => Err(err),
         };
@@ -946,4 +969,50 @@ pub async fn remediate_k8s_node(
             format!("k8s rescue task interrupted: {err}"),
         )
     })?
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_k8s_rescue_agent_err_preserves_redacted_diagnostics_and_clamps_512_chars() {
+        for code in [
+            ErrorCode::UpstreamTimeout,
+            ErrorCode::UnprocessableEntity,
+            ErrorCode::Conflict,
+            ErrorCode::InternalError,
+        ] {
+            let msg = format!(
+                "Tier 2 etcd repair detail: {code:?} — forensic backup at /var/lib/k8s-agent/quarantine"
+            );
+            let err = map_k8s_rescue_agent_err(code, &msg);
+            assert_eq!(err.code(), code);
+            assert_eq!(err.message(), msg);
+        }
+
+        // Clamps oversized diagnostic text cleanly at 512 chars.
+        let long_msg = "x".repeat(800);
+        let clamped = map_k8s_rescue_agent_err(ErrorCode::UpstreamTimeout, &long_msg);
+        assert_eq!(clamped.code(), ErrorCode::UpstreamTimeout);
+        assert_eq!(clamped.message().chars().count(), 512);
+
+        // Empty or whitespace-only message delegates cleanly to map_agent_err.
+        let empty_to = map_k8s_rescue_agent_err(ErrorCode::UpstreamTimeout, "   ");
+        assert_eq!(empty_to.code(), ErrorCode::UpstreamTimeout);
+        assert_eq!(empty_to.message(), "agent operation timed out");
+
+        let empty_422 = map_k8s_rescue_agent_err(ErrorCode::UnprocessableEntity, "");
+        assert_eq!(empty_422.code(), ErrorCode::AgentUnreachable);
+
+        // Other codes delegate directly to map_agent_err without alteration.
+        let forb = map_k8s_rescue_agent_err(ErrorCode::Forbidden, "denied by lease");
+        assert_eq!(forb.code(), ErrorCode::Forbidden);
+        assert_eq!(forb.message(), "denied by lease");
+
+        let host_shell = map_k8s_rescue_agent_err(ErrorCode::HostShellDisabled, "ignored");
+        assert_eq!(host_shell.code(), ErrorCode::HostShellDisabled);
+        assert_eq!(host_shell.message(), "host shell is disabled on node");
+    }
 }

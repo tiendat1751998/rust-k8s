@@ -59,6 +59,10 @@ pub const ETCD_REPAIR_PROBE_INTERVAL: Duration = Duration::from_secs(1);
 pub const ETCD_REPAIR_TCP_TIMEOUT: Duration = Duration::from_millis(800);
 /// Bounded timeout for shell-free `kubeadm init phase ...` reconciliation steps (`60s`).
 pub const ETCD_REPAIR_KUBEADM_TIMEOUT: Duration = Duration::from_secs(60);
+/// Short-lived HTTPS request timeout during post-etcd control-plane RBAC/addon reconciliation (`5s`).
+pub const K8S_RECONCILE_HTTP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Official upstream Cilium Helm chart repository URL used as fallback when `cilium` CLI is absent.
+pub const CILIUM_HELM_REPO_URL: &str = "https://helm.cilium.io/";
 
 /// Default safe operational file roots unlocked ONLY when a signed `HostFilesMutate` lease is presented
 /// and static `AGENT_ALLOWED_FILE_ROOTS` is empty (permanent secret/system denylist remains enforced).

@@ -1084,6 +1084,16 @@ async fn repair_etcd_data_dir_tier1_quarantine_tier2_rebootstrap_pki_preservatio
             .into_owned(),
         kubeadm_bin: fake_kubeadm.to_string_lossy().into_owned(),
         systemctl_bin: fake_systemctl.to_string_lossy().into_owned(),
+        cilium_bin: dir
+            .path()
+            .join("nonexistent-cilium")
+            .to_string_lossy()
+            .into_owned(),
+        helm_bin: dir
+            .path()
+            .join("nonexistent-helm")
+            .to_string_lossy()
+            .into_owned(),
     };
 
     // Part (a): Tier-1 only (`allow_clean_rebootstrap_on_unrecoverable = false`).
@@ -2186,7 +2196,9 @@ async fn review_p1_p2_etcd_orphan_recovery_same_second_uniqueness_and_bbolt_info
         probe_interval: Duration::from_millis(20),
         ctr_bin: missing_bin.clone(),
         kubeadm_bin: missing_bin.clone(),
-        systemctl_bin: missing_bin,
+        systemctl_bin: missing_bin.clone(),
+        cilium_bin: missing_bin.clone(),
+        helm_bin: missing_bin,
     };
 
     let r1 = execute_repair_etcd_data_dir(&paths, false).await;

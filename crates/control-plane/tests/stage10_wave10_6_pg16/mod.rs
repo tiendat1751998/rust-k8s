@@ -9,7 +9,6 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
 
 use axum::http::{StatusCode, header};
 use chrono::Utc;
@@ -18,7 +17,6 @@ use common::{
     SwarmServiceSummary, TUNNEL_PROTOCOL_VERSION, TunnelFrame, TunnelHeartbeat, UserId,
     WorkspaceId,
 };
-use control_plane::auth::rbac::X_WORKSPACE_ID_HEADER;
 use control_plane::build_router;
 use control_plane::db::begin_workspace_tx;
 use control_plane::inventory::RuntimeKind;
@@ -313,6 +311,12 @@ async fn wave10_6_unified_workloads_partial_failure_degrades_all_and_fails_fast_
                     .any(|w| w.as_str().is_some_and(|s| s.starts_with("kubernetes:"))),
                 "expected kubernetes warning in degraded response: {body_imp}"
             );
+            assert!(
+                warnings
+                    .iter()
+                    .all(|w| w.as_str().is_some_and(|s| s.chars().count() <= 256)),
+                "every warning entry must be clamped to <= 256 chars: {warnings:?}"
+            );
 
             // 4. Explicit `?runtime=all` behaves identically (200 + warnings[]).
             let (st_all, _, body_all) = send_req(
@@ -448,6 +452,7 @@ async fn wave10_6_admin_local_user_provisioning_concurrency_and_orphan_purge_sav
     let ws_a = WorkspaceId::new_v4();
     let ws_b = WorkspaceId::new_v4();
     let admin_a = UserId::new_v4();
+    let super_admin_a = UserId::new_v4();
     let admin_b = UserId::new_v4();
     let delegated_iam = UserId::new_v4();
     let super_user = UserId::new_v4();
@@ -459,7 +464,14 @@ async fn wave10_6_admin_local_user_provisioning_concurrency_and_orphan_purge_sav
 
     let mp = migrator_pool.clone();
     let ap = app_pool.clone();
-    let base_users = vec![admin_a, admin_b, delegated_iam, super_user, uninvited_other];
+    let base_users = vec![
+        admin_a,
+        super_admin_a,
+        admin_b,
+        delegated_iam,
+        super_user,
+        uninvited_other,
+    ];
     let ws_ids = vec![ws_a, ws_b];
 
     run_with_lifo_cleanup(
@@ -470,6 +482,15 @@ async fn wave10_6_admin_local_user_provisioning_concurrency_and_orphan_purge_sav
                 ws_a,
                 admin_a,
                 &format!("w106-adm-a-{ws_a}@example.test"),
+                "admin",
+            )
+            .await
+            .unwrap();
+            setup_user_and_member(
+                &mp,
+                ws_a,
+                super_admin_a,
+                &format!("w106-sadm-a-{ws_a}@example.test"),
                 "admin",
             )
             .await
@@ -511,9 +532,9 @@ async fn wave10_6_admin_local_user_provisioning_concurrency_and_orphan_purge_sav
             .await
             .unwrap();
 
-            // Mark `super_user` as is_superadmin = true, and give `delegated_iam` custom iam:manage ONLY.
-            sqlx::query("UPDATE users SET is_superadmin = true WHERE id = $1")
-                .bind(super_user.as_uuid())
+            // Mark `super_admin_a` and `super_user` as is_superadmin = true, and give `delegated_iam` custom iam:manage ONLY.
+            sqlx::query("UPDATE users SET is_superadmin = true WHERE id = ANY($1)")
+                .bind(vec![super_admin_a.as_uuid(), super_user.as_uuid()])
                 .execute(&mp)
                 .await
                 .unwrap();
@@ -547,6 +568,8 @@ async fn wave10_6_admin_local_user_provisioning_concurrency_and_orphan_purge_sav
             let base = format!("http://{addr}");
             let client = Client::new();
             let jwt_admin_a = create_test_session_jwt(&mp, &state, ws_a, admin_a).await;
+            let jwt_super_admin_a =
+                create_test_session_jwt(&mp, &state, ws_a, super_admin_a).await;
             let jwt_del = create_test_session_jwt(&mp, &state, ws_a, delegated_iam).await;
 
             // 1. Delegated non-admin `iam:manage` user MUST get 403 when supplying `password`!
@@ -566,6 +589,27 @@ async fn wave10_6_admin_local_user_provisioning_concurrency_and_orphan_purge_sav
             .await;
             assert_eq!(st_del_pw, StatusCode::FORBIDDEN);
 
+            // 1b. Non-superadmin Workspace Admin (`is_superadmin = false, role = admin`) MUST ALSO get 403 when supplying `password`!
+            let (st_adm_pw, _, body_adm_pw) = send_req(
+                &client,
+                Method::POST,
+                &format!("{base}/api/v1/workspaces/members"),
+                Some(&jwt_admin_a),
+                Some(ws_a),
+                &[],
+                Some(json!({
+                    "email": format!("adm-blocked-{ws_a}@example.test"),
+                    "role": "viewer",
+                    "password": wave10_6_pw("AdmBlock"),
+                })),
+            )
+            .await;
+            assert_eq!(
+                st_adm_pw,
+                StatusCode::FORBIDDEN,
+                "non-superadmin workspace admin must be blocked from creating global local users: {body_adm_pw}"
+            );
+
             // 2. Omitting `password` preserves existing uninvited cross-tenant 403 error!
             let (st_uninv, _, _) = send_req(
                 &client,
@@ -582,14 +626,14 @@ async fn wave10_6_admin_local_user_provisioning_concurrency_and_orphan_purge_sav
             .await;
             assert_eq!(st_uninv, StatusCode::FORBIDDEN);
 
-            // 3. Workspace Admin creates local user with `password` + `display_name` -> 201 -> login 200!
+            // 3. Platform Superadmin creates local user with `password` + `display_name` -> 201 -> login 200!
             let orphan_email = format!("w106-orphan-{ws_a}@example.test");
             let orphan_pw = wave10_6_pw("Orphan");
             let (st_create, _, body_create) = send_req(
                 &client,
                 Method::POST,
                 &format!("{base}/api/v1/workspaces/members"),
-                Some(&jwt_admin_a),
+                Some(&jwt_super_admin_a),
                 Some(ws_a),
                 &[],
                 Some(json!({
@@ -626,7 +670,7 @@ async fn wave10_6_admin_local_user_provisioning_concurrency_and_orphan_purge_sav
                 &client,
                 Method::POST,
                 &format!("{base}/api/v1/workspaces/members"),
-                Some(&jwt_admin_a),
+                Some(&jwt_super_admin_a),
                 Some(ws_a),
                 &[],
                 Some(json!({
@@ -647,7 +691,7 @@ async fn wave10_6_admin_local_user_provisioning_concurrency_and_orphan_purge_sav
                     &client,
                     Method::POST,
                     &url_members,
-                    Some(&jwt_admin_a),
+                    Some(&jwt_super_admin_a),
                     Some(ws_a),
                     &[],
                     Some(json!({ "email": race_email, "role": "viewer", "password": race_pw })),
@@ -656,7 +700,7 @@ async fn wave10_6_admin_local_user_provisioning_concurrency_and_orphan_purge_sav
                     &client,
                     Method::POST,
                     &url_members,
-                    Some(&jwt_admin_a),
+                    Some(&jwt_super_admin_a),
                     Some(ws_a),
                     &[],
                     Some(json!({ "email": race_email, "role": "viewer", "password": race_pw })),
@@ -859,7 +903,7 @@ async fn wave10_6_admin_local_user_provisioning_concurrency_and_orphan_purge_sav
                 &client,
                 Method::POST,
                 &format!("{base}/api/v1/workspaces/members"),
-                Some(&jwt_admin_a),
+                Some(&jwt_super_admin_a),
                 Some(ws_a),
                 &[],
                 Some(json!({
@@ -917,7 +961,6 @@ async fn wave10_6_admin_local_user_provisioning_concurrency_and_orphan_purge_sav
             assert_eq!(st_chain, StatusCode::OK, "verify-chain failed: {body_chain}");
             assert_eq!(body_chain["data"]["verified"], true);
 
-            let _ = (X_WORKSPACE_ID_HEADER, Duration::from_secs(1));
             state.shutdown.cancel();
             Ok(())
         },

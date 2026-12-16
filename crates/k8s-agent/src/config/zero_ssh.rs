@@ -61,6 +61,8 @@ pub const ETCD_REPAIR_TCP_TIMEOUT: Duration = Duration::from_millis(800);
 pub const ETCD_REPAIR_KUBEADM_TIMEOUT: Duration = Duration::from_secs(60);
 /// Short-lived HTTPS request timeout during post-etcd control-plane RBAC/addon reconciliation (`5s`).
 pub const K8S_RECONCILE_HTTP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Backoff delay between transient `5xx`/connection retries on the initial `admin.conf` RBAC probe (`1s`).
+pub const K8S_RECONCILE_RBAC_PROBE_RETRY_DELAY: Duration = Duration::from_secs(1);
 /// Official upstream Cilium Helm chart repository URL used as fallback when `cilium` CLI is absent.
 pub const CILIUM_HELM_REPO_URL: &str = "https://helm.cilium.io/";
 

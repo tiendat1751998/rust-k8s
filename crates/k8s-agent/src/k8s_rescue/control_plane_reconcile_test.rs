@@ -11,6 +11,67 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+const MAX_MOCK_HTTP_REQ_BYTES: usize = 16 * 1024;
+const MOCK_HTTP_READ_TIMEOUT: Duration = Duration::from_secs(2);
+
+async fn read_http_request<S: AsyncReadExt + Unpin>(stream: &mut S) -> String {
+    let mut buf: Vec<u8> = Vec::with_capacity(2048);
+    let mut chunk = [0u8; 1024];
+    let deadline = tokio::time::Instant::now() + MOCK_HTTP_READ_TIMEOUT;
+    let mut header_end: Option<usize> = None;
+    let mut content_length: usize = 0;
+
+    loop {
+        if let Some(end) = header_end
+            && buf.len().saturating_sub(end) >= content_length
+        {
+            break;
+        }
+        if buf.len() >= MAX_MOCK_HTTP_REQ_BYTES {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let max_read = (MAX_MOCK_HTTP_REQ_BYTES - buf.len()).min(chunk.len());
+        match tokio::time::timeout(remaining, stream.read(&mut chunk[..max_read])).await {
+            Ok(Ok(0)) | Err(_) | Ok(Err(_)) => break,
+            Ok(Ok(n)) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    let end = pos + 4;
+                    header_end = Some(end);
+                    let headers_str = String::from_utf8_lossy(&buf[..pos]);
+                    content_length = headers_str
+                        .lines()
+                        .skip(1)
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                v.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0)
+                        .min(MAX_MOCK_HTTP_REQ_BYTES);
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+fn extract_logged_field<'a>(log_text: &'a str, key_prefix: &str) -> Option<&'a str> {
+    log_text.lines().find_map(|line| {
+        line.split('|')
+            .find_map(|seg| seg.trim().strip_prefix(key_prefix))
+    })
+}
+
 struct TempDirGuard(PathBuf);
 
 impl TempDirGuard {
@@ -85,6 +146,12 @@ fn pure_parsers_manifest_flags_cilium_semver_and_raii_tmp_file_cleanup() {
     );
     assert!(extract_cached_cilium_version("quay.io/cilium/cilium:latest\n").is_none());
     assert!(extract_cached_cilium_version("quay.io/cilium/cilium:v1.16;evil\n").is_none());
+    assert!(is_safe_semver_tag("1.16.5"));
+    assert!(!is_safe_semver_tag("1.16.5-rc1"));
+    assert!(!is_safe_semver_tag("1.16"));
+    assert!(!is_safe_semver_tag("1.16.5.1"));
+    assert!(!is_safe_semver_tag("1.123456789.0"));
+    assert!(!is_safe_semver_tag(""));
 
     let created_path = {
         let guard = EphemeralKubeadmConfigFile::create_0600("kind: ClusterConfiguration\n")
@@ -95,6 +162,30 @@ fn pure_parsers_manifest_flags_cilium_semver_and_raii_tmp_file_cleanup() {
     assert!(
         !created_path.exists(),
         "EphemeralKubeadmConfigFile Drop must unlink temp file"
+    );
+
+    let created_home = {
+        let home_guard =
+            EphemeralSandboxHomeDir::create_0700().expect("create ephemeral 0700 sandbox home");
+        assert!(home_guard.path().is_dir());
+        assert!(home_guard.path().join("cache").is_dir());
+        assert!(home_guard.path().join("config").is_dir());
+        assert!(home_guard.path().join("data").is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::symlink_metadata(home_guard.path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700, "sandbox home must be mode 0700");
+        }
+        home_guard.path().to_path_buf()
+    };
+    assert!(
+        !created_home.exists(),
+        "EphemeralSandboxHomeDir Drop must remove temp dir"
     );
 
     let sibling = resolve_sibling_super_admin_path(&dir.path().join("admin.conf")).unwrap();
@@ -163,9 +254,7 @@ async fn break_glass_super_admin_restores_crb_reconciles_kubeadm_cni_and_cleans_
             let a_tok = admin_tok_srv.clone();
             let s_tok = super_tok_srv.clone();
             tokio::spawn(async move {
-                let mut buf = vec![0u8; 8192];
-                let n = sock.read(&mut buf).await.unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]);
+                let req = read_http_request(&mut sock).await;
                 let first_line = req.lines().next().unwrap_or("");
                 let mut parts = first_line.split_whitespace();
                 let method = parts.next().unwrap_or("");
@@ -230,13 +319,13 @@ async fn break_glass_super_admin_restores_crb_reconciles_kubeadm_cni_and_cleans_
         dir.path(),
         "fake-kubeadm",
         &format!(
-            "echo \"HOME=$HOME|KC=$KUBECONFIG|ARGS=$*\" >> '{}'\n\
+            "echo \"HOME=$HOME|XDG_CACHE=$XDG_CACHE_HOME|XDG_CFG=$XDG_CONFIG_HOME|XDG_DATA=$XDG_DATA_HOME|KC=$KUBECONFIG|ARGS=$*\" >> '{}'\n\
              if [ \"$4\" = \"kubeadm\" ] && [ \"$5\" = \"--config\" ] && [ -f \"$6\" ]; then cp \"$6\" '{}'; fi\nexit 0",
             kubeadm_log.display(),
             kubeadm_cfg_capture.display()
         ),
         &format!(
-            "echo HOME=%HOME%^|KC=%KUBECONFIG%^|ARGS=%* >> \"{}\"\r\n\
+            "echo HOME=%HOME%^|XDG_CACHE=%XDG_CACHE_HOME%^|XDG_CFG=%XDG_CONFIG_HOME%^|XDG_DATA=%XDG_DATA_HOME%^|KC=%KUBECONFIG%^|ARGS=%* >> \"{}\"\r\n\
              if \"%4\"==\"kubeadm\" if \"%5\"==\"--config\" copy /Y \"%6\" \"{}\" >nul\r\nexit /b 0",
             kubeadm_log.display(),
             kubeadm_cfg_capture.display()
@@ -252,11 +341,11 @@ async fn break_glass_super_admin_restores_crb_reconciles_kubeadm_cni_and_cleans_
         dir.path(),
         "fake-cilium",
         &format!(
-            "echo \"HOME=$HOME|KC=$KUBECONFIG|ARGS=$*\" >> '{}'\nexit 0",
+            "echo \"HOME=$HOME|XDG_CACHE=$XDG_CACHE_HOME|KC=$KUBECONFIG|ARGS=$*\" >> '{}'\nexit 0",
             cilium_log.display()
         ),
         &format!(
-            "echo HOME=%HOME%^|KC=%KUBECONFIG%^|ARGS=%* >> \"{}\"\r\nexit /b 0",
+            "echo HOME=%HOME%^|XDG_CACHE=%XDG_CACHE_HOME%^|KC=%KUBECONFIG%^|ARGS=%* >> \"{}\"\r\nexit /b 0",
             cilium_log.display()
         ),
     );
@@ -309,16 +398,38 @@ async fn break_glass_super_admin_restores_crb_reconciles_kubeadm_cni_and_cleans_
     );
 
     let ka_log = fs::read_to_string(&kubeadm_log).unwrap();
+    let logged_home =
+        extract_logged_field(&ka_log, "HOME=").expect("kubeadm log must include ephemeral HOME=");
     assert!(
-        ka_log.contains("HOME=/tmp"),
-        "kubeadm missing HOME=/tmp: {ka_log}"
+        logged_home.contains("k8sagents-reconcile-home-"),
+        "kubeadm must use private ephemeral sandbox HOME: {ka_log}"
+    );
+    assert!(
+        !Path::new(logged_home).exists(),
+        "ephemeral sandbox HOME `{logged_home}` must be removed on Drop"
+    );
+    assert!(
+        ka_log.contains("XDG_CACHE=") && ka_log.contains("k8sagents-reconcile-home-"),
+        "kubeadm missing XDG_CACHE_HOME: {ka_log}"
+    );
+    assert!(
+        ka_log.contains("XDG_CFG=") && ka_log.contains("XDG_DATA="),
+        "kubeadm missing XDG_CONFIG_HOME / XDG_DATA_HOME: {ka_log}"
     );
     assert!(
         ka_log.contains(&format!("KC={}", admin_kc.display())),
         "kubeadm missing KUBECONFIG: {ka_log}"
     );
     assert!(ka_log.contains("init phase upload-config kubeadm --config"));
-    assert!(ka_log.contains("init phase upload-config kubelet"));
+    assert_eq!(
+        ka_log.matches("init phase upload-config kubelet").count(),
+        1,
+        "upload-config kubelet must run once: {ka_log}"
+    );
+    assert!(
+        !ka_log.contains("init phase upload-config all"),
+        "upload-config all must not overwrite custom upload-config kubeadm: {ka_log}"
+    );
     assert!(ka_log.contains("init phase bootstrap-token"));
     assert!(ka_log.contains("init phase addon all"));
 
@@ -326,24 +437,24 @@ async fn break_glass_super_admin_restores_crb_reconciles_kubeadm_cni_and_cleans_
     assert!(captured.contains("10.244.0.0/16"));
     assert!(captured.contains("10.96.0.0/12"));
     assert!(captured.contains("v1.35.8"));
-    let leftover_tmp: Vec<_> = fs::read_dir(ephemeral_config_base_dir())
-        .unwrap()
-        .flatten()
-        .filter(|e| {
-            e.file_name()
-                .to_string_lossy()
-                .starts_with("k8sagents-kubeadm-reconcile-")
+    let cfg_arg_path = ka_log
+        .lines()
+        .find_map(|line| {
+            line.split_once("--config ")
+                .map(|(_, rest)| rest.trim().trim_matches('"'))
         })
-        .collect();
+        .expect("kubeadm log must record ephemeral --config path");
     assert!(
-        leftover_tmp.is_empty(),
-        "ephemeral kubeadm config YAML must be unlinked by RAII Drop: {leftover_tmp:?}"
+        !Path::new(cfg_arg_path).exists(),
+        "ephemeral kubeadm config YAML `{cfg_arg_path}` must be unlinked by RAII Drop"
     );
 
     let cil_log = fs::read_to_string(&cilium_log).unwrap();
+    let cil_home =
+        extract_logged_field(&cil_log, "HOME=").expect("cilium log must include ephemeral HOME=");
     assert!(
-        cil_log.contains("HOME=/tmp"),
-        "cilium log missing HOME=/tmp: {cil_log}"
+        cil_home.contains("k8sagents-reconcile-home-"),
+        "cilium must use ephemeral sandbox HOME: {cil_log}"
     );
     assert!(
         cil_log
@@ -412,9 +523,7 @@ async fn conflict_409_uses_idempotent_put_helm_fallback_and_rejects_out_of_root_
             let a_tok = a_srv.clone();
             let s_tok = s_srv.clone();
             tokio::spawn(async move {
-                let mut buf = vec![0u8; 8192];
-                let n = sock.read(&mut buf).await.unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]);
+                let req = read_http_request(&mut sock).await;
                 let first_line = req.lines().next().unwrap_or("");
                 let mut parts = first_line.split_whitespace();
                 let method = parts.next().unwrap_or("");
@@ -541,11 +650,268 @@ async fn conflict_409_uses_idempotent_put_helm_fallback_and_rejects_out_of_root_
     reconcile_control_plane_after_etcd_recovery(&paths, false, &mut ok_logs).await;
     assert_eq!(put_crb_hits.load(Ordering::SeqCst), 1);
     let h_log = fs::read_to_string(&helm_log).unwrap();
-    assert!(h_log.contains("HOME=/tmp"));
+    let helm_home = extract_logged_field(&h_log, "HOME=").expect("helm log missing HOME=");
+    assert!(
+        helm_home.contains("k8sagents-reconcile-home-"),
+        "helm must use ephemeral sandbox HOME: {h_log}"
+    );
+    assert!(!Path::new(helm_home).exists());
     assert!(h_log.contains("upgrade --install cilium cilium --repo https://helm.cilium.io/"));
     assert!(h_log.contains("--version 1.16.4"));
 
     srv.abort();
+}
+
+#[cfg(all(target_os = "windows", target_env = "gnu"))]
+#[tokio::test]
+async fn existing_kubeadm_config_is_not_clobbered_and_rbac_probe_retries_transient_5xx() {
+    let dir = TempDirGuard::new("w106_reconcile_cm_exists_retry");
+    let manifests = dir.path().join("manifests");
+    let pki_dir = dir.path().join("pki");
+    let cni_dir = dir.path().join("cni");
+    let pod_logs = dir.path().join("pods");
+    let quarantine = dir.path().join("quarantine");
+    let etcd_data = dir.path().join("etcd");
+    for d in [
+        &manifests,
+        &pki_dir,
+        &cni_dir,
+        &pod_logs,
+        &quarantine,
+        &etcd_data,
+    ] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    let nodes_probe_hits = Arc::new(AtomicUsize::new(0));
+    let crb_created = Arc::new(AtomicBool::new(false));
+    let probe_hits_srv = Arc::clone(&nodes_probe_hits);
+    let crb_flag = Arc::clone(&crb_created);
+
+    let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .unwrap();
+    let api_addr = listener.local_addr().unwrap();
+    let admin_tok = format!("{}_{}", "tok-admin-5xx", Uuid::new_v4().simple());
+    let super_tok = format!("{}_{}", "tok-super-5xx", Uuid::new_v4().simple());
+    let a_srv = admin_tok.clone();
+    let s_srv = super_tok.clone();
+
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let probe_hits_srv = Arc::clone(&probe_hits_srv);
+            let crb_flag = Arc::clone(&crb_flag);
+            let a_tok = a_srv.clone();
+            let s_tok = s_srv.clone();
+            tokio::spawn(async move {
+                let req = read_http_request(&mut sock).await;
+                let first_line = req.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+                let is_super = req.contains(&format!("Bearer {s_tok}"));
+                let is_admin = req.contains(&format!("Bearer {a_tok}"));
+
+                let (status, body) = match (method, path) {
+                    ("POST", "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings")
+                        if is_super && req.contains("kubeadm:cluster-admins") =>
+                    {
+                        crb_flag.store(true, Ordering::SeqCst);
+                        ("201 Created", r#"{"kind":"ClusterRoleBinding"}"#)
+                    }
+                    ("GET", p) if p.starts_with("/api/v1/nodes") && is_admin => {
+                        if crb_flag.load(Ordering::SeqCst) {
+                            ("200 OK", r#"{"items":[]}"#)
+                        } else {
+                            let hit = probe_hits_srv.fetch_add(1, Ordering::SeqCst);
+                            if hit < 2 {
+                                (
+                                    "503 Service Unavailable",
+                                    r#"{"kind":"Status","code":503,"message":"apiserver starting"}"#,
+                                )
+                            } else {
+                                ("403 Forbidden", r#"{"kind":"Status","code":403}"#)
+                            }
+                        }
+                    }
+                    ("GET", "/api/v1/namespaces/kube-system/configmaps/kubeadm-config")
+                        if is_admin =>
+                    {
+                        (
+                            "200 OK",
+                            r#"{"kind":"ConfigMap","metadata":{"name":"kubeadm-config"}}"#,
+                        )
+                    }
+                    ("GET", "/apis/apps/v1/namespaces/kube-system/daemonsets") if is_admin => {
+                        ("200 OK", r#"{"items":[{"metadata":{"name":"cilium"}}]}"#)
+                    }
+                    _ => ("200 OK", r#"{}"#),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    let admin_kc = dir.path().join("admin.conf");
+    let super_kc = dir.path().join("super-admin.conf");
+    write_bearer_kubeconfig(&admin_kc, api_addr.port(), &admin_tok);
+    write_bearer_kubeconfig(&super_kc, api_addr.port(), &super_tok);
+
+    let kubeadm_log = dir.path().join("kubeadm.log");
+    let fake_kubeadm = write_test_script(
+        dir.path(),
+        "fake-kubeadm",
+        &format!("echo \"ARGS=$*\" >> '{}'\nexit 0", kubeadm_log.display()),
+        &format!("echo ARGS=%* >> \"{}\"\r\nexit /b 0", kubeadm_log.display()),
+    );
+    let missing = dir
+        .path()
+        .join("missing-bin")
+        .to_string_lossy()
+        .into_owned();
+    let paths = EtcdRepairPaths {
+        manifests_dir: manifests,
+        etcd_data_dir: etcd_data,
+        quarantine_dir: quarantine,
+        pod_logs_dir: pod_logs,
+        pki_dir,
+        cni_dir,
+        admin_kubeconfig_path: admin_kc,
+        etcd_probe_addr: api_addr,
+        apiserver_probe_addr: api_addr,
+        pause_wait: Duration::ZERO,
+        tier2_pause_wait: Duration::ZERO,
+        tier1_probe_budget: Duration::from_millis(100),
+        tier2_probe_budget: Duration::from_secs(1),
+        probe_interval: Duration::from_millis(20),
+        ctr_bin: missing.clone(),
+        kubeadm_bin: fake_kubeadm.to_string_lossy().into_owned(),
+        systemctl_bin: missing.clone(),
+        cilium_bin: missing.clone(),
+        helm_bin: missing,
+    };
+
+    let mut logs = Vec::new();
+    reconcile_control_plane_after_etcd_recovery(&paths, false, &mut logs).await;
+    assert_eq!(
+        nodes_probe_hits.load(Ordering::SeqCst),
+        3,
+        "must retry transient 503s before concluding RBAC state: {logs:?}"
+    );
+    assert!(
+        crb_created.load(Ordering::SeqCst),
+        "must restore CRB once 503 resolves to 403: {logs:?}"
+    );
+    let ka_log = fs::read_to_string(&kubeadm_log).unwrap();
+    assert!(
+        !ka_log.contains("upload-config all"),
+        "GET kubeadm-config -> 200 OK must NEVER invoke `upload-config all`: {ka_log}"
+    );
+    assert!(
+        !ka_log.contains("upload-config kubeadm"),
+        "GET kubeadm-config -> 200 OK must not overwrite kubeadm-config: {ka_log}"
+    );
+    assert_eq!(
+        ka_log.matches("upload-config kubelet").count(),
+        1,
+        "upload-config kubelet must run exactly once: {ka_log}"
+    );
+    assert!(ka_log.contains("bootstrap-token"));
+    assert!(ka_log.contains("addon all"));
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn unsafe_or_symlinked_admin_kubeconfig_aborts_tier2_without_spawning_kubeadm() {
+    let dir = TempDirGuard::new("w106_symlink_tier2_abort");
+    let manifests = dir.path().join("manifests");
+    let pki_dir = dir.path().join("pki");
+    let cni_dir = dir.path().join("cni");
+    let pod_logs = dir.path().join("pods");
+    let quarantine = dir.path().join("quarantine");
+    let etcd_data = dir.path().join("etcd");
+    for d in [
+        &manifests,
+        &pki_dir,
+        &cni_dir,
+        &pod_logs,
+        &quarantine,
+        &etcd_data,
+    ] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    let admin_kc = dir.path().join("admin.conf");
+    #[cfg(unix)]
+    {
+        let target = dir.path().join("real-target.conf");
+        fs::write(&target, "kind: Config\n").unwrap();
+        std::os::unix::fs::symlink(&target, &admin_kc).unwrap();
+    }
+    #[cfg(not(unix))]
+    {
+        // On non-elevated Windows runners where file symlinks require SeCreateSymbolicLinkPrivilege,
+        // placing a non-regular directory at `admin.conf` exercises the exact fail-closed rejection path.
+        fs::create_dir(&admin_kc).unwrap();
+    }
+
+    let kubeadm_log = dir.path().join("kubeadm-must-not-run.log");
+    let fake_kubeadm = write_test_script(
+        dir.path(),
+        "fake-kubeadm",
+        &format!("echo \"INVOKED:$*\" >> '{}'\nexit 0", kubeadm_log.display()),
+        &format!(
+            "echo INVOKED:%* >> \"{}\"\r\nexit /b 0",
+            kubeadm_log.display()
+        ),
+    );
+    let missing = dir
+        .path()
+        .join("missing-bin")
+        .to_string_lossy()
+        .into_owned();
+    let unused_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
+    let paths = EtcdRepairPaths {
+        manifests_dir: manifests,
+        etcd_data_dir: etcd_data,
+        quarantine_dir: quarantine,
+        pod_logs_dir: pod_logs,
+        pki_dir,
+        cni_dir,
+        admin_kubeconfig_path: admin_kc,
+        etcd_probe_addr: unused_addr,
+        apiserver_probe_addr: unused_addr,
+        pause_wait: Duration::ZERO,
+        tier2_pause_wait: Duration::ZERO,
+        tier1_probe_budget: Duration::from_millis(50),
+        tier2_probe_budget: Duration::from_millis(50),
+        probe_interval: Duration::from_millis(10),
+        ctr_bin: missing.clone(),
+        kubeadm_bin: fake_kubeadm.to_string_lossy().into_owned(),
+        systemctl_bin: missing.clone(),
+        cilium_bin: missing.clone(),
+        helm_bin: missing,
+    };
+
+    let mut logs = Vec::new();
+    reconcile_control_plane_after_etcd_recovery(&paths, true, &mut logs).await;
+    assert!(
+        !kubeadm_log.exists(),
+        "kubeadm MUST NOT be spawned when admin.conf is a symlink/non-regular path with is_tier2=true; logs: {logs:?}"
+    );
+    assert!(
+        logs.iter().any(|l| l.contains("security warning")),
+        "expected security warning log for unsafe kubeconfig: {logs:?}"
+    );
 }
 
 #[cfg(not(all(target_os = "windows", target_env = "gnu")))]
@@ -670,9 +1036,7 @@ async fn break_glass_super_admin_mtls_loopback_restores_crb_over_real_rustls() {
                             .to_string()
                             .contains("kubernetes-super-admin")
                     });
-                let mut buf = vec![0u8; 8192];
-                let n = tls.read(&mut buf).await.unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]);
+                let req = read_http_request(&mut tls).await;
                 let first = req.lines().next().unwrap_or("");
                 let mut parts = first.split_whitespace();
                 let method = parts.next().unwrap_or("");
@@ -766,8 +1130,23 @@ async fn break_glass_super_admin_mtls_loopback_restores_crb_over_real_rustls() {
     assert!(crb_created.load(Ordering::SeqCst));
     assert!(logs.iter().any(|l| l.contains("-> HTTP 200")));
     let ka_log = fs::read_to_string(&kubeadm_log).unwrap();
-    assert!(ka_log.contains("HOME=/tmp"));
+    let logged_home =
+        extract_logged_field(&ka_log, "HOME=").expect("kubeadm log must include ephemeral HOME=");
+    assert!(
+        logged_home.contains("k8sagents-reconcile-home-"),
+        "kubeadm must use ephemeral sandbox HOME: {ka_log}"
+    );
+    assert!(!Path::new(logged_home).exists());
     assert!(ka_log.contains(&format!("KC={}", admin_kc.display())));
+    assert!(
+        !ka_log.contains("upload-config all"),
+        "GET kubeadm-config -> 200 OK must NEVER invoke upload-config all: {ka_log}"
+    );
+    assert_eq!(
+        ka_log.matches("upload-config kubelet").count(),
+        1,
+        "upload-config kubelet must run once: {ka_log}"
+    );
 
     fs::remove_file(&super_kc).unwrap();
     #[cfg(unix)]

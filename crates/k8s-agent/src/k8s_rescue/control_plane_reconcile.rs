@@ -20,6 +20,7 @@ use zeroize::Zeroizing;
 pub use crate::config::zero_ssh::K8S_RECONCILE_HTTP_TIMEOUT;
 use crate::config::zero_ssh::{
     CILIUM_HELM_REPO_URL, ETCD_REPAIR_CTR_TIMEOUT, ETCD_REPAIR_KUBEADM_TIMEOUT,
+    K8S_RECONCILE_RBAC_PROBE_RETRY_DELAY,
 };
 use crate::k8s_kubeconfig::HostLocalKubeconfigCreds;
 #[cfg(not(any(test, feature = "test-support")))]
@@ -35,16 +36,24 @@ use super::{CommandExecError, run_bounded_command, run_bounded_command_with_env}
 
 /// Sibling break-glass kubeconfig filename created by `kubeadm` (`v1.29+`) in `/etc/kubernetes/`.
 pub const SUPER_ADMIN_KUBECONFIG_FILENAME: &str = "super-admin.conf";
-/// Writable sandbox `HOME` directory injected into child CLIs under `ProtectHome=yes`.
+/// Parent base directory under which per-run `0700` ephemeral sandbox `HOME` directories are created on Unix.
 pub const CHILD_SANDBOX_HOME: &str = "/tmp";
 
 const MAX_RECONCILE_HTTP_BODY_BYTES: usize = 512 * 1024;
 const MAX_STATIC_MANIFEST_BYTES: u64 = 256 * 1024;
+const RBAC_PROBE_MAX_ATTEMPTS: usize = 4;
 const KNOWN_CNI_DAEMONSETS: [&str; 4] = ["cilium", "kube-flannel-ds", "calico-node", "kindnet"];
 const CLUSTER_ROLE_BINDINGS_PATH: &str = "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings";
 const CLUSTER_ADMINS_CRB_NAME: &str = "kubeadm:cluster-admins";
 const KUBEADM_CONFIGMAP_PATH: &str = "/api/v1/namespaces/kube-system/configmaps/kubeadm-config";
 const KUBE_SYSTEM_DAEMONSETS_PATH: &str = "/apis/apps/v1/namespaces/kube-system/daemonsets";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KubeadmConfigMapState {
+    Exists,
+    Missing,
+    Unknown,
+}
 
 struct ReconcileK8sHttp {
     client: Client,
@@ -67,8 +76,9 @@ impl ReconcileK8sHttp {
 
         if let Some(ref tok) = self.bearer_token {
             let mut bearer = Zeroizing::new(format!("Bearer {}", tok.trim()));
-            let hdr = HeaderValue::from_str(&bearer)
+            let mut hdr = HeaderValue::from_str(&bearer)
                 .map_err(|_| "kubeconfig bearer token contains invalid header bytes".to_owned())?;
+            hdr.set_sensitive(true);
             bearer.clear();
             req = req.header(AUTHORIZATION, hdr);
         }
@@ -160,6 +170,102 @@ fn ephemeral_config_base_dir() -> PathBuf {
     std::env::temp_dir()
 }
 
+/// RAII guard for an ephemeral private `0700` per-run sandbox directory injected as
+/// `HOME`, `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`, and `XDG_DATA_HOME` for child CLIs.
+struct EphemeralSandboxHomeDir {
+    root: PathBuf,
+    root_str: String,
+    xdg_cache_str: String,
+    xdg_config_str: String,
+    xdg_data_str: String,
+}
+
+#[cfg(unix)]
+fn create_private_dir_0700(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let mut builder = fs::DirBuilder::new();
+    builder.mode(0o700);
+    builder.create(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+}
+
+#[cfg(not(unix))]
+fn create_private_dir_0700(path: &Path) -> io::Result<()> {
+    fs::DirBuilder::new().create(path)
+}
+
+impl EphemeralSandboxHomeDir {
+    fn create_0700() -> io::Result<Self> {
+        let base_dir = ephemeral_config_base_dir();
+        let root = base_dir.join(format!(
+            "k8sagents-reconcile-home-{}",
+            Uuid::new_v4().simple()
+        ));
+        create_private_dir_0700(&root)?;
+        let cache_dir = root.join("cache");
+        let config_dir = root.join("config");
+        let data_dir = root.join("data");
+        let guard = Self {
+            root_str: root.to_string_lossy().into_owned(),
+            xdg_cache_str: cache_dir.to_string_lossy().into_owned(),
+            xdg_config_str: config_dir.to_string_lossy().into_owned(),
+            xdg_data_str: data_dir.to_string_lossy().into_owned(),
+            root,
+        };
+        for sub in [&cache_dir, &config_dir, &data_dir] {
+            create_private_dir_0700(sub)?;
+        }
+        Ok(guard)
+    }
+
+    #[cfg(test)]
+    fn path(&self) -> &Path {
+        &self.root
+    }
+
+    fn child_envs<'a>(&'a self, admin_kubeconfig: &'a str) -> [(&'a str, &'a str); 5] {
+        [
+            ("HOME", self.root_str.as_str()),
+            ("XDG_CACHE_HOME", self.xdg_cache_str.as_str()),
+            ("XDG_CONFIG_HOME", self.xdg_config_str.as_str()),
+            ("XDG_DATA_HOME", self.xdg_data_str.as_str()),
+            ("KUBECONFIG", admin_kubeconfig),
+        ]
+    }
+}
+
+impl Drop for EphemeralSandboxHomeDir {
+    fn drop(&mut self) {
+        if let Err(err) = fs::remove_dir_all(&self.root)
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            tracing::warn!(
+                path = %self.root.display(),
+                error = %err,
+                "failed removing ephemeral reconcile sandbox home directory"
+            );
+        }
+    }
+}
+
+async fn create_sandbox_home(log_lines: &mut Vec<String>) -> Option<EphemeralSandboxHomeDir> {
+    match tokio::task::spawn_blocking(EphemeralSandboxHomeDir::create_0700).await {
+        Ok(Ok(guard)) => Some(guard),
+        Ok(Err(err)) => {
+            log_lines.push(format!(
+                "[reconcile] warning: creating private 0700 sandbox HOME dir failed: {err}; skipped child CLI execution"
+            ));
+            None
+        }
+        Err(err) => {
+            log_lines.push(format!(
+                "[reconcile] warning: sandbox HOME creation task join failed: {err}; skipped child CLI execution"
+            ));
+            None
+        }
+    }
+}
+
 /// Reconciles Kubernetes control-plane RBAC (`kubeadm:cluster-admins`), `kubeadm` ConfigMaps/addons,
 /// CNI DaemonSets (`cilium` / `helm`), and `kubelet` readiness after Tier-1 or Tier-2 etcd recovery.
 pub async fn reconcile_control_plane_after_etcd_recovery(
@@ -168,6 +274,13 @@ pub async fn reconcile_control_plane_after_etcd_recovery(
     log_lines: &mut Vec<String>,
 ) {
     let super_admin_path = resolve_sibling_super_admin_path(&paths.admin_kubeconfig_path);
+    if is_unsafe_kubeconfig_path(&paths.admin_kubeconfig_path) {
+        log_lines.push(
+            "[reconcile] security warning: symlinked or non-regular kubeconfig rejected; skipped control-plane RBAC/addon reconciliation"
+                .to_owned(),
+        );
+        return;
+    }
     let admin_exists = is_regular_non_symlink(&paths.admin_kubeconfig_path);
     let super_exists = super_admin_path
         .as_deref()
@@ -175,34 +288,35 @@ pub async fn reconcile_control_plane_after_etcd_recovery(
 
     if !admin_exists && !super_exists {
         if is_symlink_path(&paths.admin_kubeconfig_path)
-            || super_admin_path.as_deref().is_some_and(is_symlink_path)
+            || super_admin_path
+                .as_deref()
+                .is_some_and(is_unsafe_kubeconfig_path)
         {
             log_lines.push(
-                "[reconcile] security warning: symlinked kubeconfig rejected; skipped control-plane RBAC/addon reconciliation"
+                "[reconcile] security warning: symlinked or non-regular kubeconfig rejected; skipped control-plane RBAC/addon reconciliation"
                     .to_owned(),
             );
-        } else {
-            log_lines.push(
-                "[reconcile] no host kubeconfig present; skipped control-plane RBAC/addon reconciliation"
-                    .to_owned(),
-            );
+            return;
         }
+        log_lines.push(
+            "[reconcile] no host kubeconfig present; skipped control-plane RBAC/addon reconciliation"
+                .to_owned(),
+        );
         if is_tier2 {
-            let admin_kc_str = paths.admin_kubeconfig_path.to_string_lossy().into_owned();
-            let envs = [
-                ("HOME", CHILD_SANDBOX_HOME),
-                ("KUBECONFIG", admin_kc_str.as_str()),
-            ];
-            run_kubeadm_phases(
-                paths,
-                &envs,
-                &[
-                    &["init", "phase", "upload-config", "all"],
-                    &["init", "phase", "addon", "all"],
-                ],
-                log_lines,
-            )
-            .await;
+            if let Some(sandbox_home) = create_sandbox_home(log_lines).await {
+                let admin_kc_str = paths.admin_kubeconfig_path.to_string_lossy().into_owned();
+                let envs = sandbox_home.child_envs(&admin_kc_str);
+                run_kubeadm_phases(
+                    paths,
+                    &envs,
+                    &[
+                        &["init", "phase", "upload-config", "all"],
+                        &["init", "phase", "addon", "all"],
+                    ],
+                    log_lines,
+                )
+                .await;
+            }
             let _cni_files = read_cni_configs_logged(paths, log_lines).await;
             restart_kubelet_best_effort(paths, log_lines).await;
         }
@@ -234,14 +348,12 @@ pub async fn reconcile_control_plane_after_etcd_recovery(
     )
     .await;
 
-    let admin_kc_str = paths.admin_kubeconfig_path.to_string_lossy().into_owned();
-    let envs = [
-        ("HOME", CHILD_SANDBOX_HOME),
-        ("KUBECONFIG", admin_kc_str.as_str()),
-    ];
-
-    reconcile_kubeadm_config_and_addons(paths, &admin_http, &envs, log_lines).await;
-    reconcile_cni_daemonset(paths, &admin_http, &envs, log_lines).await;
+    if let Some(sandbox_home) = create_sandbox_home(log_lines).await {
+        let admin_kc_str = paths.admin_kubeconfig_path.to_string_lossy().into_owned();
+        let envs = sandbox_home.child_envs(&admin_kc_str);
+        reconcile_kubeadm_config_and_addons(paths, &admin_http, &envs, log_lines).await;
+        reconcile_cni_daemonset(paths, &admin_http, &envs, log_lines).await;
+    }
 
     restart_kubelet_best_effort(paths, log_lines).await;
     log_live_node_readiness(&admin_http, log_lines).await;
@@ -291,9 +403,24 @@ async fn reconcile_cluster_admins_rbac(
     pki_dir: &Path,
     log_lines: &mut Vec<String>,
 ) {
-    let nodes_probe = admin_http
-        .request_json(Method::GET, "/api/v1/nodes?limit=1", None)
-        .await;
+    let mut nodes_probe = Err("not attempted".to_owned());
+    for attempt in 1..=RBAC_PROBE_MAX_ATTEMPTS {
+        nodes_probe = admin_http
+            .request_json(Method::GET, "/api/v1/nodes?limit=1", None)
+            .await;
+        let transient = match &nodes_probe {
+            Ok((st, _)) => st.is_server_error(),
+            Err(_) => true,
+        };
+        if !transient || attempt == RBAC_PROBE_MAX_ATTEMPTS {
+            break;
+        }
+        log_lines.push(format!(
+            "[reconcile] admin.conf /api/v1/nodes?limit=1 transient failure (attempt {attempt}/{RBAC_PROBE_MAX_ATTEMPTS}); retrying in {}s",
+            K8S_RECONCILE_RBAC_PROBE_RETRY_DELAY.as_secs()
+        ));
+        tokio::time::sleep(K8S_RECONCILE_RBAC_PROBE_RETRY_DELAY).await;
+    }
     let needs_crb = match nodes_probe {
         Ok((StatusCode::FORBIDDEN, _)) => {
             log_lines.push(
@@ -464,28 +591,35 @@ async fn reconcile_kubeadm_config_and_addons(
         _ => None,
     };
 
-    let kubeadm_cm_missing = match admin_http
+    let cm_state = match admin_http
         .request_json(Method::GET, KUBEADM_CONFIGMAP_PATH, None)
         .await
     {
-        Ok((StatusCode::NOT_FOUND, _)) => true,
+        Ok((st, _)) if st.is_success() => {
+            log_lines.push(format!(
+                "[reconcile] kubeadm-config ConfigMap already present (HTTP {}); preserving existing cluster configuration",
+                st.as_u16()
+            ));
+            KubeadmConfigMapState::Exists
+        }
+        Ok((StatusCode::NOT_FOUND, _)) => KubeadmConfigMapState::Missing,
         Ok((st, _)) => {
             log_lines.push(format!(
                 "[reconcile] kubeadm-config ConfigMap check returned HTTP {}",
                 st.as_u16()
             ));
-            false
+            KubeadmConfigMapState::Unknown
         }
         Err(err) => {
             log_lines.push(format!(
                 "[reconcile] kubeadm-config ConfigMap check warning: {err}"
             ));
-            false
+            KubeadmConfigMapState::Unknown
         }
     };
 
     let mut custom_upload_ok = false;
-    if kubeadm_cm_missing && (pod_cidr.is_some() || svc_cidr.is_some()) {
+    if cm_state == KubeadmConfigMapState::Missing && (pod_cidr.is_some() || svc_cidr.is_some()) {
         let yaml = render_kubeadm_cluster_config_yaml(
             git_version.as_deref(),
             pod_cidr.as_deref(),
@@ -543,9 +677,13 @@ async fn reconcile_kubeadm_config_and_addons(
         }
     }
 
-    let mut phases: Vec<&[&str]> = vec![&["init", "phase", "upload-config", "kubelet"]];
-    if !custom_upload_ok {
+    let mut phases: Vec<&[&str]> = Vec::with_capacity(3);
+    if cm_state == KubeadmConfigMapState::Missing && !custom_upload_ok {
+        // `upload-config all` covers both kubeadm and kubelet ConfigMaps; do not invoke `upload-config kubelet` twice.
         phases.push(&["init", "phase", "upload-config", "all"]);
+    } else {
+        // Never overwrite an existing `kubeadm-config` (or freshly uploaded custom config) with default `upload-config all`.
+        phases.push(&["init", "phase", "upload-config", "kubelet"]);
     }
     phases.push(&["init", "phase", "bootstrap-token"]);
     phases.push(&["init", "phase", "addon", "all"]);
@@ -816,6 +954,10 @@ fn is_symlink_path(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
 }
 
+fn is_unsafe_kubeconfig_path(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink() || !meta.is_file())
+}
+
 async fn load_kubeconfig_http_client(
     kubeconfig_path: &Path,
     pki_dir: &Path,
@@ -1034,13 +1176,19 @@ fn extract_cached_cilium_version(images_stdout: &str) -> Option<String> {
 }
 
 fn is_safe_semver_tag(ver: &str) -> bool {
-    !ver.is_empty()
-        && ver.len() <= 48
-        && ver.as_bytes().first().is_some_and(u8::is_ascii_digit)
-        && ver.bytes().filter(|&b| b == b'.').count() >= 2
-        && ver
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    let mut parts = ver.split('.');
+    let mut count = 0usize;
+    for part in &mut parts {
+        count += 1;
+        if count > 3
+            || part.is_empty()
+            || part.len() > 8
+            || !part.bytes().all(|b| b.is_ascii_digit())
+        {
+            return false;
+        }
+    }
+    count == 3
 }
 
 fn summarize_nodes_readiness(val: &Value) -> Vec<String> {

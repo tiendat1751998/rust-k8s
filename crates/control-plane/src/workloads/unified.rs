@@ -103,6 +103,8 @@ pub(crate) async fn audit_if_pg(
     Ok(())
 }
 
+const MAX_WORKLOAD_WARNING_CHARS: usize = 256;
+
 fn is_degradable_runtime_err(err: &AppError) -> bool {
     matches!(
         err.code(),
@@ -111,6 +113,15 @@ fn is_degradable_runtime_err(err: &AppError) -> bool {
             | ErrorCode::NotFound
             | ErrorCode::InternalError
     )
+}
+
+fn format_degraded_runtime_warning(runtime: &str, err: &AppError) -> (String, String) {
+    let redacted = InStreamRedactor::redact_str(err.message());
+    let clamped: String = format!("{runtime}: {redacted}")
+        .chars()
+        .take(MAX_WORKLOAD_WARNING_CHARS)
+        .collect();
+    (redacted, clamped)
 }
 
 fn is_implicit_all_runtime_query(runtime: Option<&str>) -> bool {
@@ -159,7 +170,7 @@ pub async fn list_unified_workloads(
             {
                 Ok(client) => client,
                 Err(err) if is_implicit_all_runtimes && is_degradable_runtime_err(&err) => {
-                    let redacted = InStreamRedactor::redact_str(err.message());
+                    let (redacted, warning) = format_degraded_runtime_warning("kubernetes", &err);
                     tracing::warn!(
                         workspace_id = %ws.workspace_id,
                         cluster_id = ?resolved_cluster_id,
@@ -167,7 +178,7 @@ pub async fn list_unified_workloads(
                         error = %redacted,
                         "degrading kubernetes client resolution failure in unified workloads view"
                     );
-                    warnings.push(format!("kubernetes: {redacted}"));
+                    warnings.push(warning);
                     None
                 }
                 Err(err) => return Err(err),
@@ -271,7 +282,7 @@ async fn list_unified_workloads_with_client(
                 items.append(&mut k8s_items);
             }
             Err(err) if is_implicit_all_runtimes && is_degradable_runtime_err(&err) => {
-                let redacted = InStreamRedactor::redact_str(err.message());
+                let (redacted, warning) = format_degraded_runtime_warning("kubernetes", &err);
                 tracing::warn!(
                     workspace_id = %ws.workspace_id,
                     cluster_id = ?resolved_cluster_id,
@@ -279,7 +290,7 @@ async fn list_unified_workloads_with_client(
                     error = %redacted,
                     "degrading kubernetes workload listing failure in unified workloads view"
                 );
-                warnings.push(format!("kubernetes: {redacted}"));
+                warnings.push(warning);
             }
             Err(err) => return Err(err),
         }
@@ -340,7 +351,7 @@ async fn list_unified_workloads_with_client(
                 }
             }
             Err(err) if is_implicit_all_runtimes && is_degradable_runtime_err(&err) => {
-                let redacted = InStreamRedactor::redact_str(err.message());
+                let (redacted, warning) = format_degraded_runtime_warning("docker", &err);
                 tracing::warn!(
                     workspace_id = %ws.workspace_id,
                     node_id = ?query.node_id,
@@ -348,7 +359,7 @@ async fn list_unified_workloads_with_client(
                     error = %redacted,
                     "degrading docker container listing failure in unified workloads view"
                 );
-                warnings.push(format!("docker: {redacted}"));
+                warnings.push(warning);
             }
             Err(err) => return Err(err),
         }
@@ -391,7 +402,7 @@ async fn list_unified_workloads_with_client(
                 }
             }
             Err(err) if is_implicit_all_runtimes && is_degradable_runtime_err(&err) => {
-                let redacted = InStreamRedactor::redact_str(err.message());
+                let (redacted, warning) = format_degraded_runtime_warning("swarm", &err);
                 tracing::warn!(
                     workspace_id = %ws.workspace_id,
                     node_id = ?query.node_id,
@@ -399,7 +410,7 @@ async fn list_unified_workloads_with_client(
                     error = %redacted,
                     "degrading swarm service listing failure in unified workloads view"
                 );
-                warnings.push(format!("swarm: {redacted}"));
+                warnings.push(warning);
             }
             Err(err) => return Err(err),
         }
@@ -1467,5 +1478,24 @@ pub async fn exec_unified_ws(
             ErrorCode::InvalidInput,
             format!("exec is not supported for runtime '{other}'"),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn degraded_runtime_warning_redacts_and_clamps_to_256_chars() {
+        let long_msg = format!(
+            "upstream failure Bearer {} {}",
+            concat!("tok_", "secret_value_1234567890"),
+            "x".repeat(400)
+        );
+        let err = AppError::new(ErrorCode::AgentUnreachable, long_msg);
+        let (_redacted, warning) = format_degraded_runtime_warning("kubernetes", &err);
+        assert!(warning.starts_with("kubernetes: "));
+        assert!(warning.chars().count() <= MAX_WORKLOAD_WARNING_CHARS);
+        assert!(!warning.contains("secret_value_1234567890"));
     }
 }

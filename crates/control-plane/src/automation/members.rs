@@ -124,6 +124,12 @@ pub async fn add_member(
 
     let validated_local_input = if let Some(ref pw) = req.password {
         policy.require_workspace_admin()?;
+        if !auth.is_superadmin {
+            return Err(AppError::new(
+                ErrorCode::Forbidden,
+                "creating local user accounts requires platform superadmin privilege; use workspace invitations",
+            ));
+        }
         if req.user_id.is_some() {
             return Err(AppError::new(
                 ErrorCode::InvalidInput,

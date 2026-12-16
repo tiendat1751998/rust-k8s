@@ -22,6 +22,7 @@ import {
   type NodeCapabilityLeaseDto,
 } from '@/api/hosts';
 import { CAPABILITY } from '@/api/iam';
+import { bumpAgentLeaseRevision, getAgentLeaseRevision } from '@/composables/useAgentLeaseSync';
 import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
 import { isAbortError } from '@/utils/format';
@@ -91,6 +92,7 @@ let fetchCtrl: AbortController | null = null;
 let fetchEpoch = 0;
 let tickHandle: ReturnType<typeof setInterval> | null = null;
 let awaitingStepUp = false;
+let lastSeenRevision = getAgentLeaseRevision(props.nodeId);
 
 const canReadLeases = computed(
   () =>
@@ -244,6 +246,8 @@ async function refreshLeases(): Promise<void> {
 
 async function handleGrantSubmit(): Promise<void> {
   if (!canSubmitGrant.value) return;
+  const targetNodeId = props.nodeId;
+  const wsAtStart = auth.workspaceId;
   submitting.value = true;
   errorMsg.value = null;
   try {
@@ -251,18 +255,18 @@ async function handleGrantSubmit(): Promise<void> {
     let stepUpToken: string | null = null;
     try {
       stepUpToken = await app.requestStepUp({
-        actionSummary: `Grant ${draftMode.value === NODE_LEASE_MODE.JIT ? 'JIT' : 'Workspace-Managed'} Capability Lease (${props.hostname || props.nodeId.slice(0, 8)})`,
-        resourceId: props.nodeId,
+        actionSummary: `Grant ${draftMode.value === NODE_LEASE_MODE.JIT ? 'JIT' : 'Workspace-Managed'} Capability Lease (${props.hostname || targetNodeId.slice(0, 8)})`,
+        resourceId: targetNodeId,
         action: ACTION_HOST_CAPABILITY_LEASE_GRANT,
-        targetId: props.nodeId,
+        targetId: targetNodeId,
       });
     } finally {
       awaitingStepUp = false;
     }
-    if (!stepUpToken) return;
+    if (!stepUpToken || props.nodeId !== targetNodeId || auth.workspaceId !== wsAtStart) return;
 
     const res = await grantHostCapabilityLease(
-      props.nodeId,
+      targetNodeId,
       {
         capabilities: draftCapabilities.value,
         lease_mode: draftMode.value,
@@ -274,12 +278,19 @@ async function handleGrantSubmit(): Promise<void> {
         approvalRequestId: approvalId.value.trim() || undefined,
       },
     );
-    activeLease.value = res.data;
-    emit('updated', res.data);
-    closeGrantTray();
+    if (props.nodeId === targetNodeId && auth.workspaceId === wsAtStart) {
+      lastSeenRevision = bumpAgentLeaseRevision(targetNodeId);
+      activeLease.value = res.data;
+      emit('updated', res.data);
+      closeGrantTray();
+    } else {
+      bumpAgentLeaseRevision(targetNodeId);
+    }
   } catch (err) {
-    errorMsg.value =
-      err instanceof Error ? err.message : 'Failed to issue signed capability lease.';
+    if (props.nodeId === targetNodeId && auth.workspaceId === wsAtStart) {
+      errorMsg.value =
+        err instanceof Error ? err.message : 'Failed to issue signed capability lease.';
+    }
   } finally {
     submitting.value = false;
   }
@@ -287,6 +298,8 @@ async function handleGrantSubmit(): Promise<void> {
 
 async function handleRevoke(): Promise<void> {
   if (!activeLease.value || !canMutateLeases.value || revoking.value) return;
+  const targetNodeId = props.nodeId;
+  const wsAtStart = auth.workspaceId;
   const leaseToRevoke = activeLease.value;
   revoking.value = true;
   errorMsg.value = null;
@@ -295,7 +308,7 @@ async function handleRevoke(): Promise<void> {
     let stepUpToken: string | null = null;
     try {
       stepUpToken = await app.requestStepUp({
-        actionSummary: `Revoke Capability Lease #${leaseToRevoke.lease_seq} (${props.hostname || props.nodeId.slice(0, 8)})`,
+        actionSummary: `Revoke Capability Lease #${leaseToRevoke.lease_seq} (${props.hostname || targetNodeId.slice(0, 8)})`,
         resourceId: leaseToRevoke.id,
         action: ACTION_HOST_CAPABILITY_LEASE_REVOKE,
         targetId: leaseToRevoke.id,
@@ -303,14 +316,21 @@ async function handleRevoke(): Promise<void> {
     } finally {
       awaitingStepUp = false;
     }
-    if (!stepUpToken) return;
+    if (!stepUpToken || props.nodeId !== targetNodeId || auth.workspaceId !== wsAtStart) return;
 
-    await revokeHostCapabilityLease(props.nodeId, leaseToRevoke.id, { stepUpToken });
-    activeLease.value = null;
-    emit('updated', null);
+    await revokeHostCapabilityLease(targetNodeId, leaseToRevoke.id, { stepUpToken });
+    if (props.nodeId === targetNodeId && auth.workspaceId === wsAtStart) {
+      lastSeenRevision = bumpAgentLeaseRevision(targetNodeId);
+      activeLease.value = null;
+      emit('updated', null);
+    } else {
+      bumpAgentLeaseRevision(targetNodeId);
+    }
   } catch (err) {
-    errorMsg.value =
-      err instanceof Error ? err.message : 'Failed to revoke signed capability lease.';
+    if (props.nodeId === targetNodeId && auth.workspaceId === wsAtStart) {
+      errorMsg.value =
+        err instanceof Error ? err.message : 'Failed to revoke signed capability lease.';
+    }
   } finally {
     revoking.value = false;
   }
@@ -331,9 +351,21 @@ watch(
       app.cancelStepUp();
     }
     closeGrantTray();
+    lastSeenRevision = getAgentLeaseRevision(props.nodeId);
     void refreshLeases();
   },
   { immediate: true },
+);
+
+watch(
+  () => getAgentLeaseRevision(props.nodeId),
+  (nextRev) => {
+    if (nextRev === lastSeenRevision) return;
+    lastSeenRevision = nextRev;
+    if (canReadLeases.value && props.nodeId.trim()) {
+      void refreshLeases();
+    }
+  },
 );
 
 onMounted(() => {

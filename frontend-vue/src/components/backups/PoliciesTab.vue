@@ -100,7 +100,7 @@ function driverMetaTags(pol: BackupPolicyDto): string {
         <EmptyState
           icon="shield"
           title="No backup policies configured"
-          description="Create encrypted policies using env:* secret refs."
+          description="Create encrypted backup policies using Zero-SSH Vault secrets (vault:*) and X25519 recipient keys."
         >
           <template v-if="isAdmin" #actions>
             <button type="button" class="btn btn-secondary btn-sm" @click="emit('create')">

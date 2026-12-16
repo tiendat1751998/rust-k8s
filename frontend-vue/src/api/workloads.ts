@@ -206,6 +206,7 @@ export interface WorkloadSummary {
 export interface WorkloadsListResponse {
   k8s_configured: boolean;
   items: WorkloadSummary[];
+  warnings?: string[];
 }
 
 export interface WorkloadDetail {

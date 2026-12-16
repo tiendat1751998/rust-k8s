@@ -156,6 +156,7 @@ const loading = ref(true);
 const stacksLoading = ref(false);
 const registriesLoading = ref(false);
 const errorMessage = ref<string | null>(null);
+const runtimeWarnings = ref<string[]>([]);
 const stacksError = ref<string | null>(null);
 const registriesError = ref<string | null>(null);
 const actionNotice = ref<string | null>(null);
@@ -456,12 +457,8 @@ async function loadAllWorkloads(): Promise<void> {
   const epoch = ++loadEpoch;
   const wsAtStart = auth.workspaceId;
 
-  loading.value = true;
-  stacksLoading.value = true;
-  registriesLoading.value = true;
-  errorMessage.value = null;
-  stacksError.value = null;
-  registriesError.value = null;
+  loading.value = true; stacksLoading.value = true; registriesLoading.value = true;
+  errorMessage.value = null; runtimeWarnings.value = []; stacksError.value = null; registriesError.value = null;
 
   try {
     const [wlRes, hostRes, clsRes, agentsRes, stacksRes, regsRes, settingsRes] = await Promise.all([
@@ -469,7 +466,7 @@ async function loadAllWorkloads(): Promise<void> {
         ? listWorkloads({ cluster_id: app.selectedClusterId, limit: 100 }, reqController.signal).catch(
             (err) => ({ err }),
           )
-        : Promise.resolve({ data: { k8s_configured: false, items: [] } }),
+        : Promise.resolve({ data: { k8s_configured: false, items: [], warnings: [] } }),
       canReadHosts.value
         ? listHosts({ limit: 100 }, reqController.signal).catch(() => null)
         : Promise.resolve(null),
@@ -497,6 +494,7 @@ async function loadAllWorkloads(): Promise<void> {
     } else {
       k8sConfigured.value = Boolean(wlRes.data?.k8s_configured);
       items.value = Array.isArray(wlRes.data?.items) ? wlRes.data.items : [];
+      runtimeWarnings.value = Array.isArray(wlRes.data?.warnings) ? wlRes.data.warnings.filter((w): w is string => typeof w === 'string' && w.trim().length > 0) : [];
       app.availableNamespaces = availableNamespaces.value;
     }
 
@@ -773,7 +771,7 @@ watch(
     k8sConfigured.value = false;
     items.value = []; hosts.value = []; clusters.value = []; connectedAgents.value = [];
     stacks.value = []; registries.value = []; workspaceSettings.value = null;
-    actionNotice.value = null; errorMessage.value = null; stacksError.value = null; registriesError.value = null;
+    actionNotice.value = null; errorMessage.value = null; runtimeWarnings.value = []; stacksError.value = null; registriesError.value = null;
     scaleTarget.value = null; applyOpen.value = false; inspectTarget.value = null;
     inspectContainer.value = undefined; inspectInitialTab.value = DRAWER_TAB.OVERVIEW;
     userSelectedTab.value = false; logsTarget.value = null; logsLive.value = false;
@@ -892,6 +890,14 @@ onUnmounted(() => {
     <div v-if="errorMessage" class="alert-banner" role="alert">
       <BaseIcon name="alert-circle" :size="16" /><span class="err-copy">{{ errorMessage }}</span>
       <button type="button" class="btn btn-secondary btn-xs" @click="loadAllWorkloads">Retry</button>
+    </div>
+
+    <div v-if="runtimeWarnings.length > 0" class="warn-banner" role="status" data-testid="workloads-runtime-warnings">
+      <BaseIcon name="alert-triangle" :size="15" class="warn-icon" />
+      <div class="warn-list">
+        <span v-for="(warn, idx) in runtimeWarnings" :key="idx">{{ warn }}</span>
+      </div>
+      <button type="button" class="btn btn-ghost btn-xs" @click="runtimeWarnings = []">Dismiss</button>
     </div>
 
     <!-- Contextual sub-pills for active runtime group -->
@@ -1171,15 +1177,16 @@ onUnmounted(() => {
 <style scoped>
 .workbench-nav-row { min-width: 0; max-width: 100%; }
 .workloads-subbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding-bottom: 4px; min-width: 0; }
-.subbar-tabs, .subbar-k8s-links { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+.subbar-tabs { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
 .subbar-tab { display: inline-flex; align-items: center; height: 32px; gap: 8px; padding: 0 12px; border-radius: var(--rounded-md); border: 1px solid transparent; background: transparent; color: var(--text-secondary); font-size: var(--text-body-sm); font-weight: 500; cursor: pointer; transition: color 0.14s ease, background-color 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease; }
 .subbar-tab:hover { color: var(--text-primary); background-color: var(--bg-tonal-subtle); }
 .subbar-tab[aria-selected='true'], .subbar-tab.is-active { color: var(--text-primary); background-color: var(--surface-2); border-color: var(--color-border-subtle); box-shadow: var(--shadow-card-specular); font-weight: 600; }
-.subbar-sep { width: 1px; height: 18px; background-color: var(--color-border-subtle); }
 .notice-banner { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px; border-radius: var(--rounded-md); background-color: var(--color-status-online-bg); border: 1px solid var(--color-border-subtle); font-size: var(--text-caption); }
+.warn-banner { display: flex; align-items: flex-start; gap: 8px; padding: 8px 12px; border-radius: var(--rounded-md); background-color: var(--color-status-warning-bg); border: 1px solid var(--color-status-warning-border); color: var(--color-status-warning); font-size: var(--text-caption); }
+.warn-icon { flex-shrink: 0; margin-top: 2px; }
+.warn-list { flex: 1; display: flex; flex-direction: column; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
 .err-copy { flex: 1; }
 @media (max-width: 767.98px) {
-  .subbar-sep { display: none; }
   .subbar-tab { height: 44px; min-height: 44px; }
 }
 </style>

@@ -14,6 +14,7 @@ import {
   removeWorkspaceMember,
   revokeApiKey,
   updateWorkspaceMemberRole,
+  type AddWorkspaceMemberRequest,
   type ApiKeySummaryDto,
   type CreatedApiKeyDto,
   type WorkspaceMemberDto,
@@ -66,18 +67,31 @@ const emit = defineEmits<{
   reload: [];
 }>();
 
+const MEMBER_FORM_MODE = {
+  ADD: 'add',
+  INVITE: 'invite',
+} as const;
+type MemberFormMode = (typeof MEMBER_FORM_MODE)[keyof typeof MEMBER_FORM_MODE];
+
+const MIN_LOCAL_PASSWORD_LEN = 12;
+
 const app = useAppStore();
 const auth = useAuthStore();
 const inviteEmailId = `rbac-email-${useId()}`;
+const inviteDisplayNameId = `rbac-display-name-${useId()}`;
+const invitePasswordId = `rbac-password-${useId()}`;
+const invitePasswordErrorId = `rbac-password-err-${useId()}`;
 const inviteRoleId = `rbac-role-${useId()}`;
 const keyLabelId = `ak-label-${useId()}`;
 
 const search = ref('');
 const roleFilter = ref<'all' | WorkspaceRole>('all');
 const inviteOpen = ref(false);
-const inviteMode = ref<'add' | 'invite'>('add');
+const inviteMode = ref<MemberFormMode>(MEMBER_FORM_MODE.ADD);
 const inviteEmail = ref('');
-const inviteRole = ref<WorkspaceRole>('operator');
+const inviteDisplayName = ref('');
+const invitePassword = ref('');
+const inviteRole = ref<WorkspaceRole>(WORKSPACE_ROLE.OPERATOR);
 const issuedInviteToken = ref<string | null>(null);
 const keyFormOpen = ref(false);
 const keyLabel = ref('');
@@ -196,7 +210,28 @@ const filteredMembers = computed(() => {
   });
 });
 
-function openMemberForm(mode: 'add' | 'invite'): void {
+const showLocalProvisionFields = computed(
+  () =>
+    inviteMode.value === MEMBER_FORM_MODE.ADD &&
+    auth.isAdmin &&
+    Boolean(auth.user?.is_superadmin),
+);
+
+const invitePasswordError = computed<string | null>(() => {
+  if (!showLocalProvisionFields.value) return null;
+  if (invitePassword.value.length > 0 && invitePassword.value.length < MIN_LOCAL_PASSWORD_LEN) {
+    return `Initial password must be at least ${MIN_LOCAL_PASSWORD_LEN} characters.`;
+  }
+  return null;
+});
+
+function clearMemberDraftSecrets(): void {
+  invitePassword.value = '';
+  inviteDisplayName.value = '';
+}
+
+function openMemberForm(mode: MemberFormMode): void {
+  clearMemberDraftSecrets();
   if (inviteOpen.value && inviteMode.value === mode) {
     inviteOpen.value = false;
   } else {
@@ -207,35 +242,54 @@ function openMemberForm(mode: 'add' | 'invite'): void {
 
 async function submitInvite(): Promise<void> {
   const trimmedEmail = inviteEmail.value.trim();
-  if (!trimmedEmail) return;
+  if (!trimmedEmail || busyId.value === 'invite') return;
+  if (invitePasswordError.value) {
+    localError.value = invitePasswordError.value;
+    return;
+  }
+  const wsAtStart = auth.workspaceId;
+  const isInvite = inviteMode.value === MEMBER_FORM_MODE.INVITE;
+  const draftDisplayName = showLocalProvisionFields.value ? inviteDisplayName.value.trim() : '';
+  const draftPassword = showLocalProvisionFields.value ? invitePassword.value : '';
   localError.value = null;
   busyId.value = 'invite';
   try {
     const normalizedEmail = trimmedEmail.toLowerCase();
     let stepUpToken: string | undefined;
-    if (inviteRole.value === 'admin') {
-      const action = inviteMode.value === 'invite' ? 'member.invite_admin' : 'member.add_admin';
+    if (inviteRole.value === WORKSPACE_ROLE.ADMIN) {
+      const action = isInvite ? 'member.invite_admin' : 'member.add_admin';
       const token = await app.requestStepUp({
-        actionSummary: `${inviteMode.value === 'invite' ? 'Invite' : 'Add'} Admin (${normalizedEmail})`,
+        actionSummary: `${isInvite ? 'Invite' : 'Add'} Admin (${normalizedEmail})`,
         resourceId: normalizedEmail,
         action,
         targetId: normalizedEmail,
       });
-      if (!token) return;
+      if (!token || auth.workspaceId !== wsAtStart) return;
       stepUpToken = token;
     }
-    if (inviteMode.value === 'invite') {
+    if (isInvite) {
       const res = await inviteWorkspaceMember({ email: trimmedEmail, role: inviteRole.value }, stepUpToken);
+      if (auth.workspaceId !== wsAtStart) return;
       issuedInviteToken.value = res.data.token;
     } else {
-      await addWorkspaceMember({ email: trimmedEmail, role: inviteRole.value }, stepUpToken);
+      const payload: AddWorkspaceMemberRequest = {
+        email: trimmedEmail,
+        role: inviteRole.value,
+        ...(draftDisplayName ? { display_name: draftDisplayName } : {}),
+        ...(draftPassword ? { password: draftPassword } : {}),
+      };
+      await addWorkspaceMember(payload, stepUpToken);
     }
+    if (auth.workspaceId !== wsAtStart) return;
     inviteEmail.value = '';
     inviteOpen.value = false;
     emit('reload');
   } catch (err) {
-    localError.value = err instanceof Error ? err.message : 'Failed to add workspace member.';
+    if (auth.workspaceId === wsAtStart) {
+      localError.value = err instanceof Error ? err.message : 'Failed to add workspace member.';
+    }
   } finally {
+    clearMemberDraftSecrets();
     busyId.value = null;
   }
 }
@@ -354,6 +408,10 @@ watch(
   () => auth.workspaceId,
   () => {
     resetCreateKeyApprovalState();
+    clearMemberDraftSecrets();
+    inviteEmail.value = '';
+    inviteOpen.value = false;
+    issuedInviteToken.value = null;
     keyLabel.value = '';
     keyFormOpen.value = false;
     createdApiKey.value = null;
@@ -365,6 +423,8 @@ watch(
 
 onUnmounted(() => {
   resetCreateKeyApprovalState();
+  clearMemberDraftSecrets();
+  inviteEmail.value = '';
   createdApiKey.value = null;
   rotateTargetKey.value = null;
   bindTelegramTarget.value = null;
@@ -394,10 +454,10 @@ onUnmounted(() => {
         />
       </template>
       <template #actions>
-        <button type="button" class="btn btn-secondary btn-sm" data-testid="add-member-toggle-btn" @click="openMemberForm('add')">
+        <button type="button" class="btn btn-secondary btn-sm" data-testid="add-member-toggle-btn" @click="openMemberForm(MEMBER_FORM_MODE.ADD)">
           Add Member
         </button>
-        <button type="button" class="btn btn-secondary btn-sm" data-testid="invite-member-toggle-btn" @click="openMemberForm('invite')">
+        <button type="button" class="btn btn-secondary btn-sm" data-testid="invite-member-toggle-btn" @click="openMemberForm(MEMBER_FORM_MODE.INVITE)">
           Invite Member
         </button>
         <button type="button" class="btn btn-primary btn-sm" @click="toggleKeyForm">
@@ -408,8 +468,43 @@ onUnmounted(() => {
 
     <form v-if="inviteOpen" class="card inline-form" data-testid="member-submit-form" @submit.prevent="submitInvite">
       <div class="field-group inline-grow">
-        <label :for="inviteEmailId" class="field-label">{{ inviteMode === 'invite' ? 'Invite Email' : 'Existing User Email' }}</label>
+        <label :for="inviteEmailId" class="field-label">
+          {{ inviteMode === MEMBER_FORM_MODE.INVITE ? 'Invite Email' : showLocalProvisionFields ? 'User Email' : 'Existing User Email' }}
+        </label>
         <input :id="inviteEmailId" v-model="inviteEmail" data-testid="member-email-input" type="email" class="input" placeholder="operator@local" required />
+      </div>
+      <div v-if="showLocalProvisionFields" class="field-group inline-grow">
+        <label :for="inviteDisplayNameId" class="field-label">
+          Display Name <span class="optional-hint">(optional)</span>
+        </label>
+        <input
+          :id="inviteDisplayNameId"
+          v-model="inviteDisplayName"
+          data-testid="rbac-add-display-name"
+          type="text"
+          class="input"
+          placeholder="Jane Operator"
+          maxlength="120"
+          :disabled="busyId === 'invite'"
+        />
+      </div>
+      <div v-if="showLocalProvisionFields" class="field-group inline-grow">
+        <label :for="invitePasswordId" class="field-label">
+          Initial Password (creates local account if new — min 12 chars)
+        </label>
+        <input
+          :id="invitePasswordId"
+          v-model="invitePassword"
+          data-testid="rbac-add-password"
+          type="password"
+          autocomplete="new-password"
+          class="input"
+          placeholder="Leave blank for existing user"
+          maxlength="128"
+          :aria-invalid="Boolean(invitePasswordError)"
+          :aria-describedby="invitePasswordError ? invitePasswordErrorId : undefined"
+          :disabled="busyId === 'invite'"
+        />
       </div>
       <div class="field-group">
         <label :for="inviteRoleId" class="field-label">Role</label>
@@ -425,9 +520,18 @@ onUnmounted(() => {
           aria-label="Member role"
         />
       </div>
-      <button type="submit" class="btn btn-primary" :disabled="busyId === 'invite'">
-        {{ inviteMode === 'invite' ? 'Invite' : 'Add' }}
+      <button type="submit" class="btn btn-primary" :disabled="busyId === 'invite' || Boolean(invitePasswordError)">
+        {{ inviteMode === MEMBER_FORM_MODE.INVITE ? 'Invite' : 'Add' }}
       </button>
+      <div
+        v-if="invitePasswordError"
+        :id="invitePasswordErrorId"
+        class="inline-full-row field-error"
+        role="alert"
+        data-testid="rbac-add-password-error"
+      >
+        {{ invitePasswordError }}
+      </div>
     </form>
 
     <div v-if="issuedInviteToken" class="card reveal-box" role="status">
@@ -789,6 +893,8 @@ onUnmounted(() => {
 .inline-form { padding: 16px; border-radius: var(--rounded-xl); background-color: var(--surface-2); box-shadow: var(--shadow-card-specular); display: flex; align-items: flex-end; gap: 12px; flex-wrap: wrap; min-width: 0; }
 .inline-grow { flex: 1; min-width: 220px; }
 .inline-full-row { flex: 1 0 100%; min-width: 0; }
+.optional-hint { color: var(--text-muted); font-weight: 400; }
+.field-error { color: var(--color-status-offline); font-size: var(--text-caption); }
 .reveal-box { padding: 16px; border-radius: var(--rounded-lg); box-shadow: var(--shadow-card-specular); display: flex; flex-direction: column; gap: 8px; background-color: var(--color-status-online-bg); min-width: 0; }
 .reveal-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .reveal-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }

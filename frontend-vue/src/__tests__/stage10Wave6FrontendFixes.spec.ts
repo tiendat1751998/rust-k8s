@@ -38,7 +38,7 @@ function jsonRes(body: unknown, status = 200): Response {
   });
 }
 
-function seedSession(role: WorkspaceRole = 'admin', wsId = WS_A): void {
+function seedSession(role: WorkspaceRole = 'admin', wsId = WS_A, isSuperadmin = false): void {
   const auth = useAuthStore();
   auth.setSession(SYNTH_JWT, {
     id: role === 'admin' ? USER_ADMIN : USER_OP,
@@ -47,7 +47,7 @@ function seedSession(role: WorkspaceRole = 'admin', wsId = WS_A): void {
     role,
     workspace_id: wsId,
     totp_enabled: true,
-    is_superadmin: false,
+    is_superadmin: isSuperadmin,
     governance_mode: 'solo_devops',
     workspaces: [
       { id: WS_A, name: 'Prod Ops', role, governance_mode: 'solo_devops' },
@@ -157,8 +157,8 @@ describe('Stage 10 Wave 10.6 — Frontend Fixes & UX Polish', () => {
     expect(purgeDel.data.user_deactivated).toBe(false);
   });
 
-  it('Class 1 & 2 (RbacAccessTab.vue): Admin provisions local user with Display Name + Initial Password, rejects < 12 chars client-side, clears password immediately after submit/failure/workspace switch, and hides fields from non-admins', async () => {
-    seedSession('admin');
+  it('Class 1 & 2 (RbacAccessTab.vue): Superadmin provisions local user with Display Name + Initial Password (maxlength 120/128), rejects < 12 chars client-side, clears password immediately after submit/failure/workspace switch, and hides fields from non-superadmin Workspace Admins & Operators', async () => {
+    seedSession('admin', WS_A, true);
     const submittedBodies: Record<string, unknown>[] = [];
     let failNextAdd = false;
 
@@ -201,16 +201,18 @@ describe('Stage 10 Wave 10.6 — Frontend Fixes & UX Polish', () => {
     });
     await flushPromises();
 
-    // Open Add Member form as Admin
+    // Open Add Member form as Platform Superadmin
     await wrap.find('[data-testid="add-member-toggle-btn"]').trigger('click');
     await nextTick();
 
     const nameInput = wrap.find('[data-testid="rbac-add-display-name"]');
     const pwInput = wrap.find('[data-testid="rbac-add-password"]');
     expect(nameInput.exists()).toBe(true);
+    expect(nameInput.attributes('maxlength')).toBe('120');
     expect(pwInput.exists()).toBe(true);
     expect(pwInput.attributes('type')).toBe('password');
     expect(pwInput.attributes('autocomplete')).toBe('new-password');
+    expect(pwInput.attributes('maxlength')).toBe('128');
 
     // Adversarial Class 2: < 12 char password rejected client-side with zero network calls
     await wrap.find('[data-testid="member-email-input"]').setValue('shortpw@local');
@@ -280,8 +282,22 @@ describe('Stage 10 Wave 10.6 — Frontend Fixes & UX Polish', () => {
     expect(wrap.find('[data-testid="rbac-add-password"]').exists()).toBe(false);
     wrap.unmount();
 
-    // Non-admin user does NOT see Display Name or Initial Password fields
-    seedSession('operator');
+    // Non-superadmin Workspace Admin MUST NOT see Display Name or Initial Password fields (Security P1-1)
+    seedSession('admin', WS_A, false);
+    const wsAdminWrap = mount(RbacAccessTab, {
+      props: { members: [], apiKeys: [], loading: false, error: null },
+      global: { plugins: [ui] },
+    });
+    await flushPromises();
+    await wsAdminWrap.find('[data-testid="add-member-toggle-btn"]').trigger('click');
+    await nextTick();
+    expect(wsAdminWrap.find('[data-testid="rbac-add-display-name"]').exists()).toBe(false);
+    expect(wsAdminWrap.find('[data-testid="rbac-add-password"]').exists()).toBe(false);
+    expect(wsAdminWrap.find('[data-testid="member-submit-form"]').text()).toContain('Existing User Email');
+    wsAdminWrap.unmount();
+
+    // Non-admin Operator MUST NOT see Display Name or Initial Password fields
+    seedSession('operator', WS_A, false);
     const opWrap = mount(RbacAccessTab, {
       props: { members: [], apiKeys: [], loading: false, error: null },
       global: { plugins: [ui] },

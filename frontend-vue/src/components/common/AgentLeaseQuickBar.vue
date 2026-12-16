@@ -279,7 +279,6 @@ async function handleGrantSubmit(): Promise<void> {
       },
     );
     if (props.nodeId === targetNodeId && auth.workspaceId === wsAtStart) {
-      lastSeenRevision = getAgentLeaseRevision(targetNodeId) + 1;
       lastSeenRevision = bumpAgentLeaseRevision(targetNodeId);
       activeLease.value = res.data;
       emit('updated', res.data);
@@ -321,7 +320,6 @@ async function handleRevoke(): Promise<void> {
 
     await revokeHostCapabilityLease(targetNodeId, leaseToRevoke.id, { stepUpToken });
     if (props.nodeId === targetNodeId && auth.workspaceId === wsAtStart) {
-      lastSeenRevision = getAgentLeaseRevision(targetNodeId) + 1;
       lastSeenRevision = bumpAgentLeaseRevision(targetNodeId);
       activeLease.value = null;
       emit('updated', null);

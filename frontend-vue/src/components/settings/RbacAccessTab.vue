@@ -211,7 +211,10 @@ const filteredMembers = computed(() => {
 });
 
 const showLocalProvisionFields = computed(
-  () => inviteMode.value === MEMBER_FORM_MODE.ADD && auth.isAdmin,
+  () =>
+    inviteMode.value === MEMBER_FORM_MODE.ADD &&
+    auth.isAdmin &&
+    Boolean(auth.user?.is_superadmin),
 );
 
 const invitePasswordError = computed<string | null>(() => {
@@ -466,7 +469,7 @@ onUnmounted(() => {
     <form v-if="inviteOpen" class="card inline-form" data-testid="member-submit-form" @submit.prevent="submitInvite">
       <div class="field-group inline-grow">
         <label :for="inviteEmailId" class="field-label">
-          {{ inviteMode === MEMBER_FORM_MODE.INVITE ? 'Invite Email' : auth.isAdmin ? 'User Email' : 'Existing User Email' }}
+          {{ inviteMode === MEMBER_FORM_MODE.INVITE ? 'Invite Email' : showLocalProvisionFields ? 'User Email' : 'Existing User Email' }}
         </label>
         <input :id="inviteEmailId" v-model="inviteEmail" data-testid="member-email-input" type="email" class="input" placeholder="operator@local" required />
       </div>
@@ -481,7 +484,7 @@ onUnmounted(() => {
           type="text"
           class="input"
           placeholder="Jane Operator"
-          maxlength="128"
+          maxlength="120"
           :disabled="busyId === 'invite'"
         />
       </div>
@@ -497,6 +500,7 @@ onUnmounted(() => {
           autocomplete="new-password"
           class="input"
           placeholder="Leave blank for existing user"
+          maxlength="128"
           :aria-invalid="Boolean(invitePasswordError)"
           :aria-describedby="invitePasswordError ? invitePasswordErrorId : undefined"
           :disabled="busyId === 'invite'"

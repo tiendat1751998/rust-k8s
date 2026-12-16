@@ -922,7 +922,7 @@ async fn break_glass_super_admin_mtls_loopback_restores_crb_over_real_rustls() {
     use common::P256SigningKey;
     use rcgen::{
         BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose,
-        IsCa, Issuer, KeyUsagePurpose, SanType,
+        IsCa, Issuer, KeyIdMethod, KeyUsagePurpose, SanType, SerialNumber,
     };
     use rustls::RootCertStore;
     use rustls::server::WebPkiClientVerifier;
@@ -966,6 +966,8 @@ async fn break_glass_super_admin_mtls_loopback_restores_crb_over_real_rustls() {
     let mut ca_params = CertificateParams::default();
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    ca_params.serial_number = Some(SerialNumber::from(1_u64));
+    ca_params.key_identifier_method = KeyIdMethod::PreSpecified(ca_kp.subject_key_id());
     let mut ca_dn = DistinguishedName::new();
     ca_dn.push(DnType::CommonName, "w106-k8s-ca");
     ca_params.distinguished_name = ca_dn;
@@ -975,15 +977,28 @@ async fn break_glass_super_admin_mtls_loopback_restores_crb_over_real_rustls() {
 
     let srv_kp = P256SigningKey::generate().unwrap();
     let mut srv_params = CertificateParams::default();
+    srv_params.is_ca = IsCa::NoCa;
     srv_params.subject_alt_names = vec![SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST))];
+    srv_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
     srv_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    srv_params.use_authority_key_identifier_extension = true;
+    srv_params.serial_number = Some(SerialNumber::from(2_u64));
+    srv_params.key_identifier_method = KeyIdMethod::PreSpecified(srv_kp.subject_key_id());
+    let mut srv_dn = DistinguishedName::new();
+    srv_dn.push(DnType::CommonName, "kube-apiserver");
+    srv_params.distinguished_name = srv_dn;
     let srv_cert = srv_params.signed_by(&srv_kp, &issuer).unwrap();
     let srv_key_pem = (*srv_kp.to_pkcs8_pem().unwrap()).clone();
 
-    let mk_client = |cn: &str| {
+    let mk_client = |cn: &str, serial: u64| {
         let kp = P256SigningKey::generate().unwrap();
         let mut p = CertificateParams::default();
+        p.is_ca = IsCa::NoCa;
+        p.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        p.use_authority_key_identifier_extension = true;
+        p.serial_number = Some(SerialNumber::from(serial));
+        p.key_identifier_method = KeyIdMethod::PreSpecified(kp.subject_key_id());
         let mut dn = DistinguishedName::new();
         dn.push(DnType::CommonName, cn);
         p.distinguished_name = dn;
@@ -991,15 +1006,16 @@ async fn break_glass_super_admin_mtls_loopback_restores_crb_over_real_rustls() {
         let key = (*kp.to_pkcs8_pem().unwrap()).clone();
         (cert.pem(), key)
     };
-    let (admin_cert_pem, admin_key_pem) = mk_client("kubernetes-admin");
-    let (super_cert_pem, super_key_pem) = mk_client("kubernetes-super-admin");
+    let (admin_cert_pem, admin_key_pem) = mk_client("kubernetes-admin", 3);
+    let (super_cert_pem, super_key_pem) = mk_client("kubernetes-super-admin", 4);
 
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut roots = RootCertStore::empty();
     roots.add(first_cert(&ca_pem)).unwrap();
-    let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
-        .build()
-        .unwrap();
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier =
+        WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
+            .build()
+            .unwrap();
     let tls_cfg = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()

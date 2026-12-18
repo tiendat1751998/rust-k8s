@@ -2,13 +2,17 @@
 //! - Verifies and preserves management/Swarm/LAN-DB ports BEFORE any firewall mutation
 //! - Closes unauthenticated Docker TCP `:2375` via idempotent `iptables`/`ip6tables` (`INPUT` + `DOCKER-USER`)
 //!   plus atomic `docker.service.d/10-k8sagents-no-tcp.conf` drop-in (`systemctl daemon-reload` ONLY; NEVER restarts active Swarm or writes `"live-restore": true`)
-//! - Restricts host Redis `:6379` to loopback + RFC1918 LAN CIDRs (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`).
+//! - Restricts host Redis `:6379` to loopback + RFC1918 LAN CIDRs (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`)
+//! - Stage 11 defense-in-depth: loopback-only `:8765`, LAN-only internal services (`K8SAGENTS_INTERNAL_SVC`),
+//!   LAN-only K8s control plane (`K8SAGENTS_K8S_PLANE`), `xt_hashlimit` SSH `:22` guard (`K8SAGENTS_SSH_22_GUARD`),
+//!   and reboot-persistent `0600` `$AGENT_STATE_DIR/hardening_policy.json`.
 
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use chrono::Utc;
 use common::{
     AgentResponse, ErrorCode, HardeningStepOutcome, HostSecurityHardeningReport,
     HostSecurityHardeningRequest, InStreamRedactor,
@@ -20,94 +24,23 @@ use crate::config::SysOpsAgentConfig;
 use crate::config::sysops::SYSOPS_DEFAULT_FILE_MODE;
 use crate::config::zero_ssh::{
     DEFAULT_DOCKER_DROPIN_DIR, DEFAULT_DOCKER_SERVICE_PATHS, DOCKER_NO_TCP_DROPIN_FILENAME,
-    HARDENING_CMD_TIMEOUT, HARDENING_PRESERVED_PORT_SPECS, HARDENING_RFC1918_CIDRS,
+    HARDENING_CHAIN_INTERNAL_SVC, HARDENING_CHAIN_K8S_PLANE, HARDENING_CHAIN_LOCAL_8765,
+    HARDENING_CHAIN_SSH_22_GUARD, HARDENING_CMD_TIMEOUT, HARDENING_PORT_SSH_22,
+    HARDENING_PRESERVED_PORT_SPECS, HARDENING_RFC1918_CIDRS,
 };
 
+pub use super::hardening_policy::{
+    DedicatedChainPlan, HARDENING_CHAIN_DOCKER_2375, HARDENING_CHAIN_REDIS_6379,
+    PersistedHardeningPolicy, build_docker_2375_chain_plan, build_internal_svc_v4_chain_plan,
+    build_internal_svc_v6_chain_plan, build_k8s_plane_v4_chain_plan, build_k8s_plane_v6_chain_plan,
+    build_local_8765_chain_plan, build_local_only_chain_plan, build_redis_6379_chain_plan,
+    build_ssh_22_guard_rules, load_persisted_hardening_policy, merge_and_save_hardening_policy,
+    save_persisted_hardening_policy,
+};
 use super::{SysOpsCmdError, busy_err, run_sysops_command, sanitize_single_line};
 
 const MAX_DOCKER_UNIT_BYTES: usize = 64 * 1024;
 const DROPIN_TMP_PREFIX: &str = ".k8sagents-docker-dropin-";
-
-/// Dedicated atomic iptables/ip6tables chain guarding Docker TCP `:2375` (`lo` ACCEPT, then DROP).
-pub const HARDENING_CHAIN_DOCKER_2375: &str = "K8SAGENTS_DOCKER_2375";
-/// Dedicated atomic iptables/ip6tables chain guarding Redis `:6379` (`lo` + RFC1918 ACCEPT, then DROP).
-pub const HARDENING_CHAIN_REDIS_6379: &str = "K8SAGENTS_REDIS_6379";
-
-/// Pure deterministic specification for a dedicated atomic hardening chain.
-/// All `accept_rules` are ALWAYS populated before `drop_rule`, and parent jumps are wired only afterward.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DedicatedChainPlan {
-    pub chain_name: &'static str,
-    pub port: u16,
-    pub accept_rules: Vec<Vec<String>>,
-    pub drop_rule: Vec<String>,
-    pub parent_chains: Vec<&'static str>,
-}
-
-/// Builds the dedicated IPv4 firewall chain plan for Docker TCP `:2375`.
-pub fn build_docker_2375_chain_plan(include_docker_user: bool) -> DedicatedChainPlan {
-    let mut parent_chains = vec!["INPUT"];
-    if include_docker_user {
-        parent_chains.push("DOCKER-USER");
-    }
-    DedicatedChainPlan {
-        chain_name: HARDENING_CHAIN_DOCKER_2375,
-        port: 2375,
-        accept_rules: vec![vec![
-            "-i".to_owned(),
-            "lo".to_owned(),
-            "-j".to_owned(),
-            "ACCEPT".to_owned(),
-        ]],
-        drop_rule: vec!["-j".to_owned(), "DROP".to_owned()],
-        parent_chains,
-    }
-}
-
-/// Builds the dedicated IPv4 firewall chain plan for Redis `:6379` (`lo` + RFC1918 ACCEPT strictly before DROP).
-pub fn build_redis_6379_chain_plan(include_docker_user: bool) -> DedicatedChainPlan {
-    let mut parent_chains = vec!["INPUT"];
-    if include_docker_user {
-        parent_chains.push("DOCKER-USER");
-    }
-    let mut accept_rules = Vec::with_capacity(1 + HARDENING_RFC1918_CIDRS.len());
-    accept_rules.push(vec![
-        "-i".to_owned(),
-        "lo".to_owned(),
-        "-j".to_owned(),
-        "ACCEPT".to_owned(),
-    ]);
-    for cidr in HARDENING_RFC1918_CIDRS {
-        accept_rules.push(vec![
-            "-s".to_owned(),
-            cidr.to_owned(),
-            "-j".to_owned(),
-            "ACCEPT".to_owned(),
-        ]);
-    }
-    DedicatedChainPlan {
-        chain_name: HARDENING_CHAIN_REDIS_6379,
-        port: 6379,
-        accept_rules,
-        drop_rule: vec!["-j".to_owned(), "DROP".to_owned()],
-        parent_chains,
-    }
-}
-
-fn build_ipv6_local_only_chain_plan(chain_name: &'static str, port: u16) -> DedicatedChainPlan {
-    DedicatedChainPlan {
-        chain_name,
-        port,
-        accept_rules: vec![vec![
-            "-i".to_owned(),
-            "lo".to_owned(),
-            "-j".to_owned(),
-            "ACCEPT".to_owned(),
-        ]],
-        drop_rule: vec!["-j".to_owned(), "DROP".to_owned()],
-        parent_chains: vec!["INPUT"],
-    }
-}
 
 /// Parameterizable host paths and binary names used by [`apply_host_security_hardening_with_paths`].
 #[derive(Debug, Clone)]
@@ -119,6 +52,7 @@ pub struct HardeningPaths {
     pub ufw_bin: String,
     pub systemctl_bin: String,
     pub skip_host_firewall_cmds: bool,
+    pub state_dir: Option<PathBuf>,
 }
 
 impl HardeningPaths {
@@ -145,7 +79,15 @@ impl HardeningPaths {
             ufw_bin: resolve_bin(&["/usr/sbin/ufw", "/sbin/ufw", "/usr/bin/ufw"], "ufw"),
             systemctl_bin: resolve_bin(&["/usr/bin/systemctl", "/bin/systemctl"], "systemctl"),
             skip_host_firewall_cmds: false,
+            state_dir: None,
         }
+    }
+
+    /// Production Linux host paths bound to `state_dir` for reboot-persistent `hardening_policy.json`.
+    pub fn default_linux_with_state_dir(state_dir: PathBuf) -> Self {
+        let mut paths = Self::default_linux();
+        paths.state_dir = Some(state_dir);
+        paths
     }
 }
 
@@ -265,7 +207,7 @@ fn is_docker_tcp_host_arg(raw: &str) -> bool {
     clean.starts_with("tcp://")
 }
 
-/// Executes `ApplyHostSecurityHardening` using production Linux paths.
+/// Executes `ApplyHostSecurityHardening` using production Linux paths and `state_dir`.
 pub async fn apply_host_security_hardening(
     cfg: &SysOpsAgentConfig,
     ufw_sem: &Arc<Semaphore>,
@@ -273,8 +215,9 @@ pub async fn apply_host_security_hardening(
     allow_static_hardening: bool,
     lease_granted: bool,
     swarm_active: bool,
+    state_dir: &Path,
 ) -> AgentResponse {
-    let paths = HardeningPaths::default_linux();
+    let paths = HardeningPaths::default_linux_with_state_dir(state_dir.to_path_buf());
     apply_host_security_hardening_with_paths(
         cfg,
         ufw_sem,
@@ -321,35 +264,37 @@ pub async fn apply_host_security_hardening_with_paths(
     let mut steps: Vec<HardeningStepOutcome> = Vec::new();
     let mut docker_tcp_2375_closed = false;
     let mut redis_6379_restricted = false;
-    let mut firewall_safe_active = false;
+    let mut internal_services_locked_down = false;
+    let mut k8s_control_ports_restricted = false;
+    let mut ssh_port_22_throttled = false;
+    let mut policy_persisted = false;
 
     // Step 1: Verify active firewall posture and confirm preserved ports are untouched BEFORE any mutation.
-    if req.ensure_lan_safe_host_firewall
-        || req.close_docker_tcp_2375
-        || req.restrict_redis_6379_to_local_and_lan
-    {
-        let outcome = ensure_preserved_ports_step(cfg, paths, req.dry_run).await;
-        firewall_safe_active = outcome.0;
-        steps.push(outcome.1);
-        if !firewall_safe_active {
-            // Fail fast: never proceed into port-drop mutations if pre-flight firewall verification failed.
-            let mut report = HostSecurityHardeningReport {
-                dry_run: req.dry_run,
-                docker_tcp_2375_closed: false,
-                redis_6379_restricted: false,
-                firewall_safe_active: false,
-                preserved_ports,
-                steps,
+    let outcome = ensure_preserved_ports_step(cfg, paths, req.dry_run).await;
+    let firewall_safe_active = outcome.0;
+    steps.push(outcome.1);
+    if !firewall_safe_active {
+        // Fail fast: never proceed into port-drop mutations if pre-flight firewall verification failed.
+        let mut report = HostSecurityHardeningReport {
+            dry_run: req.dry_run,
+            docker_tcp_2375_closed: false,
+            redis_6379_restricted: false,
+            firewall_safe_active: false,
+            internal_services_locked_down: false,
+            k8s_control_ports_restricted: false,
+            ssh_port_22_throttled: false,
+            policy_persisted: false,
+            preserved_ports,
+            steps,
+        };
+        report.redact_in_place();
+        if let Err(err) = report.validate() {
+            return AgentResponse::Error {
+                code: ErrorCode::InternalError,
+                message: format!("host security hardening report validation failed: {err}"),
             };
-            report.redact_in_place();
-            if let Err(err) = report.validate() {
-                return AgentResponse::Error {
-                    code: ErrorCode::InternalError,
-                    message: format!("host security hardening report validation failed: {err}"),
-                };
-            }
-            return AgentResponse::HostSecurityHardeningResult(report);
         }
+        return AgentResponse::HostSecurityHardeningResult(report);
     }
 
     // Step 2: Close unauthenticated Docker TCP :2375 (iptables/ip6tables/ufw + zero-downtime drop-in).
@@ -371,11 +316,79 @@ pub async fn apply_host_security_hardening_with_paths(
         steps.push(step);
     }
 
+    // Step 4: Lock down exposed internal services (:8765 loopback-only + internal DB/broker/registry LAN-only).
+    if req.lock_down_exposed_internal_services {
+        let (ok_8765, step_8765) = harden_local_8765_step(cfg, paths, req.dry_run).await;
+        steps.push(step_8765);
+        let (ok_int, step_int) = harden_internal_services_step(cfg, paths, req.dry_run).await;
+        steps.push(step_int);
+        internal_services_locked_down = ok_8765 && ok_int;
+    }
+
+    // Step 5: Restrict Kubernetes control-plane & kubelet ports (:2379,:2380,:10250,:10257,:10259) to loopback + LAN.
+    if req.restrict_k8s_control_ports_to_lan {
+        let (ok, step) = harden_k8s_control_ports_step(cfg, paths, req.dry_run).await;
+        k8s_control_ports_restricted = ok;
+        steps.push(step);
+    }
+
+    // Step 6: Stage SSH :22 brute-force hashlimit guard safely on unlinked chain before touching INPUT.
+    if req.throttle_ssh_port_22_bruteforce {
+        let (ok, step) = harden_ssh_22_guard_step(cfg, paths, req.dry_run).await;
+        ssh_port_22_throttled = ok;
+        steps.push(step);
+    }
+
+    // Step 7: Persist reboot-durable policy (`0600`, monotonic OR-merge) strictly when `!dry_run`.
+    if !req.dry_run
+        && let Some(ref state_dir) = paths.state_dir
+    {
+        let dir_owned = state_dir.clone();
+        let req_copy = req;
+        let now_ms = Utc::now().timestamp_millis();
+        let persist_res = tokio::task::spawn_blocking(move || {
+            merge_and_save_hardening_policy(&dir_owned, &req_copy, now_ms)
+        })
+        .await;
+        match persist_res {
+            Ok(Ok(_saved)) => {
+                policy_persisted = true;
+                steps.push(HardeningStepOutcome {
+                    step: "persist_hardening_policy".to_owned(),
+                    status: "applied".to_owned(),
+                    detail: "Persisted monotonic reboot-safe hardening_policy.json (0600)"
+                        .to_owned(),
+                });
+            }
+            Ok(Err(err)) => {
+                steps.push(HardeningStepOutcome {
+                    step: "persist_hardening_policy".to_owned(),
+                    status: "error".to_owned(),
+                    detail: sanitize_single_line(&format!("policy persist failed: {err}"), 900),
+                });
+            }
+            Err(join_err) => {
+                steps.push(HardeningStepOutcome {
+                    step: "persist_hardening_policy".to_owned(),
+                    status: "error".to_owned(),
+                    detail: sanitize_single_line(
+                        &format!("policy persist task failed: {join_err}"),
+                        900,
+                    ),
+                });
+            }
+        }
+    }
+
     let mut report = HostSecurityHardeningReport {
         dry_run: req.dry_run,
         docker_tcp_2375_closed,
         redis_6379_restricted,
         firewall_safe_active,
+        internal_services_locked_down,
+        k8s_control_ports_restricted,
+        ssh_port_22_throttled,
+        policy_persisted,
         preserved_ports,
         steps,
     };
@@ -484,7 +497,7 @@ async fn harden_docker_2375_firewall_step(
                 step: "close_docker_tcp_2375_firewall".to_owned(),
                 status: "planned".to_owned(),
                 detail: format!(
-                    "Would populate dedicated chain {HARDENING_CHAIN_DOCKER_2375} (lo ACCEPT before DROP) and wire INPUT/DOCKER-USER jump for 2375/tcp (plus ip6tables & UFW deny if active)"
+                    "Would populate dedicated chain {HARDENING_CHAIN_DOCKER_2375} (lo RETURN before DROP) and wire INPUT/DOCKER-USER jump for 2375/tcp (plus ip6tables & UFW deny if active)"
                 ),
             },
         );
@@ -513,13 +526,17 @@ async fn harden_docker_2375_firewall_step(
         }
     }
 
-    // Best-effort IPv6 parity using the same atomic chain pattern if ip6tables is installed.
+    // Enforce IPv6 parity whenever ip6tables INPUT proves IPv6 netfilter is active (fail-closed on errors).
     if iptables_chain_exists(cfg, &paths.ip6tables_bin, "INPUT").await {
-        let v6_plan = build_ipv6_local_only_chain_plan(HARDENING_CHAIN_DOCKER_2375, 2375);
+        let has_v6_docker_user =
+            iptables_chain_exists(cfg, &paths.ip6tables_bin, "DOCKER-USER").await;
+        let v6_plan =
+            build_local_only_chain_plan(HARDENING_CHAIN_DOCKER_2375, &[2375], has_v6_docker_user);
         match apply_dedicated_chain_policy(cfg, &paths.ip6tables_bin, &v6_plan).await {
             Ok(note) => notes.push(format!("ip6tables: {note}")),
             Err(err) => {
-                tracing::debug!(error = %err, "ip6tables 2375 dedicated chain warning");
+                all_ok = false;
+                notes.push(format!("ip6tables {HARDENING_CHAIN_DOCKER_2375}: {err}"));
             }
         }
     }
@@ -693,7 +710,7 @@ async fn harden_redis_6379_step(
                 step: "restrict_redis_6379_to_local_and_lan".to_owned(),
                 status: "planned".to_owned(),
                 detail: format!(
-                    "Would populate dedicated chain {HARDENING_CHAIN_REDIS_6379} (lo + RFC1918 {} ACCEPT strictly before DROP) and wire INPUT/DOCKER-USER jump for 6379/tcp",
+                    "Would populate dedicated chain {HARDENING_CHAIN_REDIS_6379} (lo + RFC1918 {} RETURN strictly before DROP) and wire INPUT/DOCKER-USER jump for 6379/tcp",
                     HARDENING_RFC1918_CIDRS.join(", ")
                 ),
             },
@@ -723,11 +740,15 @@ async fn harden_redis_6379_step(
     }
 
     if iptables_chain_exists(cfg, &paths.ip6tables_bin, "INPUT").await {
-        let v6_plan = build_ipv6_local_only_chain_plan(HARDENING_CHAIN_REDIS_6379, 6379);
+        let has_v6_docker_user =
+            iptables_chain_exists(cfg, &paths.ip6tables_bin, "DOCKER-USER").await;
+        let v6_plan =
+            build_local_only_chain_plan(HARDENING_CHAIN_REDIS_6379, &[6379], has_v6_docker_user);
         match apply_dedicated_chain_policy(cfg, &paths.ip6tables_bin, &v6_plan).await {
             Ok(note) => notes.push(format!("ip6tables: {note}")),
             Err(err) => {
-                tracing::debug!(error = %err, "ip6tables 6379 dedicated chain warning");
+                all_ok = false;
+                notes.push(format!("ip6tables {HARDENING_CHAIN_REDIS_6379}: {err}"));
             }
         }
     }
@@ -742,9 +763,431 @@ async fn harden_redis_6379_step(
     )
 }
 
-/// Atomically creates/populates a dedicated chain with ALL `ACCEPT` rules strictly BEFORE appending `DROP`,
-/// and ONLY THEN ensures an idempotent jump from each parent chain (`INPUT`, `DOCKER-USER`).
-/// Guarantees zero lockout window and zero possibility of `DROP` shadowing an existing `lo`/LAN `ACCEPT` rule.
+async fn harden_local_8765_step(
+    cfg: &SysOpsAgentConfig,
+    paths: &HardeningPaths,
+    dry_run: bool,
+) -> (bool, HardeningStepOutcome) {
+    if dry_run {
+        return (
+            false,
+            HardeningStepOutcome {
+                step: "lock_down_local_8765".to_owned(),
+                status: "planned".to_owned(),
+                detail: format!(
+                    "Would populate dedicated chain {HARDENING_CHAIN_LOCAL_8765} (lo RETURN before DROP) and wire INPUT/DOCKER-USER jump for 8765/tcp (IPv4+IPv6)"
+                ),
+            },
+        );
+    }
+    if paths.skip_host_firewall_cmds {
+        return (
+            true,
+            HardeningStepOutcome {
+                step: "lock_down_local_8765".to_owned(),
+                status: "skipped_sandbox".to_owned(),
+                detail: "Sandbox mode: local :8765 firewall CLI execution skipped".to_owned(),
+            },
+        );
+    }
+
+    let mut notes = Vec::new();
+    let mut all_ok = true;
+    let has_v4_du = iptables_chain_exists(cfg, &paths.iptables_bin, "DOCKER-USER").await;
+    let v4_plan = build_local_8765_chain_plan(has_v4_du);
+    match apply_dedicated_chain_policy(cfg, &paths.iptables_bin, &v4_plan).await {
+        Ok(note) => notes.push(note),
+        Err(err) => {
+            all_ok = false;
+            notes.push(format!("iptables {HARDENING_CHAIN_LOCAL_8765}: {err}"));
+        }
+    }
+
+    if iptables_chain_exists(cfg, &paths.ip6tables_bin, "INPUT").await {
+        let has_v6_du = iptables_chain_exists(cfg, &paths.ip6tables_bin, "DOCKER-USER").await;
+        let v6_plan = build_local_8765_chain_plan(has_v6_du);
+        match apply_dedicated_chain_policy(cfg, &paths.ip6tables_bin, &v6_plan).await {
+            Ok(note) => notes.push(format!("ip6tables: {note}")),
+            Err(err) => {
+                all_ok = false;
+                notes.push(format!("ip6tables {HARDENING_CHAIN_LOCAL_8765}: {err}"));
+            }
+        }
+    }
+
+    (
+        all_ok,
+        HardeningStepOutcome {
+            step: "lock_down_local_8765".to_owned(),
+            status: if all_ok { "applied" } else { "error" }.to_owned(),
+            detail: sanitize_single_line(&notes.join("; "), 900),
+        },
+    )
+}
+
+async fn harden_internal_services_step(
+    cfg: &SysOpsAgentConfig,
+    paths: &HardeningPaths,
+    dry_run: bool,
+) -> (bool, HardeningStepOutcome) {
+    if dry_run {
+        return (
+            false,
+            HardeningStepOutcome {
+                step: "lock_down_exposed_internal_services".to_owned(),
+                status: "planned".to_owned(),
+                detail: format!(
+                    "Would populate dedicated chain {HARDENING_CHAIN_INTERNAL_SVC} (lo + RELATED,ESTABLISHED + LAN CIDRs RETURN before DROP) across INPUT/DOCKER-USER for ports 5000,4222,8222,5432,6032,6033,6132,6133 (IPv4+IPv6)"
+                ),
+            },
+        );
+    }
+    if paths.skip_host_firewall_cmds {
+        return (
+            true,
+            HardeningStepOutcome {
+                step: "lock_down_exposed_internal_services".to_owned(),
+                status: "skipped_sandbox".to_owned(),
+                detail: "Sandbox mode: internal services firewall CLI execution skipped".to_owned(),
+            },
+        );
+    }
+
+    let mut notes = Vec::new();
+    let mut all_ok = true;
+    let has_v4_du = iptables_chain_exists(cfg, &paths.iptables_bin, "DOCKER-USER").await;
+    match apply_dedicated_chain_with_state_fallback(
+        cfg,
+        &paths.iptables_bin,
+        &build_internal_svc_v4_chain_plan(has_v4_du, false),
+        &build_internal_svc_v4_chain_plan(has_v4_du, true),
+    )
+    .await
+    {
+        Ok(note) => notes.push(note),
+        Err(err) => {
+            all_ok = false;
+            notes.push(format!("iptables {HARDENING_CHAIN_INTERNAL_SVC}: {err}"));
+        }
+    }
+
+    if iptables_chain_exists(cfg, &paths.ip6tables_bin, "INPUT").await {
+        let has_v6_du = iptables_chain_exists(cfg, &paths.ip6tables_bin, "DOCKER-USER").await;
+        match apply_dedicated_chain_with_state_fallback(
+            cfg,
+            &paths.ip6tables_bin,
+            &build_internal_svc_v6_chain_plan(has_v6_du, false),
+            &build_internal_svc_v6_chain_plan(has_v6_du, true),
+        )
+        .await
+        {
+            Ok(note) => notes.push(format!("ip6tables: {note}")),
+            Err(err) => {
+                all_ok = false;
+                notes.push(format!("ip6tables {HARDENING_CHAIN_INTERNAL_SVC}: {err}"));
+            }
+        }
+    }
+
+    (
+        all_ok,
+        HardeningStepOutcome {
+            step: "lock_down_exposed_internal_services".to_owned(),
+            status: if all_ok { "applied" } else { "error" }.to_owned(),
+            detail: sanitize_single_line(&notes.join("; "), 900),
+        },
+    )
+}
+
+async fn harden_k8s_control_ports_step(
+    cfg: &SysOpsAgentConfig,
+    paths: &HardeningPaths,
+    dry_run: bool,
+) -> (bool, HardeningStepOutcome) {
+    if dry_run {
+        return (
+            false,
+            HardeningStepOutcome {
+                step: "restrict_k8s_control_ports_to_lan".to_owned(),
+                status: "planned".to_owned(),
+                detail: format!(
+                    "Would populate dedicated chain {HARDENING_CHAIN_K8S_PLANE} (lo + RELATED,ESTABLISHED + LAN CIDRs RETURN before DROP) on INPUT for ports 2379,2380,10250,10257,10259 (IPv4+IPv6)"
+                ),
+            },
+        );
+    }
+    if paths.skip_host_firewall_cmds {
+        return (
+            true,
+            HardeningStepOutcome {
+                step: "restrict_k8s_control_ports_to_lan".to_owned(),
+                status: "skipped_sandbox".to_owned(),
+                detail: "Sandbox mode: K8s control-plane firewall CLI execution skipped".to_owned(),
+            },
+        );
+    }
+
+    let mut notes = Vec::new();
+    let mut all_ok = true;
+    match apply_dedicated_chain_with_state_fallback(
+        cfg,
+        &paths.iptables_bin,
+        &build_k8s_plane_v4_chain_plan(false),
+        &build_k8s_plane_v4_chain_plan(true),
+    )
+    .await
+    {
+        Ok(note) => notes.push(note),
+        Err(err) => {
+            all_ok = false;
+            notes.push(format!("iptables {HARDENING_CHAIN_K8S_PLANE}: {err}"));
+        }
+    }
+
+    if iptables_chain_exists(cfg, &paths.ip6tables_bin, "INPUT").await {
+        match apply_dedicated_chain_with_state_fallback(
+            cfg,
+            &paths.ip6tables_bin,
+            &build_k8s_plane_v6_chain_plan(false),
+            &build_k8s_plane_v6_chain_plan(true),
+        )
+        .await
+        {
+            Ok(note) => notes.push(format!("ip6tables: {note}")),
+            Err(err) => {
+                all_ok = false;
+                notes.push(format!("ip6tables {HARDENING_CHAIN_K8S_PLANE}: {err}"));
+            }
+        }
+    }
+
+    (
+        all_ok,
+        HardeningStepOutcome {
+            step: "restrict_k8s_control_ports_to_lan".to_owned(),
+            status: if all_ok { "applied" } else { "error" }.to_owned(),
+            detail: sanitize_single_line(&notes.join("; "), 900),
+        },
+    )
+}
+
+async fn harden_ssh_22_guard_step(
+    cfg: &SysOpsAgentConfig,
+    paths: &HardeningPaths,
+    dry_run: bool,
+) -> (bool, HardeningStepOutcome) {
+    if dry_run {
+        return (
+            false,
+            HardeningStepOutcome {
+                step: "throttle_ssh_port_22_bruteforce".to_owned(),
+                status: "planned".to_owned(),
+                detail: format!(
+                    "Would stage unlinked chain {HARDENING_CHAIN_SSH_22_GUARD} (lo + RELATED,ESTABLISHED RETURN -> NEW hashlimit >12/min DROP -> RETURN) before linking INPUT 22/tcp (IPv4+IPv6); skips cleanly if xt_hashlimit is unavailable"
+                ),
+            },
+        );
+    }
+    if paths.skip_host_firewall_cmds {
+        return (
+            true,
+            HardeningStepOutcome {
+                step: "throttle_ssh_port_22_bruteforce".to_owned(),
+                status: "skipped_sandbox".to_owned(),
+                detail: "Sandbox mode: SSH :22 hashlimit guard CLI execution skipped".to_owned(),
+            },
+        );
+    }
+
+    match apply_ssh_22_guard_chain(cfg, &paths.iptables_bin, false).await {
+        SshGuardApplyOutcome::Applied(v4_note) => {
+            let mut notes = vec![v4_note];
+            let mut all_ok = true;
+            if iptables_chain_exists(cfg, &paths.ip6tables_bin, "INPUT").await {
+                match apply_ssh_22_guard_chain(cfg, &paths.ip6tables_bin, true).await {
+                    SshGuardApplyOutcome::Applied(v6_note) => {
+                        notes.push(format!("ip6tables: {v6_note}"));
+                    }
+                    SshGuardApplyOutcome::UnsupportedKernelModule(reason) => {
+                        notes.push(format!("ip6tables skipped (xt_hashlimit): {reason}"));
+                    }
+                    SshGuardApplyOutcome::Error(err) => {
+                        all_ok = false;
+                        notes.push(format!("ip6tables {HARDENING_CHAIN_SSH_22_GUARD}: {err}"));
+                    }
+                }
+            }
+            (
+                all_ok,
+                HardeningStepOutcome {
+                    step: "throttle_ssh_port_22_bruteforce".to_owned(),
+                    status: if all_ok { "applied" } else { "error" }.to_owned(),
+                    detail: sanitize_single_line(&notes.join("; "), 900),
+                },
+            )
+        }
+        SshGuardApplyOutcome::UnsupportedKernelModule(reason) => (
+            false,
+            HardeningStepOutcome {
+                step: "throttle_ssh_port_22_bruteforce".to_owned(),
+                status: "skipped_unsupported_kernel_module".to_owned(),
+                detail: sanitize_single_line(
+                    &format!(
+                        "xt_hashlimit unsupported ({reason}); unlinked chain removed and SSH :22 INPUT left untouched"
+                    ),
+                    900,
+                ),
+            },
+        ),
+        SshGuardApplyOutcome::Error(err) => (
+            false,
+            HardeningStepOutcome {
+                step: "throttle_ssh_port_22_bruteforce".to_owned(),
+                status: "error".to_owned(),
+                detail: sanitize_single_line(
+                    &format!("iptables {HARDENING_CHAIN_SSH_22_GUARD}: {err}"),
+                    900,
+                ),
+            },
+        ),
+    }
+}
+
+enum SshGuardApplyOutcome {
+    Applied(String),
+    UnsupportedKernelModule(String),
+    Error(String),
+}
+
+async fn apply_ssh_22_guard_chain(
+    cfg: &SysOpsAgentConfig,
+    bin: &str,
+    is_ipv6: bool,
+) -> SshGuardApplyOutcome {
+    let chain = HARDENING_CHAIN_SSH_22_GUARD;
+    let port_str = HARDENING_PORT_SSH_22[0].to_string();
+    let jump_rule = ["-p", "tcp", "--dport", &port_str, "-j", chain];
+    let already_linked = iptables_rule_exists(cfg, bin, "INPUT", &jump_rule).await;
+
+    if !iptables_chain_exists(cfg, bin, chain).await
+        && let Err(err) = run_iptables_checked(cfg, bin, &["-N", chain]).await
+    {
+        return SshGuardApplyOutcome::Error(err);
+    }
+
+    // Fast-path idempotency when already linked & containing our hashlimit guard + terminal RETURN
+    // (and zero legacy `-j ACCEPT` rules that would bypass downstream UFW/fail2ban).
+    if already_linked
+        && let Ok(res) = run_sysops_command(
+            cfg,
+            bin,
+            &["-S".to_owned(), chain.to_owned()],
+            &[],
+            HARDENING_CMD_TIMEOUT,
+        )
+        .await
+        && res.success
+        && res.stdout.contains("--hashlimit")
+        && res.stdout.lines().any(|l| l.trim().ends_with("-j RETURN"))
+        && !res.stdout.lines().any(|l| l.trim().ends_with("-j ACCEPT"))
+    {
+        return SshGuardApplyOutcome::Applied(format!("{chain} already active on INPUT 22/tcp"));
+    }
+
+    let primary_rules = build_ssh_22_guard_rules(is_ipv6, false);
+    let fallback_rules = build_ssh_22_guard_rules(is_ipv6, true);
+
+    let staged = stage_ssh_guard_rules(cfg, bin, chain, &primary_rules).await;
+    let stage_result = match staged {
+        Ok(()) => Ok(()),
+        Err(first_err) if is_conntrack_unsupported_error(&first_err) => {
+            stage_ssh_guard_rules(cfg, bin, chain, &fallback_rules).await
+        }
+        Err(err) => Err(err),
+    };
+
+    if let Err(err) = stage_result {
+        // Zero SSH lockout guarantee: flush & delete unlinked chain without touching INPUT;
+        // if previously linked, fail-open with `-j RETURN` so SSH returns cleanly to INPUT/UFW/fail2ban.
+        if let Err(flush_err) = run_iptables_checked(cfg, bin, &["-F", chain]).await {
+            tracing::warn!(chain, error = %flush_err, "failed flushing staged SSH guard chain after error");
+        }
+        if already_linked {
+            if let Err(ret_err) =
+                run_iptables_checked(cfg, bin, &["-A", chain, "-j", "RETURN"]).await
+            {
+                tracing::warn!(chain, error = %ret_err, "failed restoring fail-open RETURN on linked SSH guard chain");
+            }
+        } else if let Err(del_err) = run_iptables_checked(cfg, bin, &["-X", chain]).await {
+            tracing::warn!(chain, error = %del_err, "failed deleting unlinked SSH guard chain after error");
+        }
+        return if is_hashlimit_unsupported_error(&err) {
+            SshGuardApplyOutcome::UnsupportedKernelModule(err)
+        } else {
+            SshGuardApplyOutcome::Error(err)
+        };
+    }
+
+    if let Err(err) = ensure_iptables_rule(cfg, bin, "INPUT", &jump_rule, true).await {
+        return SshGuardApplyOutcome::Error(err);
+    }
+    SshGuardApplyOutcome::Applied(format!(
+        "{chain} (hashlimit 12/min burst 12 -> RETURN) linked from INPUT 22/tcp"
+    ))
+}
+
+async fn stage_ssh_guard_rules(
+    cfg: &SysOpsAgentConfig,
+    bin: &str,
+    chain: &str,
+    rules: &[Vec<String>],
+) -> Result<(), String> {
+    run_iptables_checked(cfg, bin, &["-F", chain]).await?;
+    for rule in rules {
+        let mut args = Vec::with_capacity(rule.len() + 2);
+        args.push("-A");
+        args.push(chain);
+        args.extend(rule.iter().map(String::as_str));
+        run_iptables_checked(cfg, bin, &args).await?;
+    }
+    Ok(())
+}
+
+fn is_conntrack_unsupported_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("conntrack")
+        || lower.contains("no chain/target/match")
+        || lower.contains("couldn't load match")
+        || lower.contains("not supported")
+}
+
+fn is_hashlimit_unsupported_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("hashlimit")
+        || lower.contains("no chain/target/match")
+        || lower.contains("couldn't load match")
+        || lower.contains("xt_hashlimit")
+}
+
+async fn apply_dedicated_chain_with_state_fallback(
+    cfg: &SysOpsAgentConfig,
+    bin: &str,
+    primary: &DedicatedChainPlan,
+    fallback: &DedicatedChainPlan,
+) -> Result<String, String> {
+    match apply_dedicated_chain_policy(cfg, bin, primary).await {
+        Ok(note) => Ok(note),
+        Err(err) if is_conntrack_unsupported_error(&err) => {
+            apply_dedicated_chain_policy(cfg, bin, fallback).await
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Atomically creates/populates a dedicated chain with ALL pass-through `RETURN` rules strictly BEFORE
+/// appending `DROP`, and ONLY THEN ensures an idempotent jump from each parent chain (`INPUT`, `DOCKER-USER`)
+/// per port. Guarantees zero lockout window, zero possibility of `DROP` shadowing `lo`/LAN rules, and zero
+/// bypass of downstream host UFW, fail2ban, or `DOCKER-ISOLATION` chains.
 async fn apply_dedicated_chain_policy(
     cfg: &SysOpsAgentConfig,
     bin: &str,
@@ -783,18 +1226,37 @@ async fn apply_dedicated_chain_policy(
         run_iptables_checked(cfg, bin, &drop_args).await?;
     }
 
-    let port_str = plan.port.to_string();
-    let jump_rule = ["-p", "tcp", "--dport", &port_str, "-j", plan.chain_name];
-    for &parent in &plan.parent_chains {
-        ensure_iptables_rule(cfg, bin, parent, &jump_rule, true).await?;
+    for &port in &plan.ports {
+        let port_str = port.to_string();
+        let jump_rule = ["-p", "tcp", "--dport", &port_str, "-j", plan.chain_name];
+        for &parent in &plan.parent_chains {
+            ensure_iptables_rule(cfg, bin, parent, &jump_rule, true).await?;
+        }
     }
 
     Ok(format!(
-        "{} ({} ACCEPT -> DROP) linked from {}",
+        "{} ({} RETURN -> DROP, {} port(s)) linked from {}",
         plan.chain_name,
         plan.accept_rules.len(),
+        plan.ports.len(),
         plan.parent_chains.join("+")
     ))
+}
+
+async fn iptables_rule_exists(
+    cfg: &SysOpsAgentConfig,
+    bin: &str,
+    chain: &str,
+    rule_args: &[&str],
+) -> bool {
+    let mut check_args = Vec::with_capacity(rule_args.len() + 2);
+    check_args.push("-C".to_owned());
+    check_args.push(chain.to_owned());
+    check_args.extend(rule_args.iter().map(|s| (*s).to_owned()));
+    matches!(
+        run_sysops_command(cfg, bin, &check_args, &[], HARDENING_CMD_TIMEOUT).await,
+        Ok(res) if res.success
+    )
 }
 
 fn expected_dedicated_chain_lines(plan: &DedicatedChainPlan) -> Vec<String> {

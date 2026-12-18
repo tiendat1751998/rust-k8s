@@ -189,6 +189,7 @@ pub async fn enroll_agent(
     headers: HeaderMap,
     Json(payload): Json<AgentEnrollRequest>,
 ) -> Result<impl IntoResponse, AppError> {
+    state.ingress_rl.check_agent_enroll(ip_addr)?;
     require_ca_signer(&state)?;
     let raw_token = extract_bearer_raw(&headers)?;
     let ws_id = parse_enroll_token(raw_token)

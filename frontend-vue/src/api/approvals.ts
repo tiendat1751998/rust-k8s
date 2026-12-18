@@ -153,6 +153,7 @@ const APPROVAL_ACTION_LABELS: Record<string, string> = {
   'host.capability_lease.grant': 'Grant Node Capability Lease',
   'host.k8s_rescue.etcd_recover': 'Recover Corrupt Etcd Data Dir',
   'host.security_hardening.apply': 'Apply Host Security Hardening',
+  'vault.secret.rotate': 'Rotate Vault Secret',
 };
 
 export function formatApprovalActionLabel(actionKind: string | null | undefined): string {
@@ -762,6 +763,9 @@ export interface HostSecurityHardeningApprovalInput {
   close_docker_tcp_2375: boolean;
   restrict_redis_6379_to_local_and_lan: boolean;
   ensure_lan_safe_host_firewall: boolean;
+  lock_down_exposed_internal_services?: boolean;
+  restrict_k8s_control_ports_to_lan?: boolean;
+  throttle_ssh_port_22_bruteforce?: boolean;
 }
 
 /**
@@ -824,7 +828,9 @@ export function buildK8sEtcdRecoverApprovalPayload(
 }
 
 /**
- * Canonical `host.security_hardening.apply` 4-Eyes payload (`v20_host_security_hardening_apply`).
+ * Canonical `host.security_hardening.apply` 4-Eyes payload (`v20_host_security_hardening_apply`
+ * and Stage 11 `v21_host_security_hardening_v2_apply`).
+ * Inserts Stage 11 keys strictly when truthy so `v20` canonical JSON & SHA-256 remain byte-identical.
  */
 export function buildHostSecurityHardeningApprovalPayload(
   input: HostSecurityHardeningApprovalInput,
@@ -833,14 +839,28 @@ export function buildHostSecurityHardeningApprovalPayload(
   const closeDocker = Boolean(input.close_docker_tcp_2375);
   const restrictRedis = Boolean(input.restrict_redis_6379_to_local_and_lan);
   const ensureFirewall = Boolean(input.ensure_lan_safe_host_firewall);
-  if (!closeDocker && !restrictRedis && !ensureFirewall) {
+  const lockInternal = Boolean(input.lock_down_exposed_internal_services);
+  const restrictK8s = Boolean(input.restrict_k8s_control_ports_to_lan);
+  const throttleSsh = Boolean(input.throttle_ssh_port_22_bruteforce);
+  if (
+    !closeDocker &&
+    !restrictRedis &&
+    !ensureFirewall &&
+    !lockInternal &&
+    !restrictK8s &&
+    !throttleSsh
+  ) {
     throw new Error('At least one host security hardening action must be enabled');
   }
-  return {
+  const payload: Record<string, unknown> = {
     node_id: nodeId,
     dry_run: Boolean(input.dry_run),
     close_docker_tcp_2375: closeDocker,
     restrict_redis_6379_to_local_and_lan: restrictRedis,
     ensure_lan_safe_host_firewall: ensureFirewall,
   };
+  if (lockInternal) payload.lock_down_exposed_internal_services = true;
+  if (restrictK8s) payload.restrict_k8s_control_ports_to_lan = true;
+  if (throttleSsh) payload.throttle_ssh_port_22_bruteforce = true;
+  return payload;
 }

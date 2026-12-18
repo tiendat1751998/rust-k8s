@@ -415,6 +415,7 @@ async fn class1_docker_metadata_populated_when_available_and_degrades_gracefully
             include_docker: true,
         },
         proc_root.clone(),
+        tmp.path().to_path_buf(),
         &[],
         &docker,
     )
@@ -436,6 +437,7 @@ async fn class1_docker_metadata_populated_when_available_and_degrades_gracefully
             include_docker: true,
         },
         proc_root,
+        tmp.path().to_path_buf(),
         &[],
         &docker,
     )
@@ -793,6 +795,7 @@ async fn class2_adversarial_symlink_system_path_injection_redaction_and_zero_sys
             include_docker: false,
         },
         proc_root,
+        tmp.path().to_path_buf(),
         &[],
         &DockerOps::unavailable(),
     )
@@ -858,6 +861,7 @@ async fn class2_empty_systemd_allowlist_spawns_zero_subprocesses_and_allowlisted
             include_docker: false,
         },
         proc_root.clone(),
+        tmp.path().to_path_buf(),
         &[],
         &DockerOps::unavailable(),
         Some(&script_path.to_string_lossy()),
@@ -879,6 +883,7 @@ async fn class2_empty_systemd_allowlist_spawns_zero_subprocesses_and_allowlisted
             include_docker: false,
         },
         proc_root.clone(),
+        tmp.path().to_path_buf(),
         &units,
         &DockerOps::unavailable(),
         Some(&script_path.to_string_lossy()),
@@ -936,6 +941,7 @@ async fn class2_empty_systemd_allowlist_spawns_zero_subprocesses_and_allowlisted
             include_docker: false,
         },
         proc_root.clone(),
+        tmp.path().to_path_buf(),
         &multi_units,
         &DockerOps::unavailable(),
         Some(&multi_script.to_string_lossy()),
@@ -964,6 +970,7 @@ async fn class2_empty_systemd_allowlist_spawns_zero_subprocesses_and_allowlisted
             include_docker: false,
         },
         proc_root,
+        tmp.path().to_path_buf(),
         &["a.service".to_owned()],
         &DockerOps::unavailable(),
         Some(

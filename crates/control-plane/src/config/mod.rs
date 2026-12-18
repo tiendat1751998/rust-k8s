@@ -24,7 +24,10 @@ use sha2::Sha256;
 use url::Url;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-pub use auth::{AuthConfig, JwtAndTotpConfig, JwtKeyConfig, OidcProviderConfig};
+pub use auth::{
+    AuthConfig, INGRESS_RATE_LIMIT_WINDOW, JwtAndTotpConfig, JwtKeyConfig, OidcProviderConfig,
+    SECURITY_INCIDENT_DISPATCH_TIMEOUT,
+};
 pub use aws::{AwsEnvConfig, CryptoBackend, CryptoConfig};
 pub use ha::{HaConfig, HaMode};
 pub use migrator_cli::MigratorCliConfig;

@@ -174,6 +174,23 @@ fn collect_diffs(path: &str, expected: &Value, actual: &Value, out: &mut Vec<Dri
     }
 }
 
+struct CriticalHidsNotification {
+    incident_id: IncidentId,
+    title: String,
+    summary: String,
+    opened_at: DateTime<Utc>,
+    raw_settings: Option<Value>,
+}
+
+fn is_critical_hids_drift_path(path: &str) -> bool {
+    path == "fim_files"
+        || path.starts_with("fim_files.")
+        || path == "wildcard_listeners"
+        || path.starts_with("wildcard_listeners.")
+        || path == "privileged_containers"
+        || path.starts_with("privileged_containers.")
+}
+
 fn canonical_sha256_value(val: &Value) -> Result<String, AppError> {
     let bytes = serde_json::to_vec(val)
         .map_err(|_| AppError::new(ErrorCode::InternalError, "failed to encode baseline JSON"))?;
@@ -583,6 +600,7 @@ pub async fn check_drift(
     let cluster_opt = (payload.target_kind == DriftTargetKind::Cluster)
         .then(|| ClusterId::from_uuid(payload.target_id));
     let mut post_events = Vec::new();
+    let mut critical_hids_notify: Option<CriticalHidsNotification> = None;
 
     let saved_row = if let Some(ex) = existing {
         let base_id: Uuid = ex.try_get("id")?;
@@ -598,45 +616,110 @@ pub async fn check_drift(
             ("in_sync", Value::Array(Vec::new()))
         } else {
             let diffs = compute_json_diffs(&base_json, &observed_json);
+            let is_critical_hids = diffs.iter().any(|d| is_critical_hids_drift_path(&d.path));
+            let severity_enum = if is_critical_hids {
+                AlertSeverity::Critical
+            } else {
+                AlertSeverity::Warning
+            };
             let diff_val = serde_json::to_value(&diffs).unwrap_or_else(|_| json!([]));
             let inc_cand = IncidentId::new_v4();
-            let title = format!(
-                "Configuration drift detected on '{}' ({})",
-                target_name,
-                payload.target_kind.as_str()
-            );
-            let summary = format!(
-                "{} configuration difference(s) detected against approved baseline ({})",
-                diffs.len(),
-                &observed_sha[..12]
-            );
+            let title = if is_critical_hids {
+                format!(
+                    "Critical host integrity/exposure tamper detected on '{}' ({})",
+                    target_name,
+                    payload.target_kind.as_str()
+                )
+            } else {
+                format!(
+                    "Configuration drift detected on '{}' ({})",
+                    target_name,
+                    payload.target_kind.as_str()
+                )
+            };
+            let summary = if is_critical_hids {
+                format!(
+                    "{} baseline difference(s) including FIM/wildcard-listener/privileged-container tamper ({})",
+                    diffs.len(),
+                    &observed_sha[..12]
+                )
+            } else {
+                format!(
+                    "{} configuration difference(s) detected against approved baseline ({})",
+                    diffs.len(),
+                    &observed_sha[..12]
+                )
+            };
+            let prev_severity: Option<AlertSeverity> = sqlx::query_scalar::<_, String>(
+                "SELECT severity FROM incidents \
+                 WHERE workspace_id = $1 AND fingerprint = $2 AND status <> 'resolved' \
+                 LIMIT 1",
+            )
+            .bind(ws.workspace_id.as_uuid())
+            .bind(&fp)
+            .fetch_optional(&mut *tx2)
+            .await?
+            .and_then(|s| s.parse::<AlertSeverity>().ok());
+
             let inc_row = sqlx::query(
                 "INSERT INTO incidents \
                  (id, workspace_id, rule_id, node_id, fingerprint, severity, status, title, summary, opened_at) \
-                 VALUES ($1, $2, NULL, $3, $4, 'warning', 'open', $5, $6, now()) \
+                 VALUES ($1, $2, NULL, $3, $4, $5, 'open', $6, $7, now()) \
                  ON CONFLICT (workspace_id, fingerprint) WHERE status <> 'resolved' \
-                 DO UPDATE SET title = EXCLUDED.title, summary = EXCLUDED.summary \
-                 RETURNING id, (xmax = 0) AS inserted",
+                 DO UPDATE SET \
+                     severity = CASE WHEN EXCLUDED.severity = 'critical' THEN 'critical' ELSE incidents.severity END, \
+                     title = EXCLUDED.title, \
+                     summary = EXCLUDED.summary \
+                 RETURNING id, opened_at, (xmax = 0) AS inserted",
             )
             .bind(inc_cand.as_uuid())
             .bind(ws.workspace_id.as_uuid())
             .bind(node_opt.map(|n| n.as_uuid()))
             .bind(&fp)
+            .bind(severity_enum.as_str())
             .bind(&title)
             .bind(&summary)
             .fetch_one(&mut *tx2)
             .await?;
             let inc_id = IncidentId::from_uuid(inc_row.try_get("id")?);
+            let opened_at: DateTime<Utc> = inc_row.try_get("opened_at")?;
             let inserted: bool = inc_row.try_get("inserted")?;
-            if inserted {
+            let escalated_to_critical =
+                is_critical_hids && prev_severity != Some(AlertSeverity::Critical);
+            if inserted || escalated_to_critical {
                 post_events.push(SystemEvent::IncidentFired(IncidentEventPayload {
                     workspace_id: ws.workspace_id,
                     incident_id: inc_id,
                     rule_id: None,
                     node_id: node_opt,
-                    severity: AlertSeverity::Warning,
+                    severity: severity_enum,
                     fingerprint: fp.clone(),
                 }));
+            }
+            if is_critical_hids && (inserted || escalated_to_critical) {
+                let in_cooldown =
+                    crate::alerts::security_incidents::is_security_incident_in_cooldown_in_tx(
+                        &mut tx2,
+                        ws.workspace_id,
+                        &fp,
+                        inc_id,
+                        state.config.auth.security_incident_notify_cooldown_secs,
+                    )
+                    .await?;
+                if !in_cooldown {
+                    let ws_settings_opt: Option<sqlx::types::Json<Value>> =
+                        sqlx::query_scalar("SELECT settings FROM workspaces WHERE id = $1")
+                            .bind(ws.workspace_id.as_uuid())
+                            .fetch_optional(&mut *tx2)
+                            .await?;
+                    critical_hids_notify = Some(CriticalHidsNotification {
+                        incident_id: inc_id,
+                        title,
+                        summary,
+                        opened_at,
+                        raw_settings: Some(ws_settings_opt.map_or_else(|| json!({}), |j| j.0)),
+                    });
+                }
             }
             ("drifted", diff_val)
         };
@@ -716,6 +799,23 @@ pub async fn check_drift(
             state.config.ha.internal_mesh_secret(),
             state.config.ha.is_cluster(),
             ev,
+        )
+        .await;
+    }
+
+    if let Some(notif) = critical_hids_notify {
+        crate::alerts::security_incidents::dispatch_security_incident_notifications(
+            &state,
+            ws.workspace_id,
+            notif.incident_id,
+            node_opt,
+            fp,
+            crate::alerts::security_incidents::SecurityIncidentKind::HostFimOrExposureTamper,
+            notif.title,
+            notif.summary,
+            Some(dto.target_name.clone()),
+            notif.opened_at,
+            notif.raw_settings,
         )
         .await;
     }

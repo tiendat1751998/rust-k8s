@@ -232,6 +232,7 @@ pub async fn login(
     let verified = verify_password_or_dummy(pw, Some(&slot.password_hash)).await?;
 
     if !verified {
+        let locked_now = slot.locked_until.is_some_and(|u| u > Utc::now());
         record_failed_auth_audit(
             &state.pool,
             state.audit_chain_key.as_bytes(),
@@ -244,10 +245,29 @@ pub async fn login(
             serde_json::json!({
                 "reason": "invalid_password",
                 "failed_count": slot.failed_login_count,
-                "locked": slot.locked_until.is_some_and(|u| u > Utc::now()),
+                "locked": locked_now,
             }),
         )
         .await?;
+        if locked_now {
+            let ip_text = ip_addr
+                .map(|ip| ip.to_string())
+                .unwrap_or_else(|| "unknown".to_owned());
+            crate::alerts::security_incidents::emit_security_incident_for_user(
+                &state,
+                user_id,
+                is_superadmin,
+                None,
+                crate::alerts::security_incidents::SecurityIncidentKind::AuthLoginLockedOut,
+                format!("security:auth-lockout:{user_id}"),
+                format!("Account lockout triggered for user {user_id}"),
+                format!(
+                    "Account reached {} failed password login attempts from IP {ip_text} and was locked.",
+                    slot.failed_login_count
+                ),
+            )
+            .await;
+        }
         return Err(AppError::new(
             ErrorCode::Unauthorized,
             "invalid email or password",
@@ -299,6 +319,8 @@ pub async fn login(
         workspace_id,
         role,
         payload.remember_session,
+        ip_addr,
+        &headers,
     )
     .await
 }
@@ -532,6 +554,8 @@ pub async fn login_mfa(
         workspace_id,
         role,
         claims.remember.unwrap_or(false),
+        ip_addr,
+        &headers,
     )
     .await
 }

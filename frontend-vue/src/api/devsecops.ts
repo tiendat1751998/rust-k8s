@@ -85,6 +85,60 @@ export interface CertRadarScanSummary {
 export type DriftTargetKind = 'node' | 'cluster';
 export type DriftStatus = 'in_sync' | 'drifted' | 'pending' | 'error';
 
+export interface FimFileDigest {
+  present: boolean;
+  sha256?: string | null;
+  uid?: number | null;
+  gid?: number | null;
+  mode_octal?: string | null;
+  size_bytes?: number | null;
+}
+
+export interface HostBaselineSnapshotDto {
+  kernel_release?: string;
+  os_arch?: string;
+  sysctl?: Record<string, string>;
+  systemd_units?: Record<string, string>;
+  docker_server_version?: string | null;
+  docker_storage_driver?: string | null;
+  docker_cgroup_driver?: string | null;
+  fim_files?: Record<string, FimFileDigest>;
+  wildcard_listeners?: string[];
+  privileged_containers?: string[];
+  [key: string]: unknown;
+}
+
+export const DRIFT_DIFF_CATEGORY = {
+  FIM_TAMPER: 'fim_tamper',
+  WILDCARD_PORT: 'wildcard_port',
+  PRIVILEGED_CONTAINER: 'privileged_container',
+  CONFIG_DRIFT: 'config_drift',
+} as const;
+
+export type DriftDiffCategory =
+  (typeof DRIFT_DIFF_CATEGORY)[keyof typeof DRIFT_DIFF_CATEGORY];
+
+export const DRIFT_DIFF_SEVERITY = {
+  CRITICAL: 'critical',
+  WARNING: 'warning',
+} as const;
+
+export type DriftDiffSeverity =
+  (typeof DRIFT_DIFF_SEVERITY)[keyof typeof DRIFT_DIFF_SEVERITY];
+
+export interface DriftDiffClassification {
+  category: DriftDiffCategory;
+  label: string;
+  severity: DriftDiffSeverity;
+}
+
+export interface HidsBaselineSummary {
+  hasAny: boolean;
+  fimFileCount: number | null;
+  wildcardListenerCount: number | null;
+  privilegedContainerCount: number | null;
+}
+
 export interface DriftDiffEntry {
   path: string;
   expected: unknown;
@@ -99,9 +153,9 @@ export interface DriftBaselineDto {
   cluster_id?: string | null;
   target_name: string;
   baseline_sha256: string;
-  baseline_json: Record<string, unknown>;
+  baseline_json: HostBaselineSnapshotDto;
   last_observed_sha256?: string | null;
-  last_observed_json?: Record<string, unknown> | null;
+  last_observed_json?: HostBaselineSnapshotDto | null;
   last_diff_json?: DriftDiffEntry[] | null;
   drift_status: DriftStatus | string;
   last_error?: string | null;
@@ -218,6 +272,76 @@ export function parseDriftDiffEntries(raw: unknown): DriftDiffEntry[] {
     }
   }
   return entries;
+}
+
+export function classifyDriftDiffPath(path: string): DriftDiffClassification {
+  const norm = path.trim();
+  if (norm === 'fim_files' || norm.startsWith('fim_files.')) {
+    return {
+      category: DRIFT_DIFF_CATEGORY.FIM_TAMPER,
+      label: 'Critical FIM Tamper',
+      severity: DRIFT_DIFF_SEVERITY.CRITICAL,
+    };
+  }
+  if (
+    norm === 'wildcard_listeners' ||
+    norm.startsWith('wildcard_listeners.') ||
+    norm.startsWith('wildcard_listeners[')
+  ) {
+    return {
+      category: DRIFT_DIFF_CATEGORY.WILDCARD_PORT,
+      label: 'Wildcard Port Drift',
+      severity: DRIFT_DIFF_SEVERITY.CRITICAL,
+    };
+  }
+  if (
+    norm === 'privileged_containers' ||
+    norm.startsWith('privileged_containers.') ||
+    norm.startsWith('privileged_containers[')
+  ) {
+    return {
+      category: DRIFT_DIFF_CATEGORY.PRIVILEGED_CONTAINER,
+      label: 'Privileged Container',
+      severity: DRIFT_DIFF_SEVERITY.CRITICAL,
+    };
+  }
+  return {
+    category: DRIFT_DIFF_CATEGORY.CONFIG_DRIFT,
+    label: 'Config Drift',
+    severity: DRIFT_DIFF_SEVERITY.WARNING,
+  };
+}
+
+export function extractHidsBaselineSummary(
+  snapshot: HostBaselineSnapshotDto | null | undefined,
+): HidsBaselineSummary {
+  if (!snapshot || typeof snapshot !== 'object') {
+    return {
+      hasAny: false,
+      fimFileCount: null,
+      wildcardListenerCount: null,
+      privilegedContainerCount: null,
+    };
+  }
+  const fimFileCount =
+    snapshot.fim_files && typeof snapshot.fim_files === 'object' && !Array.isArray(snapshot.fim_files)
+      ? Object.keys(snapshot.fim_files).length
+      : null;
+  const wildcardListenerCount = Array.isArray(snapshot.wildcard_listeners)
+    ? snapshot.wildcard_listeners.length
+    : null;
+  const privilegedContainerCount = Array.isArray(snapshot.privileged_containers)
+    ? snapshot.privileged_containers.length
+    : null;
+  return {
+    hasAny:
+      fimFileCount !== null ||
+      wildcardListenerCount !== null ||
+      privilegedContainerCount !== null,
+    fimFileCount,
+    wildcardListenerCount,
+    privilegedContainerCount,
+  };
 }
 
 export function buildDriftAcceptApprovalPayload(

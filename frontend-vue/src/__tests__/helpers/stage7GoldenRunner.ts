@@ -70,7 +70,7 @@ export interface GoldenVectorsFile {
 
 export interface GoldenVector {
   id: string;
-  stage: 'stage3' | 'stage5' | 'stage6' | 'stage8' | 'stage9' | 'stage10';
+  stage: 'stage3' | 'stage5' | 'stage6' | 'stage8' | 'stage9' | 'stage10' | 'stage11';
   action_kind: string;
   target_id: string;
   rust_handler_ref: string;
@@ -108,6 +108,7 @@ export const STAGE7_GOLDEN_VECTOR_IDS = [
   'v18_node_capability_lease_grant',
   'v19_k8s_etcd_corrupt_recovery',
   'v20_host_security_hardening_apply',
+  'v21_host_security_hardening_v2_apply',
 ] as const;
 
 export type Stage7GoldenVectorId = (typeof STAGE7_GOLDEN_VECTOR_IDS)[number];
@@ -545,7 +546,8 @@ async function buildPayloadForVector(v: GoldenVector): Promise<Record<string, un
       });
     }
 
-    case 'v20_host_security_hardening_apply': {
+    case 'v20_host_security_hardening_apply':
+    case 'v21_host_security_hardening_v2_apply': {
       return buildHostSecurityHardeningApprovalPayload({
         node_id: reqStr(inp, 'node_id', 'nodeId'),
         dry_run: reqBool(inp, 'dry_run', 'dryRun'),
@@ -559,6 +561,21 @@ async function buildPayloadForVector(v: GoldenVector): Promise<Record<string, un
           inp,
           'ensure_lan_safe_host_firewall',
           'ensureLanSafeHostFirewall',
+        ),
+        lock_down_exposed_internal_services: optBool(
+          inp,
+          'lock_down_exposed_internal_services',
+          'lockDownExposedInternalServices',
+        ),
+        restrict_k8s_control_ports_to_lan: optBool(
+          inp,
+          'restrict_k8s_control_ports_to_lan',
+          'restrictK8sControlPortsToLan',
+        ),
+        throttle_ssh_port_22_bruteforce: optBool(
+          inp,
+          'throttle_ssh_port_22_bruteforce',
+          'throttleSshPort22Bruteforce',
         ),
       });
     }

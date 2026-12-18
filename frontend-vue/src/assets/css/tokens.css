@@ -82,6 +82,8 @@
   --color-status-offline: #fb7185;
   --color-status-offline-bg: rgba(244, 63, 94, 0.14);
   --color-status-offline-border: rgba(244, 63, 94, 0.34);
+  --status-crit: var(--color-status-offline);
+  --status-warn: var(--color-status-warning);
 
   /* Telemetry Meter Tracks & Gradient Fills */
   --bg-meter-track: rgba(255, 255, 255, 0.10);
@@ -387,6 +389,8 @@
   --color-status-offline: #be123c;
   --color-status-offline-bg: rgba(225, 29, 72, 0.10);
   --color-status-offline-border: rgba(225, 29, 72, 0.28);
+  --status-crit: var(--color-status-offline);
+  --status-warn: var(--color-status-warning);
 
   /* Light Meter Tracks & Gradient Fills */
   --bg-meter-track: rgba(9, 9, 11, 0.08);

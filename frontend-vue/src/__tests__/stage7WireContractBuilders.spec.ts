@@ -731,6 +731,35 @@ async function buildSelfContainedGoldenVectors(): Promise<GoldenVectorsFile> {
         restrict_redis_6379_to_local_and_lan: true,
       },
     }),
+    await makeVector({
+      id: 'v21_host_security_hardening_v2_apply',
+      stage: 'stage11',
+      action_kind: ACTION_HOST_SECURITY_HARDENING,
+      target_id: NODE_ID,
+      rust_handler_ref:
+        'crates/control-plane/src/approvals/stage10_payloads.rs::build_host_security_hardening_approval_payload',
+      ts_builder_fn: 'api/approvals.ts#buildHostSecurityHardeningApprovalPayload',
+      builder_inputs: {
+        node_id: NODE_ID,
+        dry_run: false,
+        close_docker_tcp_2375: true,
+        restrict_redis_6379_to_local_and_lan: true,
+        ensure_lan_safe_host_firewall: true,
+        lock_down_exposed_internal_services: true,
+        restrict_k8s_control_ports_to_lan: true,
+        throttle_ssh_port_22_bruteforce: true,
+      },
+      expected_payload: {
+        close_docker_tcp_2375: true,
+        dry_run: false,
+        ensure_lan_safe_host_firewall: true,
+        lock_down_exposed_internal_services: true,
+        node_id: NODE_ID,
+        restrict_k8s_control_ports_to_lan: true,
+        restrict_redis_6379_to_local_and_lan: true,
+        throttle_ssh_port_22_bruteforce: true,
+      },
+    }),
   ];
 
   return {
@@ -745,11 +774,11 @@ async function buildSelfContainedGoldenVectors(): Promise<GoldenVectorsFile> {
   };
 }
 
-describe('Stage 7/8/9/10 — Canonical 4-Eyes / Step-Up Wire Golden Vector Runner (v01..v20)', () => {
-  it('Class 1: Evaluates all 20 canonical builders (v01..v20) with exact payload, compact UTF-8 canonical JSON, and 64-hex SHA-256 parity', async () => {
+describe('Stage 7/8/9/10/11 — Canonical 4-Eyes / Step-Up Wire Golden Vector Runner (v01..v21)', () => {
+  it('Class 1: Evaluates all 21 canonical builders (v01..v21) with exact payload, compact UTF-8 canonical JSON, and 64-hex SHA-256 parity', async () => {
     const file = await buildSelfContainedGoldenVectors();
     expect(file.schema_version).toBe(1);
-    expect(file.vectors).toHaveLength(20);
+    expect(file.vectors).toHaveLength(21);
     expect(file.vectors.map((v) => v.id)).toEqual([...STAGE7_GOLDEN_VECTOR_IDS]);
 
     for (const vector of file.vectors) {
@@ -1337,12 +1366,72 @@ describe('Stage 7/8/9/10 — Canonical 4-Eyes / Step-Up Wire Golden Vector Runne
       'Apply Host Security Hardening',
     );
   });
+
+  it('Class 1 & 2 (v20 & v21): Stage 11 hardening builder preserves v20 byte-parity when Stage 11 flags are false/omitted and emits exact sorted v21 canonical JSON + SHA-256 when enabled', async () => {
+    const v20Omitted = buildHostSecurityHardeningApprovalPayload({
+      node_id: NODE_ID,
+      dry_run: false,
+      close_docker_tcp_2375: true,
+      restrict_redis_6379_to_local_and_lan: true,
+      ensure_lan_safe_host_firewall: true,
+    });
+    const v20ExplicitFalse = buildHostSecurityHardeningApprovalPayload({
+      node_id: NODE_ID,
+      dry_run: false,
+      close_docker_tcp_2375: true,
+      restrict_redis_6379_to_local_and_lan: true,
+      ensure_lan_safe_host_firewall: true,
+      lock_down_exposed_internal_services: false,
+      restrict_k8s_control_ports_to_lan: false,
+      throttle_ssh_port_22_bruteforce: false,
+    });
+    const expectedV20Json =
+      '{"close_docker_tcp_2375":true,"dry_run":false,"ensure_lan_safe_host_firewall":true,"node_id":"11111111-1111-4111-8111-111111111101","restrict_redis_6379_to_local_and_lan":true}';
+    expect(canonicalJsonStringify(v20Omitted)).toBe(expectedV20Json);
+    expect(canonicalJsonStringify(v20ExplicitFalse)).toBe(expectedV20Json);
+    expect(await computeCanonicalSha256Hex(v20ExplicitFalse)).toBe(
+      'd70a197a1fbd4113a148384b691bf282f8b5ed8d4556531b36f2a06317766d89',
+    );
+
+    const v21AllSix = buildHostSecurityHardeningApprovalPayload({
+      node_id: NODE_ID,
+      dry_run: false,
+      close_docker_tcp_2375: true,
+      restrict_redis_6379_to_local_and_lan: true,
+      ensure_lan_safe_host_firewall: true,
+      lock_down_exposed_internal_services: true,
+      restrict_k8s_control_ports_to_lan: true,
+      throttle_ssh_port_22_bruteforce: true,
+    });
+    const expectedV21Json =
+      '{"close_docker_tcp_2375":true,"dry_run":false,"ensure_lan_safe_host_firewall":true,"lock_down_exposed_internal_services":true,"node_id":"11111111-1111-4111-8111-111111111101","restrict_k8s_control_ports_to_lan":true,"restrict_redis_6379_to_local_and_lan":true,"throttle_ssh_port_22_bruteforce":true}';
+    expect(canonicalJsonStringify(v21AllSix)).toBe(expectedV21Json);
+    const v21Sha = await computeCanonicalSha256Hex(v21AllSix);
+    expect(v21Sha).toMatch(SHA256_HEX_RE);
+    expect(v21Sha).not.toBe('d70a197a1fbd4113a148384b691bf282f8b5ed8d4556531b36f2a06317766d89');
+    // Independent WebCrypto digest check over the exact UTF-8 expected JSON
+    const independentDigest = await sha256HexUtf8(expectedV21Json);
+    expect(v21Sha).toBe(independentDigest);
+
+    // Enabling ONLY a Stage 11 toggle must succeed without requiring Stage 10 toggles
+    const onlySshThrottle = buildHostSecurityHardeningApprovalPayload({
+      node_id: NODE_ID,
+      dry_run: true,
+      close_docker_tcp_2375: false,
+      restrict_redis_6379_to_local_and_lan: false,
+      ensure_lan_safe_host_firewall: false,
+      throttle_ssh_port_22_bruteforce: true,
+    });
+    expect(canonicalJsonStringify(onlySshThrottle)).toBe(
+      '{"close_docker_tcp_2375":false,"dry_run":true,"ensure_lan_safe_host_firewall":false,"node_id":"11111111-1111-4111-8111-111111111101","restrict_redis_6379_to_local_and_lan":false,"throttle_ssh_port_22_bruteforce":true}',
+    );
+  });
 });
 
 const sharedGoldenFixture = rawGoldenFixture as unknown as GoldenVectorsFile;
 
-describe('Stage 7/8/9/10 — Shared Rust-Generated Golden Fixture Parity (v01..v20)', () => {
-  it('Class 1: Shared fixture has schema_version === 1 and all 20 canonical vector IDs (v01..v20) with zero silent skips', async () => {
+describe('Stage 7/8/9/10/11 — Shared Rust-Generated Golden Fixture Parity (v01..v21)', () => {
+  it('Class 1: Shared fixture has schema_version === 1 and all 21 canonical vector IDs (v01..v21) with zero silent skips', async () => {
     const selfContained = await buildSelfContainedGoldenVectors();
     const selfContainedById = new Map(selfContained.vectors.map((v) => [v.id, v]));
 
@@ -1359,20 +1448,25 @@ describe('Stage 7/8/9/10 — Shared Rust-Generated Golden Fixture Parity (v01..v
     for (const v of sharedGoldenFixture.vectors) {
       const registered = selfContainedById.get(v.id);
       expect(registered, `missing self-contained golden registration for ${v.id}`).toBeDefined();
-      if (v.stage === 'stage8' || v.stage === 'stage9' || v.stage === 'stage10') {
+      if (
+        v.stage === 'stage8' ||
+        v.stage === 'stage9' ||
+        v.stage === 'stage10' ||
+        v.stage === 'stage11'
+      ) {
         expect(v.expected_canonical_json).toBe(registered!.expected_canonical_json);
         expect(v.expected_sha256_hex).toBe(registered!.expected_sha256_hex);
       }
     }
   });
 
-  it('Class 3: Concurrent parallel evaluation across all 20 shared golden vectors is 100% deterministic and free of shared-state races', async () => {
+  it('Class 3: Concurrent parallel evaluation across all shared golden vectors is 100% deterministic and free of shared-state races', async () => {
     const [run1, run2] = await Promise.all([
       Promise.all(sharedGoldenFixture.vectors.map((v) => evaluateGoldenVector(v))),
       Promise.all(sharedGoldenFixture.vectors.map((v) => evaluateGoldenVector(v))),
     ]);
-    expect(run1).toHaveLength(20);
-    expect(run2).toHaveLength(20);
+    expect(run1).toHaveLength(sharedGoldenFixture.vectors.length);
+    expect(run2).toHaveLength(sharedGoldenFixture.vectors.length);
     for (let i = 0; i < sharedGoldenFixture.vectors.length; i += 1) {
       const expected = sharedGoldenFixture.vectors[i];
       expect(run1[i].sha256_hex).toBe(expected.expected_sha256_hex);

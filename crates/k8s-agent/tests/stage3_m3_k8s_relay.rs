@@ -817,7 +817,7 @@ mod tls_e2e {
     use common::P256SigningKey;
     use rcgen::{
         BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose,
-        IsCa, Issuer, KeyUsagePurpose, SanType,
+        IsCa, Issuer, KeyIdMethod, KeyUsagePurpose, SanType, SerialNumber,
     };
     use rustls::RootCertStore;
     use rustls::server::WebPkiClientVerifier;
@@ -855,6 +855,8 @@ mod tls_e2e {
         let mut ca_params = CertificateParams::default();
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        ca_params.serial_number = Some(SerialNumber::from(1_u64));
+        ca_params.key_identifier_method = KeyIdMethod::PreSpecified(ca_kp.subject_key_id());
         let mut ca_dn = DistinguishedName::new();
         ca_dn.push(DnType::CommonName, "k8s-test-ca");
         ca_params.distinguished_name = ca_dn;
@@ -865,16 +867,26 @@ mod tls_e2e {
 
         let srv_kp = P256SigningKey::generate().unwrap();
         let mut srv_params = CertificateParams::default();
+        srv_params.is_ca = IsCa::NoCa;
         srv_params.subject_alt_names = vec![
             SanType::IpAddress(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
             SanType::DnsName("localhost".try_into().unwrap()),
         ];
+        srv_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         srv_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        srv_params.use_authority_key_identifier_extension = true;
+        srv_params.serial_number = Some(SerialNumber::from(2_u64));
+        srv_params.key_identifier_method = KeyIdMethod::PreSpecified(srv_kp.subject_key_id());
         let srv_cert = srv_params.signed_by(&srv_kp, &issuer).unwrap();
 
         let cli_kp = P256SigningKey::generate().unwrap();
         let mut cli_params = CertificateParams::default();
+        cli_params.is_ca = IsCa::NoCa;
+        cli_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         cli_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        cli_params.use_authority_key_identifier_extension = true;
+        cli_params.serial_number = Some(SerialNumber::from(3_u64));
+        cli_params.key_identifier_method = KeyIdMethod::PreSpecified(cli_kp.subject_key_id());
         let mut cli_dn = DistinguishedName::new();
         cli_dn.push(DnType::CommonName, "k8s-admin-client");
         cli_params.distinguished_name = cli_dn;
@@ -901,15 +913,16 @@ mod tls_e2e {
         Fut: std::future::Future<Output = StubUpstreamResponse> + Send + 'static,
     {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let builder = rustls::ServerConfig::builder_with_provider(provider)
+        let builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
             .with_safe_default_protocol_versions()
             .unwrap();
         let builder = if require_mtls {
             let mut roots = RootCertStore::empty();
             roots.add(parse_first_cert(&fixture.ca_pem)).unwrap();
-            let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
-                .build()
-                .unwrap();
+            let verifier =
+                WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
+                    .build()
+                    .unwrap();
             builder.with_client_cert_verifier(verifier)
         } else {
             builder.with_no_client_auth()

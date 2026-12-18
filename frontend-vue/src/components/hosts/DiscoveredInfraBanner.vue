@@ -120,15 +120,165 @@ function canOnboardKind(kind: HostDiscoveryItemDto['kind']): boolean {
   return false;
 }
 
+const resolvedHosts = computed<readonly HostSummaryDto[]>(() =>
+  props.hosts && props.hosts.length > 0 ? props.hosts : onboardHostsFallback.value,
+);
+
+const HARDENING_RISK_KINDS: ReadonlySet<string> = new Set([
+  DISCOVERY_ITEM_KIND.UNAUTH_DOCKER_TCP_2375,
+  DISCOVERY_ITEM_KIND.UNPROTECTED_REDIS_6379,
+  DISCOVERY_ITEM_KIND.EXPOSED_TMP_HTTP_8765,
+  DISCOVERY_ITEM_KIND.UNPROTECTED_INTERNAL_SERVICES,
+  DISCOVERY_ITEM_KIND.UNPROTECTED_K8S_CONTROL_PORTS,
+  DISCOVERY_ITEM_KIND.SSH_PORT_22_UNTHROTTLED,
+]);
+
+const mergedItems = computed<HostDiscoveryItemDto[]>(() => {
+  const byKey = new Map<string, HostDiscoveryItemDto>();
+  for (const item of items.value) {
+    byKey.set(`${item.node_id}:${item.kind}`, item);
+  }
+  for (const host of resolvedHosts.value) {
+    const caps = host.discovered_capabilities;
+    if (!caps) continue;
+    const policyPersisted = Boolean(caps.hardening_policy_persisted);
+    if (caps.exposed_tmp_http_8765) {
+      const key = `${host.id}:${DISCOVERY_ITEM_KIND.EXPOSED_TMP_HTTP_8765}`;
+      if (!byKey.has(key)) {
+        byKey.set(key, {
+          node_id: host.id,
+          hostname: host.hostname,
+          kind: DISCOVERY_ITEM_KIND.EXPOSED_TMP_HTTP_8765,
+          severity: DISCOVERY_SEVERITY.CRITICAL,
+          title: `Exposed :8765 /tmp HTTP leak on ${host.hostname}`,
+          summary: 'Port 8765 is reachable beyond loopback; lock down via Zero-SSH Host Hardening.',
+          recommended_action: 'apply_host_security_hardening',
+          already_onboarded: false,
+          hardening_policy_persisted: policyPersisted,
+        });
+      }
+    }
+    const internalPorts = Array.isArray(caps.unprotected_internal_service_ports)
+      ? caps.unprotected_internal_service_ports.filter((p) => Number.isInteger(p) && p > 0)
+      : [];
+    if (internalPorts.length > 0) {
+      const key = `${host.id}:${DISCOVERY_ITEM_KIND.UNPROTECTED_INTERNAL_SERVICES}`;
+      if (!byKey.has(key)) {
+        byKey.set(key, {
+          node_id: host.id,
+          hostname: host.hostname,
+          kind: DISCOVERY_ITEM_KIND.UNPROTECTED_INTERNAL_SERVICES,
+          severity: DISCOVERY_SEVERITY.CRITICAL,
+          title: `Unprotected internal service ports on ${host.hostname}`,
+          summary: `Exposed ports ${internalPorts.map((p) => `:${p}`).join(', ')} reachable outside loopback/LAN.`,
+          recommended_action: 'apply_host_security_hardening',
+          already_onboarded: false,
+          hardening_policy_persisted: policyPersisted,
+        });
+      }
+    }
+    const k8sPorts = Array.isArray(caps.unprotected_k8s_control_ports)
+      ? caps.unprotected_k8s_control_ports.filter((p) => Number.isInteger(p) && p > 0)
+      : [];
+    if (k8sPorts.length > 0) {
+      const key = `${host.id}:${DISCOVERY_ITEM_KIND.UNPROTECTED_K8S_CONTROL_PORTS}`;
+      if (!byKey.has(key)) {
+        byKey.set(key, {
+          node_id: host.id,
+          hostname: host.hostname,
+          kind: DISCOVERY_ITEM_KIND.UNPROTECTED_K8S_CONTROL_PORTS,
+          severity: DISCOVERY_SEVERITY.CRITICAL,
+          title: `Unprotected K8s control-plane ports on ${host.hostname}`,
+          summary: `K8s ports ${k8sPorts.map((p) => `:${p}`).join(', ')} should be restricted to private LAN.`,
+          recommended_action: 'apply_host_security_hardening',
+          already_onboarded: false,
+          hardening_policy_persisted: policyPersisted,
+        });
+      }
+    }
+    if (caps.ssh_port_22_unthrottled) {
+      const key = `${host.id}:${DISCOVERY_ITEM_KIND.SSH_PORT_22_UNTHROTTLED}`;
+      if (!byKey.has(key)) {
+        byKey.set(key, {
+          node_id: host.id,
+          hostname: host.hostname,
+          kind: DISCOVERY_ITEM_KIND.SSH_PORT_22_UNTHROTTLED,
+          severity: DISCOVERY_SEVERITY.WARNING,
+          title: `Unthrottled SSH port :22 on ${host.hostname}`,
+          summary: 'SSH port 22 is exposed without host-level hashlimit/UFW brute-force rate limiting.',
+          recommended_action: 'apply_host_security_hardening',
+          already_onboarded: false,
+          hardening_policy_persisted: policyPersisted,
+        });
+      }
+    }
+  }
+  return Array.from(byKey.values());
+});
+
 const actionableItems = computed(() =>
-  [...items.value]
+  mergedItems.value
     .filter((item) => !item.already_onboarded)
     .sort((a, b) => (SEVERITY_ORDER[a.severity] ?? 9) - (SEVERITY_ORDER[b.severity] ?? 9)),
 );
 
-const resolvedHosts = computed<readonly HostSummaryDto[]>(() =>
-  props.hosts && props.hosts.length > 0 ? props.hosts : onboardHostsFallback.value,
-);
+interface SecurityRiskChip {
+  kind: HostDiscoveryItemDto['kind'];
+  label: string;
+  count: number;
+  severity: HostDiscoveryItemDto['severity'];
+  firstNodeId: string;
+}
+
+const RISK_CHIP_META: Record<string, { label: string; severity: HostDiscoveryItemDto['severity'] }> = {
+  [DISCOVERY_ITEM_KIND.EXPOSED_TMP_HTTP_8765]: {
+    label: ':8765 /tmp Leak',
+    severity: DISCOVERY_SEVERITY.CRITICAL,
+  },
+  [DISCOVERY_ITEM_KIND.UNPROTECTED_INTERNAL_SERVICES]: {
+    label: 'Internal Ports',
+    severity: DISCOVERY_SEVERITY.CRITICAL,
+  },
+  [DISCOVERY_ITEM_KIND.UNPROTECTED_K8S_CONTROL_PORTS]: {
+    label: 'K8s Control Ports',
+    severity: DISCOVERY_SEVERITY.CRITICAL,
+  },
+  [DISCOVERY_ITEM_KIND.SSH_PORT_22_UNTHROTTLED]: {
+    label: 'SSH :22 Unthrottled',
+    severity: DISCOVERY_SEVERITY.WARNING,
+  },
+  [DISCOVERY_ITEM_KIND.UNAUTH_DOCKER_TCP_2375]: {
+    label: 'Docker :2375',
+    severity: DISCOVERY_SEVERITY.CRITICAL,
+  },
+  [DISCOVERY_ITEM_KIND.UNPROTECTED_REDIS_6379]: {
+    label: 'Redis :6379',
+    severity: DISCOVERY_SEVERITY.CRITICAL,
+  },
+};
+
+const securityRiskChips = computed<SecurityRiskChip[]>(() => {
+  const counts = new Map<HostDiscoveryItemDto['kind'], { count: number; firstNodeId: string }>();
+  for (const item of actionableItems.value) {
+    if (!HARDENING_RISK_KINDS.has(item.kind)) continue;
+    const prev = counts.get(item.kind);
+    if (prev) {
+      prev.count += 1;
+    } else {
+      counts.set(item.kind, { count: 1, firstNodeId: item.node_id });
+    }
+  }
+  return Array.from(counts.entries()).map(([kind, info]) => {
+    const meta = RISK_CHIP_META[kind] ?? { label: kind, severity: DISCOVERY_SEVERITY.WARNING };
+    return {
+      kind,
+      label: meta.label,
+      count: info.count,
+      severity: meta.severity,
+      firstNodeId: info.firstNodeId,
+    };
+  });
+});
 
 const onboardKind = computed<OnboardDiscoveredTarget>(() =>
   onboardTargetItem.value?.kind === DISCOVERY_ITEM_KIND.SWARM_MANAGER_ACTIVE
@@ -333,10 +483,7 @@ function handleFindingAction(item: HostDiscoveryItemDto): void {
     emit('open-cockpit', { nodeId: item.node_id, tab: COCKPIT_TAB.K8S_RESCUE });
     return;
   }
-  if (
-    item.kind === DISCOVERY_ITEM_KIND.UNAUTH_DOCKER_TCP_2375 ||
-    item.kind === DISCOVERY_ITEM_KIND.UNPROTECTED_REDIS_6379
-  ) {
+  if (HARDENING_RISK_KINDS.has(item.kind)) {
     emit('open-cockpit', { nodeId: item.node_id, tab: COCKPIT_TAB.HARDENING });
     return;
   }
@@ -363,6 +510,10 @@ function actionLabelFor(item: HostDiscoveryItemDto): string {
       return 'Open K8s Rescue v2';
     case DISCOVERY_ITEM_KIND.UNAUTH_DOCKER_TCP_2375:
     case DISCOVERY_ITEM_KIND.UNPROTECTED_REDIS_6379:
+    case DISCOVERY_ITEM_KIND.EXPOSED_TMP_HTTP_8765:
+    case DISCOVERY_ITEM_KIND.UNPROTECTED_INTERNAL_SERVICES:
+    case DISCOVERY_ITEM_KIND.UNPROTECTED_K8S_CONTROL_PORTS:
+    case DISCOVERY_ITEM_KIND.SSH_PORT_22_UNTHROTTLED:
       return 'Harden Node';
     case DISCOVERY_ITEM_KIND.K8S_CLUSTER_READY_TO_ONBOARD:
     case DISCOVERY_ITEM_KIND.SWARM_MANAGER_ACTIVE:
@@ -381,6 +532,10 @@ function actionTestIdFor(item: HostDiscoveryItemDto): string {
       return 'discovery-action-etcd-rescue';
     case DISCOVERY_ITEM_KIND.UNAUTH_DOCKER_TCP_2375:
     case DISCOVERY_ITEM_KIND.UNPROTECTED_REDIS_6379:
+    case DISCOVERY_ITEM_KIND.EXPOSED_TMP_HTTP_8765:
+    case DISCOVERY_ITEM_KIND.UNPROTECTED_INTERNAL_SERVICES:
+    case DISCOVERY_ITEM_KIND.UNPROTECTED_K8S_CONTROL_PORTS:
+    case DISCOVERY_ITEM_KIND.SSH_PORT_22_UNTHROTTLED:
       return 'discovery-action-hardening';
     case DISCOVERY_ITEM_KIND.K8S_CLUSTER_READY_TO_ONBOARD:
     case DISCOVERY_ITEM_KIND.SWARM_MANAGER_ACTIVE:
@@ -455,6 +610,21 @@ defineExpose({ refresh: loadDiscoveries });
       </button>
     </div>
 
+    <div v-if="securityRiskChips.length > 0" class="discovery-risk-chips" data-testid="discovery-risk-chips">
+      <button
+        v-for="chip in securityRiskChips"
+        :key="chip.kind"
+        type="button"
+        class="badge discovery-risk-chip font-mono"
+        :class="severityBadgeClass(chip.severity)"
+        :data-testid="`discovery-risk-chip-${chip.kind}`"
+        @click="emit('open-cockpit', { nodeId: chip.firstNodeId, tab: COCKPIT_TAB.HARDENING })"
+      >
+        <BaseIcon :name="severityIconName(chip.severity)" :size="11" />
+        <span>{{ chip.label }} ({{ chip.count }})</span>
+      </button>
+    </div>
+
     <div v-if="errorMsg" class="discovery-err" role="alert">
       <BaseIcon name="alert-circle" :size="13" />
       <span>{{ errorMsg }}</span>
@@ -465,6 +635,7 @@ defineExpose({ refresh: loadDiscoveries });
         v-for="item in actionableItems"
         :key="`${item.node_id}-${item.kind}`"
         class="discovery-row"
+        :data-kind="item.kind"
         :data-severity="item.severity"
         data-testid="discovery-item-row"
       >
@@ -659,6 +830,22 @@ defineExpose({ refresh: loadDiscoveries });
   font-size: var(--text-caption);
   font-weight: 600;
   color: var(--text-primary);
+}
+
+.discovery-risk-chips {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.discovery-risk-chip {
+  cursor: pointer;
+  transition: opacity var(--duration-micro) var(--ease-fluid);
+}
+
+.discovery-risk-chip:hover {
+  opacity: 0.86;
 }
 
 .discovery-err {

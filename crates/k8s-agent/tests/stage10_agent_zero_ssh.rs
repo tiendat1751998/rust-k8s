@@ -237,6 +237,7 @@ async fn signed_rpc_auth_valid_tampered_expired_replayed_cross_workspace_and_uns
                     close_docker_tcp_2375: true,
                     restrict_redis_6379_to_local_and_lan: false,
                     ensure_lan_safe_host_firewall: true,
+                    ..Default::default()
                 }),
                 auth: None,
             },
@@ -591,6 +592,7 @@ async fn signed_capability_leases_unlock_privileged_ops_while_enforcing_immutabl
             close_docker_tcp_2375: true,
             restrict_redis_6379_to_local_and_lan: true,
             ensure_lan_safe_host_firewall: true,
+            ..Default::default()
         }),
         None,
         BTreeMap::new(),
@@ -614,6 +616,7 @@ async fn signed_capability_leases_unlock_privileged_ops_while_enforcing_immutabl
             close_docker_tcp_2375: true,
             restrict_redis_6379_to_local_and_lan: true,
             ensure_lan_safe_host_firewall: true,
+            ..Default::default()
         }),
         Some((1, vec![NodeLeaseCapability::FirewallAndHardening])),
         BTreeMap::new(),
@@ -999,6 +1002,7 @@ async fn static_pod_inspect_detects_etcd_bbolt_corruption_without_crictl() {
             kubelet_conf_path: dir.path().join("kubelet.conf"),
             admin_kubeconfig_path: dir.path().join("admin.conf"),
             pod_logs_dir: pod_logs,
+            state_dir: None,
             run_host_commands: false,
         },
         false,
@@ -1253,6 +1257,7 @@ ExecStart=/usr/bin/dockerd -H fd:// -H tcp://0.0.0.0:2375 --containerd=/run/cont
         ufw_bin: "ufw".to_owned(),
         systemctl_bin: "systemctl".to_owned(),
         skip_host_firewall_cmds: true,
+        state_dir: None,
     };
 
     let req_dry = HostSecurityHardeningRequest {
@@ -1260,6 +1265,7 @@ ExecStart=/usr/bin/dockerd -H fd:// -H tcp://0.0.0.0:2375 --containerd=/run/cont
         close_docker_tcp_2375: true,
         restrict_redis_6379_to_local_and_lan: true,
         ensure_lan_safe_host_firewall: true,
+        ..Default::default()
     };
     let dry_resp = apply_host_security_hardening_with_paths(
         &cfg.sysops,
@@ -1296,6 +1302,7 @@ ExecStart=/usr/bin/dockerd -H fd:// -H tcp://0.0.0.0:2375 --containerd=/run/cont
         close_docker_tcp_2375: true,
         restrict_redis_6379_to_local_and_lan: true,
         ensure_lan_safe_host_firewall: true,
+        ..Default::default()
     };
     let live_resp = apply_host_security_hardening_with_paths(
         &cfg.sysops,
@@ -1338,7 +1345,7 @@ async fn host_local_kubeconfig_mtls_relay_succeeds_over_real_loopback_rustls_ser
     use common::P256SigningKey;
     use rcgen::{
         BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose,
-        IsCa, Issuer, KeyUsagePurpose, SanType,
+        IsCa, Issuer, KeyIdMethod, KeyUsagePurpose, SanType, SerialNumber,
     };
     use rustls::RootCertStore;
     use rustls::server::WebPkiClientVerifier;
@@ -1372,6 +1379,8 @@ async fn host_local_kubeconfig_mtls_relay_succeeds_over_real_loopback_rustls_ser
     let mut ca_params = CertificateParams::default();
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    ca_params.serial_number = Some(SerialNumber::from(1_u64));
+    ca_params.key_identifier_method = KeyIdMethod::PreSpecified(ca_kp.subject_key_id());
     let mut ca_dn = DistinguishedName::new();
     ca_dn.push(DnType::CommonName, "s10-k8s-local-ca");
     ca_params.distinguished_name = ca_dn;
@@ -1381,26 +1390,37 @@ async fn host_local_kubeconfig_mtls_relay_succeeds_over_real_loopback_rustls_ser
 
     let srv_kp = P256SigningKey::generate().unwrap();
     let mut srv_params = CertificateParams::default();
+    srv_params.is_ca = IsCa::NoCa;
     srv_params.subject_alt_names = vec![SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST))];
+    srv_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
     srv_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    srv_params.use_authority_key_identifier_extension = true;
+    srv_params.serial_number = Some(SerialNumber::from(2_u64));
+    srv_params.key_identifier_method = KeyIdMethod::PreSpecified(srv_kp.subject_key_id());
     let srv_cert = srv_params.signed_by(&srv_kp, &issuer).unwrap();
     let srv_key_pem = (*srv_kp.to_pkcs8_pem().unwrap()).clone();
 
     let cli_kp = P256SigningKey::generate().unwrap();
     let mut cli_params = CertificateParams::default();
+    cli_params.is_ca = IsCa::NoCa;
+    cli_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
     cli_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    cli_params.use_authority_key_identifier_extension = true;
+    cli_params.serial_number = Some(SerialNumber::from(3_u64));
+    cli_params.key_identifier_method = KeyIdMethod::PreSpecified(cli_kp.subject_key_id());
     let mut cli_dn = DistinguishedName::new();
     cli_dn.push(DnType::CommonName, "kubernetes-admin");
     cli_params.distinguished_name = cli_dn;
     let cli_cert = cli_params.signed_by(&cli_kp, &issuer).unwrap();
     let cli_key_pem = (*cli_kp.to_pkcs8_pem().unwrap()).clone();
 
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut roots = RootCertStore::empty();
     roots.add(parse_first_cert(&ca_pem)).unwrap();
-    let client_verifier = WebPkiClientVerifier::builder(Arc::new(roots))
-        .build()
-        .unwrap();
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let client_verifier =
+        WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
+            .build()
+            .unwrap();
     let tls_cfg = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -1969,12 +1989,12 @@ async fn review_p1_replay_guard_fail_closed_on_corrupt_file_and_concurrent_monot
 
 #[tokio::test]
 async fn review_p1_hardening_uses_dedicated_chains_no_global_input_holes_and_fails_fast() {
-    // 1. Pure chain plan verifies ALL ACCEPT rules precede DROP, and dedicated chains are targeted.
+    // 1. Pure chain plan verifies ALL pass-through RETURN rules precede DROP, with ZERO ACCEPT rules.
     let docker_plan = build_docker_2375_chain_plan(true);
     assert_eq!(docker_plan.chain_name, HARDENING_CHAIN_DOCKER_2375);
     assert_eq!(
         docker_plan.accept_rules,
-        vec![vec!["-i", "lo", "-j", "ACCEPT"]]
+        vec![vec!["-i", "lo", "-j", "RETURN"]]
     );
     assert_eq!(docker_plan.drop_rule, vec!["-j", "DROP"]);
     assert_eq!(docker_plan.parent_chains, vec!["INPUT", "DOCKER-USER"]);
@@ -1982,18 +2002,18 @@ async fn review_p1_hardening_uses_dedicated_chains_no_global_input_holes_and_fai
     let redis_plan = build_redis_6379_chain_plan(true);
     assert_eq!(redis_plan.chain_name, HARDENING_CHAIN_REDIS_6379);
     assert_eq!(redis_plan.accept_rules.len(), 4);
-    assert_eq!(redis_plan.accept_rules[0], vec!["-i", "lo", "-j", "ACCEPT"]);
+    assert_eq!(redis_plan.accept_rules[0], vec!["-i", "lo", "-j", "RETURN"]);
     assert_eq!(
         redis_plan.accept_rules[1],
-        vec!["-s", "10.0.0.0/8", "-j", "ACCEPT"]
+        vec!["-s", "10.0.0.0/8", "-j", "RETURN"]
     );
     assert_eq!(
         redis_plan.accept_rules[2],
-        vec!["-s", "172.16.0.0/12", "-j", "ACCEPT"]
+        vec!["-s", "172.16.0.0/12", "-j", "RETURN"]
     );
     assert_eq!(
         redis_plan.accept_rules[3],
-        vec!["-s", "192.168.0.0/16", "-j", "ACCEPT"]
+        vec!["-s", "192.168.0.0/16", "-j", "RETURN"]
     );
     assert_eq!(redis_plan.drop_rule, vec!["-j", "DROP"]);
 
@@ -2035,6 +2055,7 @@ async fn review_p1_hardening_uses_dedicated_chains_no_global_input_holes_and_fai
         ufw_bin: missing_bin.clone(),
         systemctl_bin: missing_bin,
         skip_host_firewall_cmds: false,
+        state_dir: None,
     };
     let cfg = build_config(&[]);
     let sem = Arc::new(Semaphore::new(1));
@@ -2043,6 +2064,7 @@ async fn review_p1_hardening_uses_dedicated_chains_no_global_input_holes_and_fai
         restrict_redis_6379_to_local_and_lan: true,
         ensure_lan_safe_host_firewall: true,
         dry_run: false,
+        ..Default::default()
     };
     let resp =
         apply_host_security_hardening_with_paths(&cfg.sysops, &sem, req, false, true, true, &paths)
@@ -2070,15 +2092,19 @@ async fn review_p1_hardening_uses_dedicated_chains_no_global_input_holes_and_fai
             "must NEVER insert unscoped INPUT ACCEPT hole for port {forbidden_port}: {lines:?}"
         );
     }
-    // Verify K8SAGENTS_REDIS_6379: all ACCEPT rules strictly before DROP, and jump wired ONLY AFTER DROP!
+    // Verify K8SAGENTS_REDIS_6379: all RETURN rules strictly before DROP (ZERO -j ACCEPT!), and jump wired ONLY AFTER DROP!
+    assert!(
+        !lines.iter().any(|l| l.contains("-j ACCEPT")),
+        "K8SAGENTS_* chains MUST NEVER emit -j ACCEPT: {lines:?}"
+    );
     let idx_lo = lines
         .iter()
-        .position(|l| l == &format!("-A {HARDENING_CHAIN_REDIS_6379} -i lo -j ACCEPT"))
-        .expect("missing lo ACCEPT in K8SAGENTS_REDIS_6379");
+        .position(|l| l == &format!("-A {HARDENING_CHAIN_REDIS_6379} -i lo -j RETURN"))
+        .expect("missing lo RETURN in K8SAGENTS_REDIS_6379");
     let idx_192 = lines
         .iter()
-        .position(|l| l == &format!("-A {HARDENING_CHAIN_REDIS_6379} -s 192.168.0.0/16 -j ACCEPT"))
-        .expect("missing 192.168.0.0/16 ACCEPT in K8SAGENTS_REDIS_6379");
+        .position(|l| l == &format!("-A {HARDENING_CHAIN_REDIS_6379} -s 192.168.0.0/16 -j RETURN"))
+        .expect("missing 192.168.0.0/16 RETURN in K8SAGENTS_REDIS_6379");
     let idx_drop = lines
         .iter()
         .position(|l| l == &format!("-A {HARDENING_CHAIN_REDIS_6379} -j DROP"))
@@ -2091,14 +2117,14 @@ async fn review_p1_hardening_uses_dedicated_chains_no_global_input_holes_and_fai
         .expect("missing INPUT jump to K8SAGENTS_REDIS_6379");
     assert!(idx_lo < idx_drop && idx_192 < idx_drop && idx_drop < idx_jump);
 
-    // 3. Discovery parser recognizes dedicated chain jumps as active external drops.
+    // 3. Discovery parser recognizes dedicated `-j RETURN -> -j DROP` chain jumps as active external drops.
     let dedicated_rules = format!(
         "-A INPUT -p tcp --dport 2375 -j {HARDENING_CHAIN_DOCKER_2375}\n\
-         -A {HARDENING_CHAIN_DOCKER_2375} -i lo -j ACCEPT\n\
+         -A {HARDENING_CHAIN_DOCKER_2375} -i lo -j RETURN\n\
          -A {HARDENING_CHAIN_DOCKER_2375} -j DROP\n\
          -A INPUT -p tcp --dport 6379 -j {HARDENING_CHAIN_REDIS_6379}\n\
-         -A {HARDENING_CHAIN_REDIS_6379} -i lo -j ACCEPT\n\
-         -A {HARDENING_CHAIN_REDIS_6379} -s 10.0.0.0/8 -j ACCEPT\n\
+         -A {HARDENING_CHAIN_REDIS_6379} -i lo -j RETURN\n\
+         -A {HARDENING_CHAIN_REDIS_6379} -s 10.0.0.0/8 -j RETURN\n\
          -A {HARDENING_CHAIN_REDIS_6379} -j DROP\n"
     );
     assert!(has_external_drop_for_port(2375, &dedicated_rules, ""));

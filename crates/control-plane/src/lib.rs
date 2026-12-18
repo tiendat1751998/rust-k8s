@@ -68,6 +68,7 @@ pub use ws_registry::{ActiveWsEntrySnapshot, ActiveWsGuard, ActiveWsRegistry};
 
 const EVENT_BUS_CAPACITY: usize = 1024;
 const HELM_REPO_FETCH_MAX_CONCURRENCY: usize = 8;
+const SECURITY_INCIDENT_NOTIFY_MAX_CONCURRENCY: usize = 4;
 
 /// Returns the service metadata tuple used during bootstrap diagnostics.
 pub fn service_info() -> (&'static str, &'static str) {
@@ -207,6 +208,10 @@ pub struct AppState {
     pub git_hub_http_sem: Arc<Semaphore>,
     pub deploy_sem: Arc<Semaphore>,
     pub gitops_rl: Arc<automation::gitops::GitopsWebhookRateLimiter>,
+    pub ingress_rl: Arc<auth::ingress_rate_limit::IngressRateLimiter>,
+    pub security_notify_sem: Arc<Semaphore>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub security_notifier_override: Option<alerts::NotifierClient>,
     pub active_job_streams: Arc<ActiveJobStreams>,
     pub shared_pg_tails: Arc<SharedPgTailRegistry>,
     pub stream_quota: Arc<StreamQuotaLimiter>,
@@ -306,6 +311,11 @@ impl AppState {
             config.gitops_webhook_rate_limit_per_min,
             config::GITOPS_WEBHOOK_RATE_LIMIT_WINDOW,
         ));
+        let ingress_rl = Arc::new(auth::ingress_rate_limit::IngressRateLimiter::from_config(
+            &config.auth,
+        ));
+        let security_notify_sem =
+            Arc::new(Semaphore::new(SECURITY_INCIDENT_NOTIFY_MAX_CONCURRENCY));
         let active_job_streams =
             Arc::new(ActiveJobStreams::new(config.stream_bridge.broadcast_cap));
         let shared_pg_tails = Arc::new(SharedPgTailRegistry::new(
@@ -342,6 +352,10 @@ impl AppState {
             git_hub_http_sem,
             deploy_sem,
             gitops_rl,
+            ingress_rl,
+            security_notify_sem,
+            #[cfg(any(test, feature = "test-support"))]
+            security_notifier_override: None,
             active_job_streams,
             shared_pg_tails,
             stream_quota,

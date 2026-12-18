@@ -1,5 +1,6 @@
 //! Session creation helper, `POST /api/v1/auth/logout`, and `GET /api/v1/auth/me` handlers.
 
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
@@ -26,6 +27,10 @@ use crate::auth::refresh::{
     REMEMBER_SESSION_LABEL, build_refresh_cookie, clear_refresh_cookie, extract_refresh_cookie,
     require_csrf_protection_header, validate_refresh_csrf_with_config,
 };
+use crate::auth::sessions_device::{
+    cancel_and_publish_revoked_sessions, enforce_max_active_refresh_sessions_in_tx,
+    normalize_user_agent,
+};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
 use crate::ha::mesh::{MeshClient, TerminateWsStreamMeshReq};
@@ -41,6 +46,7 @@ struct LoginSuccessPayload {
     user: AuthUserProfile,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn create_refresh_session(
     state: &AppState,
     req_id: &RequestId,
@@ -49,6 +55,8 @@ pub(crate) async fn create_refresh_session(
     workspace_id: WorkspaceId,
     active_role: WorkspaceRole,
     remember_session: bool,
+    ip_addr: Option<IpAddr>,
+    headers: &HeaderMap,
 ) -> Result<Response, AppError> {
     let ttl_secs = if remember_session {
         state.config.jwt_and_totp.refresh_remember_ttl_secs
@@ -60,20 +68,44 @@ pub(crate) async fn create_refresh_session(
     let session_id = Uuid::new_v4();
     let expires_at = Utc::now() + ChronoDuration::seconds(ttl_secs);
     let label = remember_session.then_some(REMEMBER_SESSION_LABEL);
+    let (ua_hash, ua_hint) = normalize_user_agent(headers);
+
+    let mut tx = state.pool.begin().await?;
+    sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+        .bind(user_id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await?;
 
     sqlx::query(
         "INSERT INTO auth_sessions \
-         (id, user_id, workspace_id, token_kind, token_hash, label, expires_at) \
-         VALUES ($1, $2, $3, 'refresh', $4, $5, $6)",
+         (id, user_id, workspace_id, token_kind, token_hash, label, \
+          user_agent_hash, user_agent_hint, created_ip, last_ip, last_used_at, expires_at) \
+         VALUES ($1, $2, $3, 'refresh', $4, $5, $6, $7, $8, $9, now(), $10)",
     )
     .bind(session_id)
     .bind(user_id.as_uuid())
     .bind(workspace_id.as_uuid())
     .bind(&token_hash)
     .bind(label)
+    .bind(ua_hash.as_deref())
+    .bind(ua_hint.as_deref())
+    .bind(ip_addr)
+    .bind(ip_addr)
     .bind(expires_at)
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await?;
+
+    let evicted_ids = enforce_max_active_refresh_sessions_in_tx(
+        &mut tx,
+        user_id,
+        state.config.auth.max_active_refresh_sessions,
+    )
+    .await?;
+    tx.commit().await?;
+
+    if !evicted_ids.is_empty() {
+        cancel_and_publish_revoked_sessions(state, user_id, &evicted_ids).await;
+    }
 
     let access_token = sign_access_token_with_config(
         &state.jwt_keys,

@@ -21,11 +21,15 @@ use url::Url;
 use crate::config::zero_ssh::{
     DEFAULT_K8S_MANIFESTS_DIR, DEFAULT_K8S_POD_LOGS_DIR, DEFAULT_KUBELET_KUBECONFIG_PATH,
     DISCOVERY_CMD_POLL_SLICE, DISCOVERY_CMD_TIMEOUT, DISCOVERY_TCP_PROBE_TIMEOUT,
+    HARDENING_CHAIN_INTERNAL_SVC, HARDENING_CHAIN_K8S_PLANE, HARDENING_CHAIN_LOCAL_8765,
+    HARDENING_CHAIN_SSH_22_GUARD, HARDENING_PORT_LOCAL_8765, HARDENING_PORT_SSH_22,
+    HARDENING_PORTS_INTERNAL_SVC, HARDENING_PORTS_K8S_PLANE,
 };
 use crate::docker_ops::DockerOps;
 use crate::health::AgentTelemetryState;
 use crate::k8s_rescue::static_pods::detect_etcd_bbolt_corruption_in_logs;
 use crate::sysops::hardening::{HARDENING_CHAIN_DOCKER_2375, HARDENING_CHAIN_REDIS_6379};
+use crate::sysops::hardening_policy::has_valid_persisted_hardening_policy;
 
 const MAX_PROC_NET_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_PROC_NET_LINES: usize = 32_768;
@@ -47,17 +51,23 @@ pub struct DiscoveryProbePaths {
     pub kubelet_conf_path: PathBuf,
     pub admin_kubeconfig_path: PathBuf,
     pub pod_logs_dir: PathBuf,
+    pub state_dir: Option<PathBuf>,
     pub run_host_commands: bool,
 }
 
 impl DiscoveryProbePaths {
-    pub fn from_agent_paths(proc_root: PathBuf, admin_kubeconfig_path: PathBuf) -> Self {
+    pub fn from_agent_paths(
+        proc_root: PathBuf,
+        admin_kubeconfig_path: PathBuf,
+        state_dir: PathBuf,
+    ) -> Self {
         Self {
             proc_root,
             manifests_dir: PathBuf::from(DEFAULT_K8S_MANIFESTS_DIR),
             kubelet_conf_path: PathBuf::from(DEFAULT_KUBELET_KUBECONFIG_PATH),
             admin_kubeconfig_path,
             pod_logs_dir: PathBuf::from(DEFAULT_K8S_POD_LOGS_DIR),
+            state_dir: Some(state_dir),
             run_host_commands: cfg!(target_os = "linux"),
         }
     }
@@ -73,6 +83,12 @@ pub struct ListeningPortsSnapshot {
     pub postgres_5432_listening: bool,
     pub redis_6379_listening: bool,
     pub redis_6379_non_loopback: bool,
+    pub tmp_http_8765_non_loopback: bool,
+    pub internal_svc_non_loopback_ports: BTreeSet<u16>,
+    pub k8s_plane_non_loopback_ports: BTreeSet<u16>,
+    pub ssh_22_non_loopback: bool,
+    /// Non-loopback IPv6 listeners (including dual-stack `[::]`) parsed from `/proc/net/tcp6`.
+    pub ipv6_non_loopback_ports: BTreeSet<u16>,
 }
 
 /// Spawns the periodic background discovery probe task (`DEFAULT_DISCOVERY_REFRESH_INTERVAL`).
@@ -153,32 +169,83 @@ pub fn probe_discovered_capabilities(
             false
         };
 
-    let (iptables_rules, ufw_installed, ufw_active, ufw_status_out, nginx_active) =
-        if paths.run_host_commands {
-            let iptables_rules = read_iptables_filter_rules();
-            let ufw_bin = find_ufw_binary();
-            let ufw_installed = ufw_bin.is_some();
-            let ufw_status_out = ufw_bin
-                .as_deref()
-                .and_then(|bin| run_bounded_cmd(bin, &["status"], DISCOVERY_CMD_TIMEOUT))
-                .unwrap_or_default();
-            let ufw_active = is_ufw_status_active(&ufw_status_out);
-            let nginx_active = probe_nginx_active();
-            (
-                iptables_rules,
-                ufw_installed,
-                ufw_active,
-                ufw_status_out,
-                nginx_active,
-            )
-        } else {
-            (String::new(), false, false, String::new(), false)
-        };
+    let (
+        iptables_v4_rules,
+        ip6tables_v6_rules,
+        ufw_installed,
+        ufw_active,
+        ufw_status_out,
+        nginx_active,
+    ) = if paths.run_host_commands {
+        let iptables_v4_rules = read_iptables_filter_rules();
+        let ip6tables_v6_rules = read_ip6tables_filter_rules();
+        let ufw_bin = find_ufw_binary();
+        let ufw_installed = ufw_bin.is_some();
+        let ufw_status_out = ufw_bin
+            .as_deref()
+            .and_then(|bin| run_bounded_cmd(bin, &["status"], DISCOVERY_CMD_TIMEOUT))
+            .unwrap_or_default();
+        let ufw_active = is_ufw_status_active(&ufw_status_out);
+        let nginx_active = probe_nginx_active();
+        (
+            iptables_v4_rules,
+            ip6tables_v6_rules,
+            ufw_installed,
+            ufw_active,
+            ufw_status_out,
+            nginx_active,
+        )
+    } else {
+        (
+            String::new(),
+            String::new(),
+            false,
+            false,
+            String::new(),
+            false,
+        )
+    };
 
-    let unauth_docker_tcp_2375 = listening.docker_2375_non_loopback
-        && !has_external_drop_for_port(PORT_DOCKER_TCP, &iptables_rules, &ufw_status_out);
-    let unprotected_redis_6379 = listening.redis_6379_non_loopback
-        && !has_external_drop_for_port(PORT_REDIS, &iptables_rules, &ufw_status_out);
+    let port_protected = |port: u16| {
+        has_external_drop_for_port_dual_stack(
+            port,
+            &iptables_v4_rules,
+            &ip6tables_v6_rules,
+            &ufw_status_out,
+            listening.ipv6_non_loopback_ports.contains(&port),
+        )
+    };
+
+    let unauth_docker_tcp_2375 =
+        listening.docker_2375_non_loopback && !port_protected(PORT_DOCKER_TCP);
+    let unprotected_redis_6379 = listening.redis_6379_non_loopback && !port_protected(PORT_REDIS);
+    let exposed_tmp_http_8765 =
+        listening.tmp_http_8765_non_loopback && !port_protected(HARDENING_PORT_LOCAL_8765[0]);
+    let unprotected_internal_service_ports: Vec<u16> = listening
+        .internal_svc_non_loopback_ports
+        .iter()
+        .copied()
+        .filter(|&port| !port_protected(port))
+        .collect();
+    let unprotected_k8s_control_ports: Vec<u16> = listening
+        .k8s_plane_non_loopback_ports
+        .iter()
+        .copied()
+        .filter(|&port| !port_protected(port))
+        .collect();
+    let ssh_port_22_unthrottled = listening.ssh_22_non_loopback
+        && !has_ssh_22_bruteforce_throttle_dual_stack(
+            &iptables_v4_rules,
+            &ip6tables_v6_rules,
+            &ufw_status_out,
+            listening
+                .ipv6_non_loopback_ports
+                .contains(&HARDENING_PORT_SSH_22[0]),
+        );
+    let hardening_policy_persisted = paths
+        .state_dir
+        .as_deref()
+        .is_some_and(has_valid_persisted_hardening_policy);
 
     let docker_swarm_manager = if listening.proc_net_present {
         swarm_active && listening.swarm_mgmt_2377
@@ -201,6 +268,11 @@ pub fn probe_discovered_capabilities(
         nginx_active,
         ufw_installed,
         ufw_active,
+        exposed_tmp_http_8765,
+        unprotected_internal_service_ports,
+        unprotected_k8s_control_ports,
+        ssh_port_22_unthrottled,
+        hardening_policy_persisted,
     }
 }
 
@@ -284,18 +356,79 @@ pub fn parse_proc_net_listening<R: BufRead>(
             }
             _ => {}
         }
+        if !local_ip.is_loopback() {
+            if local_ip.is_ipv6() {
+                snap.ipv6_non_loopback_ports.insert(port);
+            }
+            if port == HARDENING_PORT_LOCAL_8765[0] {
+                snap.tmp_http_8765_non_loopback = true;
+            }
+            if HARDENING_PORTS_INTERNAL_SVC.contains(&port) {
+                snap.internal_svc_non_loopback_ports.insert(port);
+            }
+            if HARDENING_PORTS_K8S_PLANE.contains(&port) {
+                snap.k8s_plane_non_loopback_ports.insert(port);
+            }
+            if port == HARDENING_PORT_SSH_22[0] {
+                snap.ssh_22_non_loopback = true;
+            }
+        }
     }
 }
 
-/// Returns `true` when `iptables -S` (direct DROP/REJECT or jump to a dedicated chain with non-loopback DROP/REJECT)
-/// or `ufw status` actively drops/rejects external traffic to `port`.
+/// Returns `true` when IPv4 `iptables -S` (direct DROP/REJECT or jump to a dedicated chain with
+/// non-loopback DROP/REJECT) or `ufw status` actively drops/rejects external traffic to `port`.
+///
+/// When `DOCKER-USER` exists on the host, BOTH `INPUT` and `DOCKER-USER` must guard `port`, and
+/// UFW alone is NEVER counted (Docker `FORWARD -> DOCKER-USER` bypasses host UFW rules).
 pub fn has_external_drop_for_port(port: u16, iptables_rules: &str, ufw_status: &str) -> bool {
-    let port_str = port.to_string();
+    has_family_external_drop_for_port(port, iptables_rules, ufw_status, false)
+}
 
-    // First identify any custom chains (e.g. K8SAGENTS_DOCKER_2375, K8SAGENTS_REDIS_6379) that contain
-    // a non-loopback DROP/REJECT rule.
+/// Dual-stack (`iptables -S` + `ip6tables -S` + `ufw status`) external drop check for `port`.
+///
+/// Requires IPv4 protection AND, whenever an IPv6 non-loopback listener (including dual-stack `[::]`)
+/// exists on `port`, ALSO requires IPv6 protection across `ip6tables` (`INPUT` + optional `DOCKER-USER`)
+/// or UFW `(v6)` (strictly when IPv6 `DOCKER-USER` is absent).
+pub fn has_external_drop_for_port_dual_stack(
+    port: u16,
+    iptables_v4_rules: &str,
+    ip6tables_v6_rules: &str,
+    ufw_status: &str,
+    has_ipv6_listener: bool,
+) -> bool {
+    if !has_family_external_drop_for_port(port, iptables_v4_rules, ufw_status, false) {
+        return false;
+    }
+    if has_ipv6_listener {
+        return has_family_external_drop_for_port(port, ip6tables_v6_rules, ufw_status, true);
+    }
+    true
+}
+
+fn has_chain_in_rules(rules: &str, chain: &str) -> bool {
+    rules.lines().any(|raw_line| {
+        let mut tokens = raw_line.split_whitespace();
+        matches!(
+            (tokens.next(), tokens.next()),
+            (Some("-N" | "-P" | "-A"), Some(c)) if c == chain
+        )
+    })
+}
+
+fn has_family_external_drop_for_port(
+    port: u16,
+    rules: &str,
+    ufw_status: &str,
+    is_ipv6: bool,
+) -> bool {
+    let port_str = port.to_string();
+    let has_docker_user = has_chain_in_rules(rules, "DOCKER-USER");
+
+    // Identify any custom chains (e.g. K8SAGENTS_DOCKER_2375, K8SAGENTS_REDIS_6379,
+    // K8SAGENTS_INTERNAL_SVC) containing a non-loopback DROP/REJECT rule.
     let mut dropping_chains: BTreeSet<&str> = BTreeSet::new();
-    for raw_line in iptables_rules.lines() {
+    for raw_line in rules.lines() {
         let tokens: Vec<&str> = raw_line.split_whitespace().collect();
         if tokens.len() < 4 || tokens[0] != "-A" {
             continue;
@@ -318,16 +451,15 @@ pub fn has_external_drop_for_port(port: u16, iptables_rules: &str, ufw_status: &
         }
     }
 
-    for raw_line in iptables_rules.lines() {
+    let mut input_protected = false;
+    let mut docker_user_protected = false;
+    for raw_line in rules.lines() {
         let tokens: Vec<&str> = raw_line.split_whitespace().collect();
-        if tokens.len() < 4 {
+        if tokens.len() < 4 || tokens[0] != "-A" {
             continue;
         }
-        let is_relevant_chain = matches!(
-            (tokens.first().copied(), tokens.get(1).copied()),
-            (Some("-A"), Some("INPUT" | "DOCKER-USER"))
-        );
-        if !is_relevant_chain {
+        let chain = tokens[1];
+        if !matches!(chain, "INPUT" | "DOCKER-USER") {
             continue;
         }
         let has_port = tokens
@@ -352,20 +484,141 @@ pub fn has_external_drop_for_port(port: u16, iptables_rules: &str, ufw_status: &
             w[0] == "-i" && w[1] == "lo" && (idx == 0 || tokens.get(idx - 1) != Some(&"!"))
         });
         if !only_loopback {
+            if chain == "INPUT" {
+                input_protected = true;
+            } else if chain == "DOCKER-USER" {
+                docker_user_protected = true;
+            }
+        }
+    }
+
+    if has_docker_user {
+        // Require BOTH INPUT and DOCKER-USER when Docker is present; UFW alone NEVER protects DOCKER-USER.
+        return input_protected && docker_user_protected;
+    }
+
+    if input_protected {
+        return true;
+    }
+
+    ufw_denies_port(port, ufw_status, is_ipv6)
+}
+
+fn ufw_denies_port(port: u16, ufw_status: &str, is_ipv6: bool) -> bool {
+    if !is_ufw_status_active(ufw_status) {
+        return false;
+    }
+    let port_str = port.to_string();
+    let tcp_spec = format!("{port}/tcp");
+    for line in ufw_status.lines() {
+        let trimmed = line.trim();
+        let Some(first_tok) = trimmed.split_whitespace().next() else {
+            continue;
+        };
+        if first_tok != tcp_spec && first_tok != port_str {
+            continue;
+        }
+        if trimmed.contains("(v6)") != is_ipv6 {
+            continue;
+        }
+        if trimmed.contains(" on lo")
+            || trimmed.contains("DENY OUT")
+            || trimmed.contains("REJECT OUT")
+        {
+            continue;
+        }
+        if trimmed.contains("DENY IN")
+            || trimmed.contains("REJECT IN")
+            || trimmed
+                .split_whitespace()
+                .any(|tok| matches!(tok, "DENY" | "REJECT"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` when IPv4 `iptables -S` (direct or dedicated chain like `K8SAGENTS_SSH_22_GUARD`)
+/// or `ufw status` actively rate-limits new connections to SSH port 22.
+pub fn has_ssh_22_bruteforce_throttle(iptables_rules: &str, ufw_status: &str) -> bool {
+    has_family_ssh_22_throttle(iptables_rules, ufw_status, false)
+}
+
+/// Dual-stack (`iptables -S` + `ip6tables -S` + `ufw status`) SSH `:22` brute-force throttle check.
+///
+/// Also verifies IPv6 `K8SAGENTS_SSH_22_GUARD` (or IPv6 rate-limit / UFW `(v6) LIMIT`) whenever
+/// `[::]:22` is listening OR IPv6 netfilter (`ip6tables -S INPUT`) is active on the host.
+pub fn has_ssh_22_bruteforce_throttle_dual_stack(
+    iptables_v4_rules: &str,
+    ip6tables_v6_rules: &str,
+    ufw_status: &str,
+    has_ipv6_listener: bool,
+) -> bool {
+    if !has_family_ssh_22_throttle(iptables_v4_rules, ufw_status, false) {
+        return false;
+    }
+    if has_ipv6_listener || has_chain_in_rules(ip6tables_v6_rules, "INPUT") {
+        return has_family_ssh_22_throttle(ip6tables_v6_rules, ufw_status, true);
+    }
+    true
+}
+
+fn has_family_ssh_22_throttle(rules: &str, ufw_status: &str, is_ipv6: bool) -> bool {
+    let mut throttling_chains: BTreeSet<&str> = BTreeSet::new();
+    for raw_line in rules.lines() {
+        let tokens: Vec<&str> = raw_line.split_whitespace().collect();
+        if tokens.len() < 4 || tokens[0] != "-A" {
+            continue;
+        }
+        let chain = tokens[1];
+        let has_rate_module = tokens
+            .windows(2)
+            .any(|w| w[0] == "-m" && matches!(w[1], "hashlimit" | "limit" | "recent"));
+        let has_drop = tokens
+            .windows(2)
+            .any(|w| w[0] == "-j" && matches!(w[1], "DROP" | "REJECT"));
+        if chain == "INPUT" {
+            let is_port_22 = tokens.windows(2).any(|w| w[0] == "--dport" && w[1] == "22");
+            if is_port_22 && has_rate_module && has_drop {
+                return true;
+            }
+        } else if has_rate_module && has_drop {
+            throttling_chains.insert(chain);
+        }
+    }
+
+    for raw_line in rules.lines() {
+        let tokens: Vec<&str> = raw_line.split_whitespace().collect();
+        if tokens.len() < 4 || tokens[0] != "-A" || tokens[1] != "INPUT" {
+            continue;
+        }
+        let is_port_22 = tokens.windows(2).any(|w| w[0] == "--dport" && w[1] == "22");
+        if !is_port_22 {
+            continue;
+        }
+        if let Some(target) = tokens
+            .windows(2)
+            .find_map(|w| if w[0] == "-j" { Some(w[1]) } else { None })
+            && throttling_chains.contains(target)
+        {
             return true;
         }
     }
 
     if is_ufw_status_active(ufw_status) {
-        let tcp_spec = format!("{port}/tcp");
         for line in ufw_status.lines() {
             let trimmed = line.trim();
-            if (trimmed.starts_with(&tcp_spec) || trimmed.starts_with(&port_str))
-                && (trimmed.contains("DENY IN")
-                    || trimmed.contains("REJECT IN")
-                    || trimmed.contains("DENY"))
-                && !trimmed.contains(" on lo")
-            {
+            let Some(first_tok) = trimmed.split_whitespace().next() else {
+                continue;
+            };
+            if first_tok != "22/tcp" && first_tok != "22" {
+                continue;
+            }
+            if trimmed.contains("(v6)") != is_ipv6 {
+                continue;
+            }
+            if trimmed.split_whitespace().any(|tok| tok == "LIMIT") {
                 return true;
             }
         }
@@ -460,23 +713,30 @@ fn is_ufw_status_active(output: &str) -> bool {
     })
 }
 
-fn read_iptables_filter_rules() -> String {
-    let Some(iptables) = find_first_executable(&[
-        "/usr/sbin/iptables",
-        "/sbin/iptables",
-        "/usr/bin/iptables",
-        "iptables",
-    ]) else {
+const DISCOVERY_FIREWALL_CHAINS: [&str; 8] = [
+    "INPUT",
+    "DOCKER-USER",
+    HARDENING_CHAIN_DOCKER_2375,
+    HARDENING_CHAIN_REDIS_6379,
+    HARDENING_CHAIN_LOCAL_8765,
+    HARDENING_CHAIN_INTERNAL_SVC,
+    HARDENING_CHAIN_K8S_PLANE,
+    HARDENING_CHAIN_SSH_22_GUARD,
+];
+
+fn read_netfilter_filter_rules(candidates: &[&str]) -> String {
+    let Some(bin) = find_first_executable(candidates) else {
         return String::new();
     };
-    let mut out = String::new();
-    for chain in [
-        "INPUT",
-        "DOCKER-USER",
-        HARDENING_CHAIN_DOCKER_2375,
-        HARDENING_CHAIN_REDIS_6379,
-    ] {
-        if let Some(rules) = run_bounded_cmd(&iptables, &["-S", chain], DISCOVERY_CMD_TIMEOUT) {
+    let Some(input_rules) = run_bounded_cmd(&bin, &["-S", "INPUT"], DISCOVERY_CMD_TIMEOUT) else {
+        return String::new();
+    };
+    let mut out = input_rules;
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    for chain in &DISCOVERY_FIREWALL_CHAINS[1..] {
+        if let Some(rules) = run_bounded_cmd(&bin, &["-S", chain], DISCOVERY_CMD_TIMEOUT) {
             out.push_str(&rules);
             if !out.ends_with('\n') {
                 out.push('\n');
@@ -484,6 +744,24 @@ fn read_iptables_filter_rules() -> String {
         }
     }
     out
+}
+
+fn read_iptables_filter_rules() -> String {
+    read_netfilter_filter_rules(&[
+        "/usr/sbin/iptables",
+        "/sbin/iptables",
+        "/usr/bin/iptables",
+        "iptables",
+    ])
+}
+
+fn read_ip6tables_filter_rules() -> String {
+    read_netfilter_filter_rules(&[
+        "/usr/sbin/ip6tables",
+        "/sbin/ip6tables",
+        "/usr/bin/ip6tables",
+        "ip6tables",
+    ])
 }
 
 fn find_ufw_binary() -> Option<String> {
@@ -660,10 +938,20 @@ mod tests {
         assert!(!has_external_drop_for_port(2375, no_rules, ""));
         assert!(!has_external_drop_for_port(6379, no_rules, ""));
 
-        let hardened = "\
--A INPUT -i lo -p tcp -m tcp --dport 2375 -j ACCEPT\n\
+        let single_chain_only = "\
+-N DOCKER-USER\n\
+-A INPUT -i lo -p tcp -m tcp --dport 2375 -j RETURN\n\
 -A INPUT ! -i lo -p tcp -m tcp --dport 2375 -j DROP\n\
--A DOCKER-USER -s 10.0.0.0/8 -p tcp -m tcp --dport 6379 -j ACCEPT\n\
+-A DOCKER-USER -s 10.0.0.0/8 -p tcp -m tcp --dport 6379 -j RETURN\n\
+-A DOCKER-USER -p tcp -m tcp --dport 6379 -j DROP\n";
+        assert!(!has_external_drop_for_port(2375, single_chain_only, ""));
+        assert!(!has_external_drop_for_port(6379, single_chain_only, ""));
+
+        let hardened = "\
+-N DOCKER-USER\n\
+-A INPUT ! -i lo -p tcp -m tcp --dport 2375 -j DROP\n\
+-A DOCKER-USER ! -i lo -p tcp -m tcp --dport 2375 -j DROP\n\
+-A INPUT -p tcp -m tcp --dport 6379 -j DROP\n\
 -A DOCKER-USER -p tcp -m tcp --dport 6379 -j DROP\n";
         assert!(has_external_drop_for_port(2375, hardened, ""));
         assert!(has_external_drop_for_port(6379, hardened, ""));
@@ -698,6 +986,7 @@ mod tests {
             kubelet_conf_path: root.join("kubelet.conf"),
             admin_kubeconfig_path: admin_conf,
             pod_logs_dir: root.join("pods"),
+            state_dir: None,
             run_host_commands: false,
         };
         let caps = probe_discovered_capabilities(&paths, true, true);

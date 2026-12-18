@@ -440,6 +440,7 @@ where
 pub struct TotpSetupUser {
     pub user_id: UserId,
     pub is_superadmin: bool,
+    pub session_id: Option<Uuid>,
     pub is_enrollment_token: bool,
 }
 
@@ -453,6 +454,7 @@ impl TotpSetupUser {
         Ok(Self {
             user_id: cached.user_id,
             is_superadmin: cached.is_superadmin,
+            session_id: cached.session_id,
             is_enrollment_token: false,
         })
     }
@@ -484,6 +486,7 @@ impl FromRequestParts<AppState> for TotpSetupUser {
             return Ok(Self {
                 user_id: auth.user_id,
                 is_superadmin: auth.is_superadmin,
+                session_id: auth.session_id,
                 is_enrollment_token: false,
             });
         }
@@ -502,6 +505,7 @@ impl FromRequestParts<AppState> for TotpSetupUser {
         Ok(Self {
             user_id: claims.sub,
             is_superadmin: row.try_get("is_superadmin")?,
+            session_id: None,
             is_enrollment_token: true,
         })
     }
@@ -541,6 +545,7 @@ mod tests {
         let ok = TotpSetupUser::from_cached_auth_user(&jwt_user)
             .map_err(|e| format!("interactive session should pass TotpSetupUser: {e:?}"))?;
         assert_eq!(ok.user_id, user_id);
+        assert_eq!(ok.session_id, Some(sid));
         assert!(!ok.is_enrollment_token);
         Ok(())
     }

@@ -151,6 +151,7 @@ impl AgentDispatcher {
                         baseline::capture_host_baseline_with_systemctl_override(
                             req,
                             self.proc_root.clone(),
+                            self.root_mount.clone(),
                             &self.allowed_systemd_units,
                             &self.docker,
                             Some(bin),
@@ -161,6 +162,7 @@ impl AgentDispatcher {
                         baseline::capture_host_baseline(
                             req,
                             self.proc_root.clone(),
+                            self.root_mount.clone(),
                             &self.allowed_systemd_units,
                             &self.docker,
                         )

@@ -37,6 +37,9 @@ fn host_baseline_snapshot_canonical_sha256_excludes_captured_at_and_bounds_maps(
         docker_server_version: Some("27.1.1".to_owned()),
         docker_storage_driver: Some("overlay2".to_owned()),
         docker_cgroup_driver: Some("systemd".to_owned()),
+        fim_files: BTreeMap::new(),
+        wildcard_listeners: Vec::new(),
+        privileged_containers: Vec::new(),
         captured_at: t1,
     };
     let snap2 = HostBaselineSnapshot {
@@ -47,6 +50,9 @@ fn host_baseline_snapshot_canonical_sha256_excludes_captured_at_and_bounds_maps(
         docker_server_version: Some("27.1.1".to_owned()),
         docker_storage_driver: Some("overlay2".to_owned()),
         docker_cgroup_driver: Some("systemd".to_owned()),
+        fim_files: BTreeMap::new(),
+        wildcard_listeners: Vec::new(),
+        privileged_containers: Vec::new(),
         captured_at: t1 + ChronoDuration::seconds(300),
     };
 

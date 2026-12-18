@@ -368,6 +368,7 @@ pub async fn handle_telegram_webhook(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<impl IntoResponse, AppError> {
+    state.ingress_rl.check_telegram_webhook(ip_addr)?;
     let expected_secret = state
         .config
         .telegram_webhook_secret_token

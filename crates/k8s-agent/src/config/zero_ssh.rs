@@ -16,8 +16,12 @@ pub const DEFAULT_AGENT_STATE_DIR: &str = "/var/lib/k8s-agent";
 pub const CP_COMMAND_VERIFY_PUB_FILENAME: &str = "cp_command_verify.pub";
 /// Filename inside `AGENT_STATE_DIR` storing monotonic anti-replay sequence state (`0600`).
 pub const RPC_REPLAY_STATE_FILENAME: &str = "rpc_seq.json";
+/// Filename inside `AGENT_STATE_DIR` storing reboot-persistent host hardening policy (`0600`).
+pub const HARDENING_POLICY_FILENAME: &str = "hardening_policy.json";
 /// Sliding window width (sequence numbers) enforced by `RpcReplayGuard`.
 pub const RPC_REPLAY_WINDOW_SIZE: u64 = 256;
+/// Bounded timeout for Docker baseline metadata & privileged-container inspection (`3s`).
+pub const DOCKER_BASELINE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Periodic background refresh cadence for `NodeDiscoveredCapabilities` probes (`30s`).
 pub const DEFAULT_DISCOVERY_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
@@ -76,8 +80,38 @@ pub const LEASED_DEFAULT_HOST_FILE_ROOTS: [&str; 5] = [
     "/etc/kubernetes/manifests",
 ];
 
-/// RFC1918 private LAN CIDRs allowed to reach host Redis `:6379` during zero-downtime host hardening.
+/// RFC1918 private LAN CIDRs allowed to reach host Redis `:6379` and internal/K8s control services during hardening.
 pub const HARDENING_RFC1918_CIDRS: [&str; 3] = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"];
+/// IPv6 loopback source CIDR explicitly allowed on `lo` for dedicated IPv6 hardening chains.
+pub const HARDENING_IPV6_LOOPBACK_CIDR: &str = "::1/128";
+/// IPv6 private ULA (`fc00::/7`) and link-local (`fe80::/10`) CIDRs allowed in LAN-restricted chains.
+pub const HARDENING_IPV6_LAN_CIDRS: [&str; 2] = ["fc00::/7", "fe80::/10"];
+/// Dedicated iptables/ip6tables chain locking exposed `/tmp` HTTP `:8765` to loopback only.
+pub const HARDENING_CHAIN_LOCAL_8765: &str = "K8SAGENTS_LOCAL_8765";
+/// Dedicated iptables/ip6tables chain restricting internal data/registry/broker services to loopback + LAN.
+pub const HARDENING_CHAIN_INTERNAL_SVC: &str = "K8SAGENTS_INTERNAL_SVC";
+/// Dedicated iptables/ip6tables chain restricting Kubernetes control-plane & kubelet ports to loopback + LAN.
+pub const HARDENING_CHAIN_K8S_PLANE: &str = "K8SAGENTS_K8S_PLANE";
+/// Dedicated iptables/ip6tables chain applying `xt_hashlimit` brute-force throttling to SSH `:22`.
+pub const HARDENING_CHAIN_SSH_22_GUARD: &str = "K8SAGENTS_SSH_22_GUARD";
+/// TCP port guarded by [`HARDENING_CHAIN_LOCAL_8765`].
+pub const HARDENING_PORT_LOCAL_8765: [u16; 1] = [8765];
+/// Internal service TCP ports guarded by [`HARDENING_CHAIN_INTERNAL_SVC`] (registry, NATS, PG, ProxySQL/PgBouncer).
+pub const HARDENING_PORTS_INTERNAL_SVC: [u16; 8] = [5000, 4222, 8222, 5432, 6032, 6033, 6132, 6133];
+/// Kubernetes control-plane & kubelet TCP ports guarded by [`HARDENING_CHAIN_K8S_PLANE`].
+pub const HARDENING_PORTS_K8S_PLANE: [u16; 5] = [2379, 2380, 10250, 10257, 10259];
+/// SSH TCP port guarded by [`HARDENING_CHAIN_SSH_22_GUARD`].
+pub const HARDENING_PORT_SSH_22: [u16; 1] = [22];
+/// `xt_hashlimit` rate ceiling for new SSH `:22` connections per source IP.
+pub const HARDENING_SSH_HASHLIMIT_ABOVE: &str = "12/min";
+/// `xt_hashlimit` burst allowance for new SSH `:22` connections per source IP.
+pub const HARDENING_SSH_HASHLIMIT_BURST: &str = "12";
+/// `xt_hashlimit` table entry expiry (`60s` in ms) for SSH `:22` tracking.
+pub const HARDENING_SSH_HASHLIMIT_EXPIRE_MS: &str = "60000";
+/// IPv4 `xt_hashlimit` table name for [`HARDENING_CHAIN_SSH_22_GUARD`].
+pub const HARDENING_SSH_HASHLIMIT_NAME_V4: &str = "k8sa_ssh22_v4";
+/// IPv6 `xt_hashlimit` table name for [`HARDENING_CHAIN_SSH_22_GUARD`].
+pub const HARDENING_SSH_HASHLIMIT_NAME_V6: &str = "k8sa_ssh22_v6";
 /// Private LAN CIDR preserved for PostgreSQL `:5432/tcp` access during host firewall hardening.
 pub const HARDENING_PG_LAN_CIDR: &str = "10.10.10.0/24";
 /// Canonical preserved management, Swarm, and LAN database port descriptions verified prior to hardening.

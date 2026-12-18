@@ -286,6 +286,7 @@ async fn oidc_callback_inner(
         state,
         req_id,
         ip_addr,
+        headers,
         provider,
         &stored_state,
         &redirect_uri,
@@ -302,10 +303,12 @@ async fn oidc_callback_inner(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn complete_oidc_callback(
     state: &AppState,
     req_id: &RequestId,
     ip_addr: Option<IpAddr>,
+    headers: &HeaderMap,
     provider: &OidcProviderConfig,
     stored_state: &EphemeralTokenPayload,
     redirect_uri: &str,
@@ -438,18 +441,37 @@ async fn complete_oidc_callback(
     let session_id = Uuid::new_v4();
     let expires_at = Utc::now() + ChronoDuration::seconds(ttl_secs);
 
+    let (ua_hash, ua_hint) = crate::auth::sessions_device::normalize_user_agent(headers);
+
     let mut tx = begin_workspace_tx(&state.pool, resolved.workspace_id).await?;
+    sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+        .bind(resolved.user_id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await?;
+
     sqlx::query(
         "INSERT INTO auth_sessions \
-         (id, user_id, workspace_id, token_kind, token_hash, expires_at) \
-         VALUES ($1, $2, $3, 'refresh', $4, $5)",
+         (id, user_id, workspace_id, token_kind, token_hash, \
+          user_agent_hash, user_agent_hint, created_ip, last_ip, last_used_at, expires_at) \
+         VALUES ($1, $2, $3, 'refresh', $4, $5, $6, $7, $8, now(), $9)",
     )
     .bind(session_id)
     .bind(resolved.user_id.as_uuid())
     .bind(resolved.workspace_id.as_uuid())
     .bind(&token_hash)
+    .bind(ua_hash.as_deref())
+    .bind(ua_hint.as_deref())
+    .bind(ip_addr)
+    .bind(ip_addr)
     .bind(expires_at)
     .execute(&mut *tx)
+    .await?;
+
+    let evicted_ids = crate::auth::sessions_device::enforce_max_active_refresh_sessions_in_tx(
+        &mut tx,
+        resolved.user_id,
+        state.config.auth.max_active_refresh_sessions,
+    )
     .await?;
 
     record_audit_event(
@@ -473,6 +495,15 @@ async fn complete_oidc_callback(
     )
     .await?;
     tx.commit().await?;
+
+    if !evicted_ids.is_empty() {
+        crate::auth::sessions_device::cancel_and_publish_revoked_sessions(
+            state,
+            resolved.user_id,
+            &evicted_ids,
+        )
+        .await;
+    }
 
     let cookie = build_refresh_cookie(&raw_refresh, ttl_secs, state.config.security.cookie_secure)?;
     if browser_mode {

@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::net::{IpAddr, Ipv4Addr};
+
 use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -229,6 +231,8 @@ pub async fn ingest_deploy_webhook(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<impl IntoResponse, AppError> {
+    let client_ip = ip_addr.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    state.gitops_rl.check(client_ip, app_id)?;
     if body.len() > MAX_WEBHOOK_BODY_BYTES {
         return Err(AppError::new(
             ErrorCode::InvalidInput,

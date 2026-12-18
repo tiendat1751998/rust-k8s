@@ -192,9 +192,11 @@ pub use db_ops_ext::{
     validate_redis_stream_id,
 };
 pub use devsecops::{
-    AgentTokenRotatedAck, CaptureHostBaselineRequest, HostBaselineSnapshot,
-    MAX_HOST_BASELINE_SYSCTL_KEYS, MAX_HOST_BASELINE_SYSTEMD_UNITS, MAX_TOKEN_GRACE_SECS,
-    MIN_TOKEN_GRACE_SECS, RotateAgentTokenRequest,
+    AgentTokenRotatedAck, CaptureHostBaselineRequest, FimFileDigest, HostBaselineSnapshot,
+    MAX_HOST_BASELINE_FIM_FILES, MAX_HOST_BASELINE_PRIVILEGED_CONTAINERS,
+    MAX_HOST_BASELINE_SYSCTL_KEYS, MAX_HOST_BASELINE_SYSTEMD_UNITS,
+    MAX_HOST_BASELINE_WILDCARD_LISTENERS, MAX_TOKEN_GRACE_SECS, MIN_TOKEN_GRACE_SECS,
+    RotateAgentTokenRequest,
 };
 pub use error::{
     ApiEnvelope, ApiErrorBody, ApiErrorEnvelope, DEFAULT_PAGE_LIMIT, DomainError, EnvelopeMeta,

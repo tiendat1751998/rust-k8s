@@ -324,6 +324,16 @@ pub struct NodeDiscoveredCapabilities {
     pub ufw_installed: bool,
     #[serde(default)]
     pub ufw_active: bool,
+    #[serde(default)]
+    pub exposed_tmp_http_8765: bool,
+    #[serde(default)]
+    pub unprotected_internal_service_ports: Vec<u16>,
+    #[serde(default)]
+    pub unprotected_k8s_control_ports: Vec<u16>,
+    #[serde(default)]
+    pub ssh_port_22_unthrottled: bool,
+    #[serde(default)]
+    pub hardening_policy_persisted: bool,
 }
 
 /// Normalizes and signs a [`CapabilityLeaseClaims`] into a canonical [`SignedCapabilityLeaseWire`].

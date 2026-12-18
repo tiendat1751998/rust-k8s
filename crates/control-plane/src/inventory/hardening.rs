@@ -85,6 +85,9 @@ pub async fn apply_host_security_hardening(
                 "close_docker_tcp_2375": req.close_docker_tcp_2375,
                 "restrict_redis_6379_to_local_and_lan": req.restrict_redis_6379_to_local_and_lan,
                 "ensure_lan_safe_host_firewall": req.ensure_lan_safe_host_firewall,
+                "lock_down_exposed_internal_services": req.lock_down_exposed_internal_services,
+                "restrict_k8s_control_ports_to_lan": req.restrict_k8s_control_ports_to_lan,
+                "throttle_ssh_port_22_bruteforce": req.throttle_ssh_port_22_bruteforce,
             }),
         )
         .await?;
@@ -130,6 +133,10 @@ pub async fn apply_host_security_hardening(
                 "docker_tcp_2375_closed": report.docker_tcp_2375_closed,
                 "redis_6379_restricted": report.redis_6379_restricted,
                 "firewall_safe_active": report.firewall_safe_active,
+                "internal_services_locked_down": report.internal_services_locked_down,
+                "k8s_control_ports_restricted": report.k8s_control_ports_restricted,
+                "ssh_port_22_throttled": report.ssh_port_22_throttled,
+                "policy_persisted": report.policy_persisted,
                 "steps_count": report.steps.len(),
                 "preserved_ports": report.preserved_ports,
             }),

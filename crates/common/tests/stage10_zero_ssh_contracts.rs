@@ -269,6 +269,7 @@ fn signed_rpc_auth_binds_cmd_lease_and_sealed_secrets_across_tunnel_frame() {
         close_docker_tcp_2375: true,
         restrict_redis_6379_to_local_and_lan: true,
         ensure_lan_safe_host_firewall: true,
+        ..Default::default()
     });
     let (cmd_kind, cmd_sha256) = compute_rpc_cmd_digest(&cmd).expect("compute cmd digest");
     assert_eq!(cmd_kind, "apply_host_security_hardening");
@@ -630,6 +631,7 @@ fn agent_command_dedup_preserves_redaction_unknown_field_rejection_and_validatio
                 status: "applied".to_owned(),
                 detail: "Removed tcp://0.0.0.0:2375 from dockerd config".to_owned(),
             }],
+            ..Default::default()
         }),
     };
     let frame = TunnelFrame::encode_rpc_response(&resp).expect("encode hardening resp");

@@ -899,7 +899,12 @@ impl DockerOps {
     pub async fn baseline_metadata(&self) -> (Option<String>, Option<String>, Option<String>) {
         #[cfg(any(unix, test, feature = "test-support"))]
         if let Some(docker) = &self.client {
-            match tokio::time::timeout(Duration::from_secs(3), docker.info()).await {
+            match tokio::time::timeout(
+                crate::config::zero_ssh::DOCKER_BASELINE_TIMEOUT,
+                docker.info(),
+            )
+            .await
+            {
                 Ok(Ok(info)) => {
                     let version = clean_docker_meta_field(info.server_version.as_deref());
                     let storage = clean_docker_meta_field(info.driver.as_deref());
@@ -916,6 +921,96 @@ impl DockerOps {
             }
         }
         (None, None, None)
+    }
+
+    /// Queries running containers (`3s` overall timeout, max 64 inspected, concurrency 4) and returns
+    /// sorted, deduplicated names of any running `--privileged` containers for HIDS baseline drift detection.
+    pub async fn list_privileged_running_containers(&self) -> Vec<String> {
+        #[cfg(any(unix, test, feature = "test-support"))]
+        if let Some(docker) = &self.client {
+            use bollard::container::ListContainersOptions;
+            use futures_util::stream::{self, StreamExt};
+
+            const MAX_INSPECT_RUNNING: usize = 64;
+            const INSPECT_CONCURRENCY: usize = 4;
+
+            let deadline = crate::config::zero_ssh::DOCKER_BASELINE_TIMEOUT;
+            let scan_fut = async {
+                let opts = ListContainersOptions::<String> {
+                    all: false,
+                    limit: Some(MAX_INSPECT_RUNNING as isize),
+                    ..Default::default()
+                };
+                let running = match docker.list_containers(Some(opts)).await {
+                    Ok(list) => list,
+                    Err(err) => {
+                        tracing::debug!(error = %err, "docker list_containers failed during HIDS baseline");
+                        return Vec::new();
+                    }
+                };
+                let targets: Vec<(String, Option<String>)> = running
+                    .into_iter()
+                    .take(MAX_INSPECT_RUNNING)
+                    .filter_map(|c| {
+                        let id = c.id?;
+                        let first_name = c
+                            .names
+                            .and_then(|mut names| {
+                                if names.is_empty() {
+                                    None
+                                } else {
+                                    Some(names.remove(0))
+                                }
+                            })
+                            .map(|n| n.trim_start_matches('/').to_owned())
+                            .filter(|n| !n.is_empty());
+                        Some((id, first_name))
+                    })
+                    .collect();
+
+                let mut privileged: Vec<String> = stream::iter(targets)
+                    .map(|(id, name_hint)| {
+                        let client = docker.clone();
+                        async move {
+                            let inspected = client.inspect_container(&id, None).await.ok()?;
+                            let is_priv = inspected
+                                .host_config
+                                .and_then(|hc| hc.privileged)
+                                .unwrap_or(false);
+                            if !is_priv {
+                                return None;
+                            }
+                            let label = inspected
+                                .name
+                                .as_deref()
+                                .map(|n| n.trim_start_matches('/'))
+                                .filter(|n| !n.is_empty())
+                                .or(name_hint.as_deref())
+                                .unwrap_or(id.as_str());
+                            clean_docker_meta_field(Some(label))
+                        }
+                    })
+                    .buffer_unordered(INSPECT_CONCURRENCY)
+                    .filter_map(|opt| async move { opt })
+                    .collect()
+                    .await;
+                privileged.sort();
+                privileged.dedup();
+                privileged.truncate(common::MAX_HOST_BASELINE_PRIVILEGED_CONTAINERS);
+                privileged
+            };
+
+            return match tokio::time::timeout(deadline, scan_fut).await {
+                Ok(list) => list,
+                Err(_) => {
+                    tracing::debug!(
+                        "docker privileged container scan timed out during host baseline capture"
+                    );
+                    Vec::new()
+                }
+            };
+        }
+        Vec::new()
     }
 }
 

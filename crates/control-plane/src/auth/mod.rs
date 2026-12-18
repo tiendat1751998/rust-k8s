@@ -3,6 +3,7 @@
 pub mod api_keys;
 pub mod handlers;
 pub mod iam_handlers;
+pub mod ingress_rate_limit;
 pub mod jwt;
 pub mod lockout;
 pub mod oidc;
@@ -17,6 +18,7 @@ pub mod rate_limit;
 pub mod rbac;
 pub mod refresh;
 pub mod session_handlers;
+pub mod sessions_device;
 pub mod step_up_handlers;
 pub mod totp;
 pub mod totp_handlers;
@@ -64,6 +66,15 @@ pub(crate) fn build_auth_router(runtime: Arc<AuthRuntime>) -> Router<AppState> {
         .route("/login/mfa", post(handlers::login_mfa))
         .route("/refresh", post(refresh::refresh))
         .route("/logout", post(session_handlers::logout))
+        .route("/sessions", get(sessions_device::list_active_sessions))
+        .route(
+            "/sessions/revoke-others",
+            post(sessions_device::revoke_other_sessions),
+        )
+        .route(
+            "/sessions/{id}",
+            delete(sessions_device::revoke_active_session),
+        )
         .route("/me", get(session_handlers::me))
         .route("/me/permissions", get(iam_handlers::me_permissions))
         .route("/oidc/providers", get(oidc::list_providers))

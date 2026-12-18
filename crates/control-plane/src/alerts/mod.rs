@@ -11,6 +11,7 @@ pub mod notifiers;
 pub mod presets;
 pub mod rca;
 pub mod rules;
+pub mod security_incidents;
 pub mod slo;
 pub mod smtp;
 pub mod uptime_probes;

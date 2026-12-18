@@ -1,8 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-//! Stage 7/8/9/10 Permanent Contract Gate — 20 Canonical 4-Eyes/Step-Up Wire Golden Vectors + PG16 Round-Trip.
+//! Stage 7/8/9/10/11 Permanent Contract Gate — 21 Canonical 4-Eyes/Step-Up Wire Golden Vectors + PG16 Round-Trip.
 //!
-//! Locks 1:1 FE<->BE JSON canonicalization and SHA-256 parity across all 20 high-risk mutations,
+//! Locks 1:1 FE<->BE JSON canonicalization and SHA-256 parity across all 21 high-risk mutations,
 //! verified strictly against real Rust `canonical_payload_sha256` and live PG16 `change_requests`
 //! (create -> peer approve -> single-use atomic consume + cross-workspace + 1-byte tamper + dual-task
 //! concurrent consume race proving strictly 1 winner).
@@ -754,12 +754,13 @@ fn build_canonical_golden_fixture() -> Value {
         v19_payload,
     );
 
-    // v20: Host Security Hardening Apply
+    // v20: Host Security Hardening Apply (Stage 10 backwards-compatible 5-key digest preserved byte-identical)
     let hardening_req = HostSecurityHardeningRequest {
         dry_run: false,
         close_docker_tcp_2375: true,
         restrict_redis_6379_to_local_and_lan: true,
         ensure_lan_safe_host_firewall: true,
+        ..Default::default()
     };
     let v20_payload = build_host_security_hardening_approval_payload(node_1, &hardening_req);
     let v20 = build_vector(
@@ -779,6 +780,37 @@ fn build_canonical_golden_fixture() -> Value {
         v20_payload,
     );
 
+    // v21: Host Security Hardening v2 Apply (Stage 11 all 6 defense-in-depth flags enabled)
+    let hardening_v2_req = HostSecurityHardeningRequest {
+        dry_run: false,
+        close_docker_tcp_2375: true,
+        restrict_redis_6379_to_local_and_lan: true,
+        ensure_lan_safe_host_firewall: true,
+        lock_down_exposed_internal_services: true,
+        restrict_k8s_control_ports_to_lan: true,
+        throttle_ssh_port_22_bruteforce: true,
+    };
+    let v21_payload = build_host_security_hardening_approval_payload(node_1, &hardening_v2_req);
+    let v21 = build_vector(
+        "v21_host_security_hardening_v2_apply",
+        "stage11",
+        ACTION_HOST_SECURITY_HARDENING,
+        &node_1.to_string(),
+        "crates/control-plane/src/approvals/stage10_payloads.rs::build_host_security_hardening_approval_payload",
+        "buildHostSecurityHardeningApprovalPayload",
+        json!({
+            "node_id": node_1,
+            "dry_run": hardening_v2_req.dry_run,
+            "close_docker_tcp_2375": hardening_v2_req.close_docker_tcp_2375,
+            "restrict_redis_6379_to_local_and_lan": hardening_v2_req.restrict_redis_6379_to_local_and_lan,
+            "ensure_lan_safe_host_firewall": hardening_v2_req.ensure_lan_safe_host_firewall,
+            "lock_down_exposed_internal_services": hardening_v2_req.lock_down_exposed_internal_services,
+            "restrict_k8s_control_ports_to_lan": hardening_v2_req.restrict_k8s_control_ports_to_lan,
+            "throttle_ssh_port_22_bruteforce": hardening_v2_req.throttle_ssh_port_22_bruteforce,
+        }),
+        v21_payload,
+    );
+
     json!({
         "schema_version": 1,
         "canonicalization_rules": {
@@ -789,7 +821,7 @@ fn build_canonical_golden_fixture() -> Value {
         },
         "vectors": [
             v01, v02, v03, v04, v05, v06, v07, v08, v09, v10, v11, v12,
-            v13, v14, v15, v16, v17, v18, v19, v20
+            v13, v14, v15, v16, v17, v18, v19, v20, v21
         ],
     })
 }
@@ -811,7 +843,7 @@ fn stage7_wire_golden_fixture_matches_canonical_rust_digests() {
     let vectors = on_disk["vectors"]
         .as_array()
         .expect("vectors must be an array");
-    assert_eq!(vectors.len(), 20, "expected exactly 20 golden vectors");
+    assert_eq!(vectors.len(), 21, "expected exactly 21 golden vectors");
 
     for vec_entry in vectors {
         let id = vec_entry["id"].as_str().unwrap();
@@ -847,7 +879,7 @@ async fn stage7_wire_golden_pg16_create_approve_consume_tamper_rls_and_concurren
         serde_json::from_str(&fs::read_to_string(&path).expect("golden fixture must exist"))
             .expect("valid golden fixture JSON");
     let vectors = fixture["vectors"].as_array().unwrap();
-    assert_eq!(vectors.len(), 20);
+    assert_eq!(vectors.len(), 21);
 
     let ws_a = WorkspaceId::new_v4();
     let ws_b = WorkspaceId::new_v4();

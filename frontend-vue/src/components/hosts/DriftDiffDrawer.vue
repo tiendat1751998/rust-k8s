@@ -5,8 +5,12 @@ import {
   validateOptionalApprovalUuid,
 } from '@/api/approvals';
 import {
+  DRIFT_DIFF_CATEGORY,
+  DRIFT_DIFF_SEVERITY,
   acceptDriftBaseline,
   buildDriftAcceptApprovalPayload,
+  classifyDriftDiffPath,
+  extractHidsBaselineSummary,
   parseDriftDiffEntries,
   type DriftBaselineDto,
 } from '@/api/devsecops';
@@ -60,6 +64,25 @@ let awaitingStepUp = false;
 
 const diffEntries = computed(() =>
   props.baseline ? parseDriftDiffEntries(props.baseline.last_diff_json) : [],
+);
+
+const classifiedDiffEntries = computed(() =>
+  diffEntries.value.map((entry) => ({
+    entry,
+    meta: classifyDriftDiffPath(entry.path),
+  })),
+);
+
+const hidsSummary = computed(() =>
+  extractHidsBaselineSummary(
+    props.baseline?.last_observed_json ?? props.baseline?.baseline_json,
+  ),
+);
+
+const hasFimTamper = computed(() =>
+  classifiedDiffEntries.value.some(
+    (item) => item.meta.category === DRIFT_DIFF_CATEGORY.FIM_TAMPER,
+  ),
 );
 
 const canAccept = computed(
@@ -212,6 +235,30 @@ async function handleAcceptBaseline(): Promise<void> {
         <span class="err-copy">{{ baseline.last_error }}</span>
       </div>
 
+      <div v-if="hidsSummary.hasAny" class="hids-summary-strip font-mono" data-testid="drift-hids-chips">
+        <span
+          v-if="hidsSummary.fimFileCount !== null"
+          class="badge"
+          :class="hasFimTamper ? 'badge-rose' : 'badge-sky'"
+        >
+          FIM Files: {{ hidsSummary.fimFileCount }}
+        </span>
+        <span
+          v-if="hidsSummary.wildcardListenerCount !== null"
+          class="badge"
+          :class="hidsSummary.wildcardListenerCount > 0 ? 'badge-rose' : 'badge-emerald'"
+        >
+          Wildcard Listeners: {{ hidsSummary.wildcardListenerCount }}
+        </span>
+        <span
+          v-if="hidsSummary.privilegedContainerCount !== null"
+          class="badge"
+          :class="hidsSummary.privilegedContainerCount > 0 ? 'badge-rose' : 'badge-emerald'"
+        >
+          Privileged Containers: {{ hidsSummary.privilegedContainerCount }}
+        </span>
+      </div>
+
       <dl class="digest-card">
         <div class="digest-row">
           <dt>Approved Baseline SHA-256</dt>
@@ -267,16 +314,32 @@ async function handleAcceptBaseline(): Promise<void> {
           <table class="operational-table diff-table">
             <thead>
               <tr>
+                <th scope="col">Category</th>
                 <th scope="col">Path</th>
                 <th scope="col">Approved Baseline</th>
                 <th scope="col">Observed</th>
               </tr>
             </thead>
             <tbody>
-              <tr v-for="entry in diffEntries" :key="entry.path">
-                <td class="font-mono diff-cell">{{ entry.path }}</td>
-                <td class="font-mono diff-cell diff-expected">{{ formatDiffVal(entry.expected) }}</td>
-                <td class="font-mono diff-cell diff-actual">{{ formatDiffVal(entry.actual) }}</td>
+              <tr v-for="item in classifiedDiffEntries" :key="item.entry.path">
+                <td>
+                  <span
+                    class="diff-category-pill font-mono"
+                    :class="item.meta.severity === DRIFT_DIFF_SEVERITY.CRITICAL ? 'is-crit' : 'is-warn'"
+                    :data-severity="item.meta.severity"
+                    data-testid="drift-diff-category"
+                  >
+                    {{ item.meta.label }}
+                  </span>
+                </td>
+                <td class="font-mono diff-cell">{{ item.entry.path }}</td>
+                <td class="font-mono diff-cell diff-expected">{{ formatDiffVal(item.entry.expected) }}</td>
+                <td
+                  class="font-mono diff-cell"
+                  :class="item.meta.severity === DRIFT_DIFF_SEVERITY.CRITICAL ? 'diff-actual-crit' : 'diff-actual'"
+                >
+                  {{ formatDiffVal(item.entry.actual) }}
+                </td>
               </tr>
             </tbody>
           </table>
@@ -346,6 +409,7 @@ async function handleAcceptBaseline(): Promise<void> {
 <style scoped>
 .drift-drawer-stack { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
 .detail-badges { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.hids-summary-strip { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .err-copy { flex: 1; }
 .sub-copy { font-size: 11px; color: var(--text-muted); overflow-wrap: anywhere; }
 .digest-card {
@@ -367,7 +431,29 @@ async function handleAcceptBaseline(): Promise<void> {
 .calm-box { padding: 12px; }
 .diff-cell { overflow-wrap: anywhere; word-break: break-word; max-width: 240px; }
 .diff-expected { color: var(--text-secondary); }
-.diff-actual { color: var(--color-status-warning); }
+.diff-actual { color: var(--status-warn); }
+.diff-actual-crit { color: var(--status-crit); font-weight: 600; }
+.diff-category-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: var(--rounded-full);
+  border: 1px solid transparent;
+  font-size: var(--text-tag-fluid);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.diff-category-pill.is-crit {
+  color: var(--status-crit);
+  background-color: var(--bg-pill-rose);
+  border-color: var(--border-pill-rose);
+}
+.diff-category-pill.is-warn {
+  color: var(--status-warn);
+  background-color: var(--bg-pill-amber);
+  border-color: var(--border-pill-amber);
+}
 .json-pre {
   margin: 0;
   padding: 12px;

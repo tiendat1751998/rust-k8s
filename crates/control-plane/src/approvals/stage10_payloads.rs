@@ -48,18 +48,40 @@ pub fn build_k8s_etcd_recover_approval_payload(
     })
 }
 
-/// Canonical `host.security_hardening.apply` 4-Eyes payload (`v20_host_security_hardening_apply`).
+/// Canonical `host.security_hardening.apply` 4-Eyes payload (`v20_host_security_hardening_apply` & `v21_host_security_hardening_v2_apply`).
+/// Stage 11 v2 booleans are inserted ONLY when `true` so Stage 10 `v20` digests remain 100% byte-identical.
 pub fn build_host_security_hardening_approval_payload(
     node_id: NodeId,
     req: &HostSecurityHardeningRequest,
 ) -> Value {
-    json!({
-        "node_id": node_id,
-        "dry_run": req.dry_run,
-        "close_docker_tcp_2375": req.close_docker_tcp_2375,
-        "restrict_redis_6379_to_local_and_lan": req.restrict_redis_6379_to_local_and_lan,
-        "ensure_lan_safe_host_firewall": req.ensure_lan_safe_host_firewall,
-    })
+    let mut map = serde_json::Map::new();
+    map.insert("node_id".to_owned(), json!(node_id));
+    map.insert("dry_run".to_owned(), json!(req.dry_run));
+    map.insert(
+        "close_docker_tcp_2375".to_owned(),
+        json!(req.close_docker_tcp_2375),
+    );
+    map.insert(
+        "restrict_redis_6379_to_local_and_lan".to_owned(),
+        json!(req.restrict_redis_6379_to_local_and_lan),
+    );
+    map.insert(
+        "ensure_lan_safe_host_firewall".to_owned(),
+        json!(req.ensure_lan_safe_host_firewall),
+    );
+    if req.lock_down_exposed_internal_services {
+        map.insert(
+            "lock_down_exposed_internal_services".to_owned(),
+            json!(true),
+        );
+    }
+    if req.restrict_k8s_control_ports_to_lan {
+        map.insert("restrict_k8s_control_ports_to_lan".to_owned(), json!(true));
+    }
+    if req.throttle_ssh_port_22_bruteforce {
+        map.insert("throttle_ssh_port_22_bruteforce".to_owned(), json!(true));
+    }
+    Value::Object(map)
 }
 
 #[cfg(test)]
@@ -126,6 +148,7 @@ mod tests {
                 close_docker_tcp_2375: true,
                 restrict_redis_6379_to_local_and_lan: true,
                 ensure_lan_safe_host_firewall: true,
+                ..Default::default()
             },
         );
         let hard_b = build_host_security_hardening_approval_payload(
@@ -135,11 +158,28 @@ mod tests {
                 close_docker_tcp_2375: true,
                 restrict_redis_6379_to_local_and_lan: true,
                 ensure_lan_safe_host_firewall: true,
+                ..Default::default()
+            },
+        );
+        let hard_v2 = build_host_security_hardening_approval_payload(
+            node,
+            &HostSecurityHardeningRequest {
+                dry_run: false,
+                close_docker_tcp_2375: true,
+                restrict_redis_6379_to_local_and_lan: true,
+                ensure_lan_safe_host_firewall: true,
+                lock_down_exposed_internal_services: true,
+                restrict_k8s_control_ports_to_lan: true,
+                throttle_ssh_port_22_bruteforce: true,
             },
         );
         assert_ne!(
             canonical_payload_sha256(&hard_a),
             canonical_payload_sha256(&hard_b)
+        );
+        assert_ne!(
+            canonical_payload_sha256(&hard_a),
+            canonical_payload_sha256(&hard_v2)
         );
     }
 }

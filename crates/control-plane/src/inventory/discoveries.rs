@@ -46,6 +46,12 @@ pub enum DiscoveryItemKind {
     UnauthDockerTcp2375,
     #[serde(rename = "unprotected_redis_6379")]
     UnprotectedRedis6379,
+    #[serde(rename = "exposed_tmp_http_8765")]
+    ExposedTmpHttp8765,
+    UnprotectedInternalServices,
+    UnprotectedK8sControlPorts,
+    #[serde(rename = "ssh_port_22_unthrottled")]
+    SshPort22Unthrottled,
     K8sClusterReadyToOnboard,
     SwarmManagerActive,
     LocalPostgresDetected,
@@ -73,6 +79,7 @@ pub struct HostDiscoveryItemDto {
     pub summary: String,
     pub recommended_action: String,
     pub already_onboarded: bool,
+    pub hardening_policy_persisted: bool,
 }
 
 /// Closed target enum for `POST /api/v1/hosts/{id}/onboard-discovered`.
@@ -262,6 +269,7 @@ pub async fn list_host_discoveries(
             row.try_get("discovered_capabilities")?;
         let cap: NodeDiscoveredCapabilities = serde_json::from_value(raw_cap.0).unwrap_or_default();
 
+        let policy_persisted = cap.hardening_policy_persisted;
         if cap.etcd_corrupt_detected {
             items.push(HostDiscoveryItemDto {
                 node_id,
@@ -272,6 +280,7 @@ pub async fn list_host_discoveries(
                 summary: "Control-plane agent detected etcd data corruption or crashlooping; API server requires 2-tier recovery.".to_owned(),
                 recommended_action: "repair_etcd_data_dir".to_owned(),
                 already_onboarded: false,
+                hardening_policy_persisted: policy_persisted,
             });
         }
         if cap.unauth_docker_tcp_2375 {
@@ -286,6 +295,7 @@ pub async fn list_host_discoveries(
                         .to_owned(),
                 recommended_action: "apply_host_security_hardening".to_owned(),
                 already_onboarded: false,
+                hardening_policy_persisted: policy_persisted,
             });
         }
         if cap.unprotected_redis_6379 {
@@ -299,6 +309,77 @@ pub async fn list_host_discoveries(
                     .to_owned(),
                 recommended_action: "apply_host_security_hardening".to_owned(),
                 already_onboarded: false,
+                hardening_policy_persisted: policy_persisted,
+            });
+        }
+        if cap.exposed_tmp_http_8765 {
+            items.push(HostDiscoveryItemDto {
+                node_id,
+                hostname: hostname.clone(),
+                kind: DiscoveryItemKind::ExposedTmpHttp8765,
+                severity: DiscoverySeverity::Critical,
+                title: format!("Exposed temporary HTTP port :8765 on {hostname}"),
+                summary:
+                    "Unprotected TCP port 8765 is listening on non-loopback interfaces; lock down to localhost."
+                        .to_owned(),
+                recommended_action: "apply_host_security_hardening".to_owned(),
+                already_onboarded: false,
+                hardening_policy_persisted: policy_persisted,
+            });
+        }
+        if !cap.unprotected_internal_service_ports.is_empty() {
+            let ports_csv = cap
+                .unprotected_internal_service_ports
+                .iter()
+                .map(u16::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            items.push(HostDiscoveryItemDto {
+                node_id,
+                hostname: hostname.clone(),
+                kind: DiscoveryItemKind::UnprotectedInternalServices,
+                severity: DiscoverySeverity::Critical,
+                title: format!("Unprotected internal service ports on {hostname}"),
+                summary: format!(
+                    "Internal database/registry/broker ports ({ports_csv}) are exposed without LAN firewall restriction."
+                ),
+                recommended_action: "apply_host_security_hardening".to_owned(),
+                already_onboarded: false,
+                hardening_policy_persisted: policy_persisted,
+            });
+        }
+        if !cap.unprotected_k8s_control_ports.is_empty() {
+            let ports_csv = cap
+                .unprotected_k8s_control_ports
+                .iter()
+                .map(u16::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            items.push(HostDiscoveryItemDto {
+                node_id,
+                hostname: hostname.clone(),
+                kind: DiscoveryItemKind::UnprotectedK8sControlPorts,
+                severity: DiscoverySeverity::Critical,
+                title: format!("Unprotected Kubernetes control-plane ports on {hostname}"),
+                summary: format!(
+                    "Kubernetes etcd/kubelet/control-plane ports ({ports_csv}) are exposed without LAN firewall restriction."
+                ),
+                recommended_action: "apply_host_security_hardening".to_owned(),
+                already_onboarded: false,
+                hardening_policy_persisted: policy_persisted,
+            });
+        }
+        if cap.ssh_port_22_unthrottled {
+            items.push(HostDiscoveryItemDto {
+                node_id,
+                hostname: hostname.clone(),
+                kind: DiscoveryItemKind::SshPort22Unthrottled,
+                severity: DiscoverySeverity::Warning,
+                title: format!("Unthrottled SSH port :22 on {hostname}"),
+                summary: "SSH port 22 is exposed without host-level hashlimit/UFW brute-force rate limiting.".to_owned(),
+                recommended_action: "apply_host_security_hardening".to_owned(),
+                already_onboarded: false,
+                hardening_policy_persisted: policy_persisted,
             });
         }
         if cap.k8s_control_plane && cap.kubeconfig_present {
@@ -313,6 +394,7 @@ pub async fn list_host_discoveries(
                 summary: "Host has local admin kubeconfig and can be onboarded over the agent tunnel without SSH or manual kubeconfig upload.".to_owned(),
                 recommended_action: "onboard_k8s_host_local".to_owned(),
                 already_onboarded: onboarded,
+                hardening_policy_persisted: policy_persisted,
             });
         }
         if cap.docker_swarm_manager {
@@ -326,6 +408,7 @@ pub async fn list_host_discoveries(
                 summary: "Active Docker Swarm manager detected; link to a workspace Swarm cluster for fleet service operations.".to_owned(),
                 recommended_action: "onboard_docker_swarm".to_owned(),
                 already_onboarded: onboarded,
+                hardening_policy_persisted: policy_persisted,
             });
         }
         if cap.postgres_listening {
@@ -338,6 +421,7 @@ pub async fn list_host_discoveries(
                 summary: "PostgreSQL service detected on port 5432; register a saved DB connection backed by Vault secrets.".to_owned(),
                 recommended_action: "register_postgres_connection".to_owned(),
                 already_onboarded: pg_conn_nodes.contains(&node_uuid),
+                hardening_policy_persisted: policy_persisted,
             });
         }
         if cap.redis_listening {
@@ -350,6 +434,7 @@ pub async fn list_host_discoveries(
                 summary: "Redis service detected on port 6379; register a saved DB connection for Deep Studio browsing.".to_owned(),
                 recommended_action: "register_redis_connection".to_owned(),
                 already_onboarded: redis_conn_nodes.contains(&node_uuid),
+                hardening_policy_persisted: policy_persisted,
             });
         }
     }

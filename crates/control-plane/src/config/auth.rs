@@ -23,6 +23,11 @@ use crate::auth::RateLimitConfig;
 const MAX_KID_LEN: usize = 128;
 const MIN_JWT_SECRET_BYTES: usize = 32;
 
+/// Fixed 60-second sliding/fixed window for pre-DB per-replica ingress flood shedding.
+pub const INGRESS_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
+/// Upper bound per outbound real-time critical security incident delivery batch.
+pub const SECURITY_INCIDENT_DISPATCH_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Pre-workspace auth guardrails and Tier-2 workspace auth policy defaults (`AUTH_*`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AuthConfig {
@@ -36,6 +41,11 @@ pub struct AuthConfig {
     pub mfa_challenge_ttl_secs: i64,
     pub mfa_enroll_ttl_secs: i64,
     pub api_key_default_ttl_days: i64,
+    pub max_active_refresh_sessions: i64,
+    pub ingress_rl_agent_enroll_per_min: u32,
+    pub ingress_rl_auth_refresh_per_min: u32,
+    pub ingress_rl_telegram_webhook_per_min: u32,
+    pub security_incident_notify_cooldown_secs: i64,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -52,6 +62,11 @@ impl AuthConfig {
             mfa_challenge_ttl_secs: 300,
             mfa_enroll_ttl_secs: 600,
             api_key_default_ttl_days: 90,
+            max_active_refresh_sessions: 16,
+            ingress_rl_agent_enroll_per_min: 20,
+            ingress_rl_auth_refresh_per_min: 60,
+            ingress_rl_telegram_webhook_per_min: 60,
+            security_incident_notify_cooldown_secs: 300,
         }
     }
 }
@@ -139,6 +154,21 @@ pub(super) fn parse_auth_config(map: &mut HashMap<String, String>) -> anyhow::Re
         api_key_default_ttl_days <= api_key_max_ttl_days,
         "AUTH_API_KEY_DEFAULT_TTL_DAYS ({api_key_default_ttl_days}) must be <= AUTH_API_KEY_MAX_TTL_DAYS ({api_key_max_ttl_days})"
     );
+    let max_active_refresh_sessions =
+        parse_range(map, "AUTH_MAX_ACTIVE_REFRESH_SESSIONS", 16_i64, 1, 64)?;
+    let ingress_rl_agent_enroll_per_min =
+        parse_range(map, "INGRESS_RL_AGENT_ENROLL_PER_MIN", 20_u32, 1, 600)?;
+    let ingress_rl_auth_refresh_per_min =
+        parse_range(map, "INGRESS_RL_AUTH_REFRESH_PER_MIN", 60_u32, 1, 1_200)?;
+    let ingress_rl_telegram_webhook_per_min =
+        parse_range(map, "INGRESS_RL_TELEGRAM_WEBHOOK_PER_MIN", 60_u32, 1, 1_200)?;
+    let security_incident_notify_cooldown_secs = parse_range(
+        map,
+        "SECURITY_INCIDENT_NOTIFY_COOLDOWN_SECS",
+        300_i64,
+        30,
+        86_400,
+    )?;
     Ok(AuthConfig {
         lockout_threshold,
         lockout_duration_secs,
@@ -150,6 +180,11 @@ pub(super) fn parse_auth_config(map: &mut HashMap<String, String>) -> anyhow::Re
         mfa_challenge_ttl_secs,
         mfa_enroll_ttl_secs,
         api_key_default_ttl_days,
+        max_active_refresh_sessions,
+        ingress_rl_agent_enroll_per_min,
+        ingress_rl_auth_refresh_per_min,
+        ingress_rl_telegram_webhook_per_min,
+        security_incident_notify_cooldown_secs,
     })
 }
 
@@ -457,6 +492,11 @@ mod tests {
             ("AUTH_MFA_CHALLENGE_TTL_SECS", "180"),
             ("AUTH_MFA_ENROLL_TTL_SECS", "900"),
             ("AUTH_API_KEY_DEFAULT_TTL_DAYS", "180"),
+            ("AUTH_MAX_ACTIVE_REFRESH_SESSIONS", "24"),
+            ("INGRESS_RL_AGENT_ENROLL_PER_MIN", "30"),
+            ("INGRESS_RL_AUTH_REFRESH_PER_MIN", "120"),
+            ("INGRESS_RL_TELEGRAM_WEBHOOK_PER_MIN", "90"),
+            ("SECURITY_INCIDENT_NOTIFY_COOLDOWN_SECS", "600"),
         ]))
         .unwrap();
         assert_eq!(custom.lockout_threshold, 10);
@@ -469,6 +509,11 @@ mod tests {
         assert_eq!(custom.mfa_challenge_ttl_secs, 180);
         assert_eq!(custom.mfa_enroll_ttl_secs, 900);
         assert_eq!(custom.api_key_default_ttl_days, 180);
+        assert_eq!(custom.max_active_refresh_sessions, 24);
+        assert_eq!(custom.ingress_rl_agent_enroll_per_min, 30);
+        assert_eq!(custom.ingress_rl_auth_refresh_per_min, 120);
+        assert_eq!(custom.ingress_rl_telegram_webhook_per_min, 90);
+        assert_eq!(custom.security_incident_notify_cooldown_secs, 600);
 
         for (k, v) in [
             ("AUTH_LOCKOUT_THRESHOLD", "0"),
@@ -491,6 +536,16 @@ mod tests {
             ("AUTH_MFA_ENROLL_TTL_SECS", "3601"),
             ("AUTH_API_KEY_DEFAULT_TTL_DAYS", "0"),
             ("AUTH_API_KEY_DEFAULT_TTL_DAYS", "366"),
+            ("AUTH_MAX_ACTIVE_REFRESH_SESSIONS", "0"),
+            ("AUTH_MAX_ACTIVE_REFRESH_SESSIONS", "65"),
+            ("INGRESS_RL_AGENT_ENROLL_PER_MIN", "0"),
+            ("INGRESS_RL_AGENT_ENROLL_PER_MIN", "601"),
+            ("INGRESS_RL_AUTH_REFRESH_PER_MIN", "0"),
+            ("INGRESS_RL_AUTH_REFRESH_PER_MIN", "1201"),
+            ("INGRESS_RL_TELEGRAM_WEBHOOK_PER_MIN", "0"),
+            ("INGRESS_RL_TELEGRAM_WEBHOOK_PER_MIN", "1201"),
+            ("SECURITY_INCIDENT_NOTIFY_COOLDOWN_SECS", "29"),
+            ("SECURITY_INCIDENT_NOTIFY_COOLDOWN_SECS", "86401"),
         ] {
             assert!(
                 parse_auth_config(&mut map_from(&[(k, v)])).is_err(),

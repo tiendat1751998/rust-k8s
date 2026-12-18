@@ -3,6 +3,7 @@
 pub mod certbot;
 pub mod firewall;
 pub mod hardening;
+pub mod hardening_policy;
 pub mod nginx;
 pub mod nginx_dns;
 mod nginx_fs;
@@ -49,6 +50,7 @@ const MAX_ERR_DETAIL_BYTES: usize = 1024;
 pub struct HostSysOpsService {
     pub(crate) cfg: SysOpsAgentConfig,
     pub(crate) proc_root: PathBuf,
+    pub(crate) state_dir: PathBuf,
     pub(crate) allow_host_hardening: bool,
     pub(crate) apt_sem: Arc<Semaphore>,
     pub(crate) nginx_sem: Arc<Semaphore>,
@@ -61,6 +63,7 @@ impl HostSysOpsService {
         Self {
             cfg: config.sysops.clone(),
             proc_root: config.proc_root.clone(),
+            state_dir: config.zero_ssh.state_dir.clone(),
             allow_host_hardening: config.zero_ssh.allow_host_hardening,
             apt_sem: Arc::new(Semaphore::new(1)),
             nginx_sem: Arc::new(Semaphore::new(1)),
@@ -137,8 +140,88 @@ impl HostSysOpsService {
             self.allow_host_hardening,
             lease_granted,
             swarm_active,
+            &self.state_dir,
         )
         .await
+    }
+
+    /// Re-applies any reboot-persisted `$AGENT_STATE_DIR/hardening_policy.json` on agent startup.
+    /// Logs errors cleanly and NEVER panics or aborts daemon startup on missing/corrupt policy files.
+    pub async fn reconcile_persisted_hardening_on_startup(&self, swarm_active: bool) {
+        let paths = hardening::HardeningPaths::default_linux_with_state_dir(self.state_dir.clone());
+        match self
+            .reconcile_persisted_hardening_with_paths(swarm_active, &paths)
+            .await
+        {
+            Ok(Some(report)) => {
+                tracing::info!(
+                    docker_tcp_2375_closed = report.docker_tcp_2375_closed,
+                    redis_6379_restricted = report.redis_6379_restricted,
+                    internal_services_locked_down = report.internal_services_locked_down,
+                    k8s_control_ports_restricted = report.k8s_control_ports_restricted,
+                    ssh_port_22_throttled = report.ssh_port_22_throttled,
+                    policy_persisted = report.policy_persisted,
+                    steps = report.steps.len(),
+                    "reconciled persisted host hardening policy on startup"
+                );
+            }
+            Ok(None) => {
+                tracing::debug!(
+                    state_dir = %self.state_dir.display(),
+                    "no persisted host hardening policy found on startup"
+                );
+            }
+            Err(err) => {
+                tracing::error!(
+                    state_dir = %self.state_dir.display(),
+                    error = %err,
+                    "failed reconciling persisted host hardening policy on startup; continuing boot"
+                );
+            }
+        }
+    }
+
+    /// Parameterizable startup reconciliation entrypoint used in production and isolated tests.
+    pub async fn reconcile_persisted_hardening_with_paths(
+        &self,
+        swarm_active: bool,
+        paths: &hardening::HardeningPaths,
+    ) -> Result<Option<common::HostSecurityHardeningReport>, String> {
+        let Some(state_dir) = paths.state_dir.clone() else {
+            return Ok(None);
+        };
+        let loaded = tokio::task::spawn_blocking(move || {
+            hardening_policy::load_persisted_hardening_policy(&state_dir)
+        })
+        .await
+        .map_err(|err| format!("hardening policy load task failed: {err}"))?
+        .map_err(|err| format!("{err:#}"))?;
+
+        let Some(policy) = loaded else {
+            return Ok(None);
+        };
+        if !policy.any_enabled() {
+            return Ok(None);
+        }
+
+        let req = policy.to_apply_request();
+        match hardening::apply_host_security_hardening_with_paths(
+            &self.cfg,
+            &self.ufw_sem,
+            req,
+            true,
+            true,
+            swarm_active,
+            paths,
+        )
+        .await
+        {
+            AgentResponse::HostSecurityHardeningResult(report) => Ok(Some(report)),
+            AgentResponse::Error { code, message } => {
+                Err(format!("reconciliation returned {code}: {message}"))
+            }
+            other => Err(format!("unexpected reconciliation response: {other:?}")),
+        }
     }
 
     pub async fn list_packages(&self, _req: ListHostPackagesRequest) -> AgentResponse {

@@ -179,6 +179,7 @@ pub fn build_cors_layer(origins: &[HeaderValue]) -> CorsLayer {
             HeaderName::from_static("x-workspace-id"),
             HeaderName::from_static("x-step-up-token"),
             HeaderName::from_static("x-approval-request-id"),
+            HeaderName::from_static("x-csrf-protection"),
             X_REQUEST_ID,
         ])
         .expose_headers([X_REQUEST_ID])

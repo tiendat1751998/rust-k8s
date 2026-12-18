@@ -23,6 +23,7 @@ export const VAULT_SECRET_KIND_LABELS: Record<VaultSecretKind, string> = {
 };
 
 export const ACTION_VAULT_SECRET_CREATE = 'vault.secret.create' as const;
+export const ACTION_VAULT_SECRET_ROTATE = 'vault.secret.rotate' as const;
 export const ACTION_VAULT_SECRET_DELETE = 'vault.secret.delete' as const;
 
 const VAULT_REF_REGEX =
@@ -38,16 +39,25 @@ export interface VaultSecretMetadataDto {
   scoped_node_id: string | null;
   key_version: number;
   secret_hint: string;
+  description?: string | null;
   created_by: string | null;
   created_at: string;
   updated_at: string;
+  rotated_at?: string | null;
 }
+
+export type VaultSecretMetadata = VaultSecretMetadataDto;
 
 export interface CreateVaultSecretRequest {
   name: string;
   secret_kind: VaultSecretKind;
   secret_value: string;
   scoped_node_id?: string | null;
+}
+
+export interface RotateVaultSecretRequest {
+  secret_value: string;
+  description?: string | null;
 }
 
 export interface DeleteVaultSecretResponse {
@@ -95,6 +105,30 @@ export async function createVaultSecret(
     stepUpTargetId: cleanName,
     stepUpSummary: `Create Vault Secret (${cleanName})`,
   });
+}
+
+export async function rotateVaultSecret(
+  secretId: string,
+  payload: RotateVaultSecretRequest,
+  stepUpToken?: string,
+  signal?: AbortSignal,
+): Promise<ApiEnvelope<VaultSecretMetadataDto>> {
+  const cleanDescription = payload.description?.trim();
+  return apiClient.request<VaultSecretMetadataDto>(
+    `/api/v1/vault/secrets/${encodeURIComponent(secretId)}`,
+    {
+      method: 'PUT',
+      body: JSON.stringify({
+        secret_value: payload.secret_value,
+        ...(cleanDescription ? { description: cleanDescription } : {}),
+      }),
+      signal,
+      stepUpToken,
+      stepUpAction: ACTION_VAULT_SECRET_ROTATE,
+      stepUpTargetId: secretId,
+      stepUpSummary: `Rotate Vault Secret (${secretId.slice(0, 8)})`,
+    },
+  );
 }
 
 export async function deleteVaultSecret(

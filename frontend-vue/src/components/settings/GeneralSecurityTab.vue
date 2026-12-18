@@ -6,6 +6,7 @@ import {
   normalizeGovernanceMode,
   type GovernanceMode,
 } from '@/api/governance';
+import { CAPABILITY } from '@/api/iam';
 import {
   TIER3_SETTINGS_SPECS,
   parseTier3Integer,
@@ -23,6 +24,8 @@ import { isAbortError } from '@/utils/format';
 import StatusDot from '@/components/common/StatusDot.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
+import ActiveSessionsPanel from '@/components/settings/ActiveSessionsPanel.vue';
+import VaultSecretsPanel from '@/components/settings/VaultSecretsPanel.vue';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -38,6 +41,9 @@ const emit = defineEmits<{
 
 const auth = useAuthStore();
 const app = useAppStore();
+const canManageVault = computed(
+  () => props.isAdmin && auth.isAuthenticated && auth.isAdmin && auth.can(CAPABILITY.SETTINGS_MANAGE),
+);
 const uid = useId();
 const wsNameId = `set-wsname-${uid}`;
 const pubKeyId = `set-pubkey-${uid}`;
@@ -728,7 +734,7 @@ onUnmounted(() => {
       </div>
     </form>
 
-    <section class="split-section split-section-last">
+    <section class="split-section">
       <div class="split-rail">
         <div class="split-title-row">
           <span class="settings-card-icon" data-accent="sky" aria-hidden="true"><BaseIcon name="lock" :size="15" /></span>
@@ -784,6 +790,9 @@ onUnmounted(() => {
         </div>
       </div>
     </section>
+
+    <ActiveSessionsPanel />
+    <VaultSecretsPanel v-if="canManageVault" />
   </div>
 </template>
 

@@ -109,9 +109,15 @@ async fn main() -> anyhow::Result<()> {
         shutdown.child_token(),
     );
 
+    let sysops_startup = k8s_agent::sysops::HostSysOpsService::from_agent_config(&config);
+    sysops_startup
+        .reconcile_persisted_hardening_on_startup(docker.is_swarm_active())
+        .await;
+
     let discovery_paths = DiscoveryProbePaths::from_agent_paths(
         config.proc_root.clone(),
         config.zero_ssh.admin_kubeconfig_path.clone(),
+        config.zero_ssh.state_dir.clone(),
     );
     let discovery_handle = spawn_discovery_probe(
         discovery_paths,

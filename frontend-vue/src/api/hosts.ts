@@ -8,6 +8,7 @@ import {
   type NodeLeaseMode,
 } from '@/api/approvals';
 import { apiClient, type ApiEnvelope } from '@/api/client';
+import type { FimFileDigest, HostBaselineSnapshotDto } from '@/api/devsecops';
 import {
   remediateK8sNode,
   type K8sFindingSeverity,
@@ -16,7 +17,7 @@ import {
 } from '@/api/k8sRescue';
 import type { NodeStatus, RuntimeKind } from '@/api/telemetry';
 
-export { remediateK8sNode };
+export { remediateK8sNode, type FimFileDigest, type HostBaselineSnapshotDto };
 
 export type ClusterKind = 'kubernetes' | 'docker_swarm';
 export type ClusterStatus = 'healthy' | 'degraded' | 'unreachable' | 'unknown';
@@ -53,6 +54,11 @@ export interface NodeDiscoveredCapabilities {
   nginx_active?: boolean;
   ufw_installed?: boolean;
   ufw_active?: boolean;
+  exposed_tmp_http_8765?: boolean;
+  unprotected_internal_service_ports?: number[];
+  unprotected_k8s_control_ports?: number[];
+  ssh_port_22_unthrottled?: boolean;
+  hardening_policy_persisted?: boolean;
 }
 
 export interface ActiveCapabilityLeaseSummary {
@@ -846,6 +852,9 @@ export interface HostSecurityHardeningRequest {
   close_docker_tcp_2375: boolean;
   restrict_redis_6379_to_local_and_lan: boolean;
   ensure_lan_safe_host_firewall: boolean;
+  lock_down_exposed_internal_services?: boolean;
+  restrict_k8s_control_ports_to_lan?: boolean;
+  throttle_ssh_port_22_bruteforce?: boolean;
 }
 
 export interface HardeningStepOutcome {
@@ -859,6 +868,10 @@ export interface HostSecurityHardeningReport {
   docker_tcp_2375_closed: boolean;
   redis_6379_restricted: boolean;
   firewall_safe_active: boolean;
+  internal_services_locked_down?: boolean;
+  k8s_control_ports_restricted?: boolean;
+  ssh_port_22_throttled?: boolean;
+  policy_persisted?: boolean;
   preserved_ports: string[];
   steps: HardeningStepOutcome[];
 }
@@ -867,6 +880,10 @@ export const DISCOVERY_ITEM_KIND = {
   K8S_ETCD_CORRUPT: 'k8s_etcd_corrupt',
   UNAUTH_DOCKER_TCP_2375: 'unauth_docker_tcp_2375',
   UNPROTECTED_REDIS_6379: 'unprotected_redis_6379',
+  EXPOSED_TMP_HTTP_8765: 'exposed_tmp_http_8765',
+  UNPROTECTED_INTERNAL_SERVICES: 'unprotected_internal_services',
+  UNPROTECTED_K8S_CONTROL_PORTS: 'unprotected_k8s_control_ports',
+  SSH_PORT_22_UNTHROTTLED: 'ssh_port_22_unthrottled',
   K8S_CLUSTER_READY_TO_ONBOARD: 'k8s_cluster_ready_to_onboard',
   SWARM_MANAGER_ACTIVE: 'swarm_manager_active',
   LOCAL_POSTGRES_DETECTED: 'local_postgres_detected',
@@ -894,6 +911,7 @@ export interface HostDiscoveryItemDto {
   summary: string;
   recommended_action: string;
   already_onboarded: boolean;
+  hardening_policy_persisted?: boolean;
 }
 
 export const ONBOARD_DISCOVERED_TARGET = {
@@ -1037,18 +1055,28 @@ export async function applyHostSecurityHardening(
     signal?: AbortSignal;
   },
 ): Promise<ApiEnvelope<HostSecurityHardeningReport>> {
+  const body: HostSecurityHardeningRequest = {
+    dry_run: Boolean(payload.dry_run),
+    close_docker_tcp_2375: Boolean(payload.close_docker_tcp_2375),
+    restrict_redis_6379_to_local_and_lan: Boolean(
+      payload.restrict_redis_6379_to_local_and_lan,
+    ),
+    ensure_lan_safe_host_firewall: Boolean(payload.ensure_lan_safe_host_firewall),
+    ...(payload.lock_down_exposed_internal_services
+      ? { lock_down_exposed_internal_services: true }
+      : {}),
+    ...(payload.restrict_k8s_control_ports_to_lan
+      ? { restrict_k8s_control_ports_to_lan: true }
+      : {}),
+    ...(payload.throttle_ssh_port_22_bruteforce
+      ? { throttle_ssh_port_22_bruteforce: true }
+      : {}),
+  };
   return apiClient.request<HostSecurityHardeningReport>(
     `/api/v1/hosts/${encodeURIComponent(nodeId)}/security-hardening`,
     {
       method: 'POST',
-      body: JSON.stringify({
-        dry_run: Boolean(payload.dry_run),
-        close_docker_tcp_2375: Boolean(payload.close_docker_tcp_2375),
-        restrict_redis_6379_to_local_and_lan: Boolean(
-          payload.restrict_redis_6379_to_local_and_lan,
-        ),
-        ensure_lan_safe_host_firewall: Boolean(payload.ensure_lan_safe_host_firewall),
-      }),
+      body: JSON.stringify(body),
       signal: opts?.signal,
       stepUpToken: opts?.stepUpToken,
       approvalRequestId: opts?.approvalRequestId?.trim() || undefined,

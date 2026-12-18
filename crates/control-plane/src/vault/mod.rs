@@ -16,11 +16,11 @@ use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use axum::routing::{delete, get};
+use axum::routing::{get, put};
 use chrono::{DateTime, Utc};
 use common::{
-    Capability, ClusterId, DomainError, ErrorCode, MAX_SEALED_SECRET_PLAINTEXT_BYTES, NodeId,
-    UserId, WorkspaceId,
+    Capability, ClusterId, DomainError, ErrorCode, InStreamRedactor,
+    MAX_SEALED_SECRET_PLAINTEXT_BYTES, NodeId, UserId, WorkspaceId,
 };
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
@@ -42,6 +42,7 @@ use crate::inventory::tunnel_rpc_auth::vault_secret_aad;
 use crate::workloads::rbac_scope::RequestAuditCtx;
 
 const MAX_VAULT_SECRET_NAME_LEN: usize = 128;
+const MAX_VAULT_ROTATION_DESC_LEN: usize = 512;
 const MAX_VAULT_LIST_LIMIT: i64 = 200;
 
 /// Closed secret kind enum matching `vault_secrets.secret_kind` PostgreSQL CHECK constraint.
@@ -104,6 +105,24 @@ pub struct VaultSecretMetadataDto {
     pub created_by: Option<UserId>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    pub rotated_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RotateVaultSecretRequest {
+    pub secret_value: SecretString,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+impl fmt::Debug for RotateVaultSecretRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RotateVaultSecretRequest")
+            .field("has_description", &self.description.is_some())
+            .field("secret_value", &"[REDACTED]")
+            .finish()
+    }
 }
 
 #[derive(Deserialize)]
@@ -201,7 +220,23 @@ fn map_vault_row(row: &sqlx::postgres::PgRow) -> Result<VaultSecretMetadataDto, 
             .map(UserId::from_uuid),
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
+        rotated_at: row.try_get("rotated_at")?,
     })
+}
+
+fn validate_optional_rotation_description(raw: Option<&str>) -> Result<Option<String>, AppError> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if trimmed.chars().count() > MAX_VAULT_ROTATION_DESC_LEN
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "rotation description must be 1..=512 printable characters",
+        ));
+    }
+    Ok(Some(InStreamRedactor::redact_str(trimmed)))
 }
 
 fn map_vault_unique_err(err: sqlx::Error) -> AppError {
@@ -251,7 +286,7 @@ pub async fn list_vault_secrets(
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     let rows = sqlx::query(
         "SELECT id, workspace_id, name, secret_kind, scoped_node_id, key_version, \
-                secret_hint, created_by, created_at, updated_at \
+                secret_hint, created_by, created_at, updated_at, rotated_at \
          FROM vault_secrets \
          WHERE workspace_id = $1 \
          ORDER BY name ASC, id ASC \
@@ -410,7 +445,7 @@ pub async fn create_vault_secret(
          (id, workspace_id, name, secret_kind, scoped_node_id, ciphertext, key_version, secret_hint, created_by) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
          RETURNING id, workspace_id, name, secret_kind, scoped_node_id, key_version, \
-                   secret_hint, created_by, created_at, updated_at",
+                   secret_hint, created_by, created_at, updated_at, rotated_at",
     )
     .bind(secret_id)
     .bind(ctx.ws.workspace_id.as_uuid())
@@ -536,6 +571,147 @@ pub async fn delete_vault_secret(
     Ok(ok_json(&ctx.req_id, json!({ "id": id, "deleted": true })))
 }
 
+/// `PUT /api/v1/vault/secrets/{id}` (`admin` + `settings:manage` + Step-Up `vault.secret.rotate`).
+/// Re-encrypts plaintext in-place keeping `vault:<uuid>` and AAD intact while incrementing `key_version`.
+#[tracing::instrument(skip(state, ctx, payload), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id, secret_id = %id))]
+pub async fn rotate_vault_secret(
+    State(state): State<AppState>,
+    ctx: RequestAuditCtx,
+    Path(id): Path<Uuid>,
+    payload: Result<Json<RotateVaultSecretRequest>, JsonRejection>,
+) -> Result<impl IntoResponse, AppError> {
+    ctx.policy
+        .require_workspace(Capability::SettingsManage, WorkspaceRole::Admin)?;
+    ctx.policy.require_workspace_admin()?;
+    let req = map_json_rejection(payload)?;
+
+    let raw_secret = req.secret_value.expose_secret();
+    if raw_secret.is_empty() || raw_secret.len() > MAX_SEALED_SECRET_PLAINTEXT_BYTES {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            format!("secret_value must be 1..={MAX_SEALED_SECRET_PLAINTEXT_BYTES} UTF-8 bytes"),
+        ));
+    }
+    let clean_description = validate_optional_rotation_description(req.description.as_deref())?;
+    let id_str = id.to_string();
+
+    // Enforce R/W horizontal scope parity before Step-Up consumption or rotation.
+    let target_meta: Option<VaultSecretKind> = {
+        let mut read_tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
+        let target_row = sqlx::query(
+            "SELECT vs.scoped_node_id, vs.secret_kind, n.cluster_id \
+             FROM vault_secrets vs \
+             LEFT JOIN nodes n ON n.id = vs.scoped_node_id AND n.workspace_id = vs.workspace_id \
+             WHERE vs.id = $1 AND vs.workspace_id = $2",
+        )
+        .bind(id)
+        .bind(ctx.ws.workspace_id.as_uuid())
+        .fetch_optional(&mut *read_tx)
+        .await?;
+        read_tx.commit().await?;
+
+        if let Some(row) = target_row {
+            let scoped_node = row
+                .try_get::<Option<Uuid>, _>("scoped_node_id")?
+                .map(NodeId::from_uuid);
+            let cluster_id = row
+                .try_get::<Option<Uuid>, _>("cluster_id")?
+                .map(ClusterId::from_uuid);
+            match scoped_node {
+                Some(nid) => {
+                    ctx.policy.require_node(
+                        Capability::SettingsManage,
+                        nid,
+                        cluster_id,
+                        WorkspaceRole::Admin,
+                    )?;
+                }
+                None if ctx.policy.allowed_cluster_ids().is_some() => {
+                    return Err(AppError::new(
+                        ErrorCode::Forbidden,
+                        "cluster-scoped admin cannot rotate workspace-wide vault secrets",
+                    ));
+                }
+                None => {}
+            }
+            Some(row.try_get::<String, _>("secret_kind")?.parse()?)
+        } else {
+            None
+        }
+    };
+
+    StepUpVerified::peek_with_governance(
+        &state,
+        &ctx.headers,
+        &ctx.auth,
+        ctx.ws,
+        Some(("vault.secret.rotate", &id_str)),
+    )
+    .await?;
+
+    let Some(secret_kind) = target_meta else {
+        return Err(AppError::new(ErrorCode::NotFound, "vault secret not found"));
+    };
+
+    let secret_hint = compute_secret_hint(secret_kind, raw_secret);
+    let aad = vault_secret_aad(ctx.ws.workspace_id, id);
+    let sealed = state
+        .crypto
+        .encrypt(ctx.ws.workspace_id, &aad, raw_secret.as_bytes())
+        .await?;
+
+    let mut gov = GovernedMutationTx::begin(
+        &state,
+        &ctx,
+        GovernedMutationSpec {
+            action: "vault.secret.rotate",
+            target_binding: &id_str,
+            four_eyes: FourEyesGate::None,
+        },
+    )
+    .await?;
+
+    let updated = sqlx::query(
+        "UPDATE vault_secrets \
+         SET ciphertext = $1, \
+             key_version = LEAST(key_version + 1, 32767), \
+             secret_hint = $2, \
+             rotated_at = now(), \
+             rotated_by = $3, \
+             updated_at = now() \
+         WHERE id = $4 AND workspace_id = $5 \
+         RETURNING id, workspace_id, name, secret_kind, scoped_node_id, key_version, \
+                   secret_hint, created_by, created_at, updated_at, rotated_at",
+    )
+    .bind(sealed.ciphertext.as_slice())
+    .bind(&secret_hint)
+    .bind(ctx.auth.user_id.as_uuid())
+    .bind(id)
+    .bind(ctx.ws.workspace_id.as_uuid())
+    .fetch_optional(&mut **gov.tx_mut())
+    .await?;
+
+    let Some(row) = updated else {
+        return Err(AppError::new(ErrorCode::NotFound, "vault secret not found"));
+    };
+    let dto = map_vault_row(&row)?;
+    gov.commit_with_audit(
+        "vault.secret.rotated",
+        "vault_secret",
+        &id_str,
+        json!({
+            "name": dto.name,
+            "secret_kind": dto.secret_kind,
+            "scoped_node_id": dto.scoped_node_id,
+            "key_version": dto.key_version,
+            "description": clean_description,
+        }),
+    )
+    .await?;
+
+    Ok(ok_json(&ctx.req_id, dto))
+}
+
 /// Timeout-protected REST router for `/api/v1/vault/secrets*`.
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -543,7 +719,10 @@ pub fn router() -> Router<AppState> {
             "/api/v1/vault/secrets",
             get(list_vault_secrets).post(create_vault_secret),
         )
-        .route("/api/v1/vault/secrets/{id}", delete(delete_vault_secret))
+        .route(
+            "/api/v1/vault/secrets/{id}",
+            put(rotate_vault_secret).delete(delete_vault_secret),
+        )
 }
 
 #[cfg(test)]

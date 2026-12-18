@@ -2,13 +2,18 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { isFourEyesApprovalRequiredError } from '@/api/approvals';
 import {
+  DRIFT_DIFF_CATEGORY,
+  DRIFT_DIFF_SEVERITY,
   acceptDriftBaseline,
   checkDrift,
+  classifyDriftDiffPath,
   deleteDriftBaseline,
+  extractHidsBaselineSummary,
   listDriftBaselines,
   parseDriftDiffEntries,
   type DriftBaselineDto,
   type DriftTargetKind,
+  type HidsBaselineSummary,
 } from '@/api/devsecops';
 import {
   listClusters,
@@ -196,6 +201,22 @@ function canAcceptRow(b: DriftBaselineDto): boolean {
 
 function diffCount(b: DriftBaselineDto): number {
   return parseDriftDiffEntries(b.last_diff_json).length;
+}
+
+function hidsSummaryFor(b: DriftBaselineDto): HidsBaselineSummary {
+  return extractHidsBaselineSummary(b.last_observed_json ?? b.baseline_json);
+}
+
+function hasCriticalHidsDiff(b: DriftBaselineDto): boolean {
+  return parseDriftDiffEntries(b.last_diff_json).some(
+    (entry) => classifyDriftDiffPath(entry.path).severity === DRIFT_DIFF_SEVERITY.CRITICAL,
+  );
+}
+
+function hasFimDiff(b: DriftBaselineDto): boolean {
+  return parseDriftDiffEntries(b.last_diff_json).some(
+    (entry) => classifyDriftDiffPath(entry.path).category === DRIFT_DIFF_CATEGORY.FIM_TAMPER,
+  );
 }
 
 async function loadDrift(): Promise<void> {
@@ -527,6 +548,33 @@ defineExpose({ loadDrift });
         <div class="cell-col">
           <span class="font-semibold">{{ asBaseline(row).target_name }}</span>
           <span class="sub-copy font-mono">{{ driftTargetKindLabel(asBaseline(row).target_kind) }}</span>
+          <div
+            v-if="hidsSummaryFor(asBaseline(row)).hasAny"
+            class="hids-chip-row font-mono"
+            data-testid="drift-hids-chips"
+          >
+            <span
+              v-if="hidsSummaryFor(asBaseline(row)).fimFileCount !== null"
+              class="badge"
+              :class="hasFimDiff(asBaseline(row)) ? 'badge-rose' : 'badge-sky'"
+            >
+              FIM Files: {{ hidsSummaryFor(asBaseline(row)).fimFileCount }}
+            </span>
+            <span
+              v-if="hidsSummaryFor(asBaseline(row)).wildcardListenerCount !== null"
+              class="badge"
+              :class="(hidsSummaryFor(asBaseline(row)).wildcardListenerCount ?? 0) > 0 ? 'badge-rose' : 'badge-emerald'"
+            >
+              Wildcard Listeners: {{ hidsSummaryFor(asBaseline(row)).wildcardListenerCount }}
+            </span>
+            <span
+              v-if="hidsSummaryFor(asBaseline(row)).privilegedContainerCount !== null"
+              class="badge"
+              :class="(hidsSummaryFor(asBaseline(row)).privilegedContainerCount ?? 0) > 0 ? 'badge-rose' : 'badge-emerald'"
+            >
+              Privileged Containers: {{ hidsSummaryFor(asBaseline(row)).privilegedContainerCount }}
+            </span>
+          </div>
         </div>
       </template>
 
@@ -537,6 +585,12 @@ defineExpose({ loadDrift });
             :variant="driftStatusTone(asBaseline(row).drift_status)"
             :label="driftStatusLabel(asBaseline(row).drift_status)"
           />
+          <span
+            v-if="hasCriticalHidsDiff(asBaseline(row))"
+            class="badge badge-rose font-mono"
+          >
+            Critical HIDS
+          </span>
           <span v-if="diffCount(asBaseline(row)) > 0" class="badge badge-amber font-mono">
             {{ diffCount(asBaseline(row)) }} diffs
           </span>
@@ -606,6 +660,32 @@ defineExpose({ loadDrift });
           <span>base {{ truncateDigest(asBaseline(row).baseline_sha256, 10) }}</span>
           <span>obs {{ truncateDigest(asBaseline(row).last_observed_sha256, 10) }}</span>
         </div>
+        <div
+          v-if="hidsSummaryFor(asBaseline(row)).hasAny"
+          class="hids-chip-row font-mono"
+        >
+          <span
+            v-if="hidsSummaryFor(asBaseline(row)).fimFileCount !== null"
+            class="badge"
+            :class="hasFimDiff(asBaseline(row)) ? 'badge-rose' : 'badge-sky'"
+          >
+            FIM Files: {{ hidsSummaryFor(asBaseline(row)).fimFileCount }}
+          </span>
+          <span
+            v-if="hidsSummaryFor(asBaseline(row)).wildcardListenerCount !== null"
+            class="badge"
+            :class="(hidsSummaryFor(asBaseline(row)).wildcardListenerCount ?? 0) > 0 ? 'badge-rose' : 'badge-emerald'"
+          >
+            Wildcard Listeners: {{ hidsSummaryFor(asBaseline(row)).wildcardListenerCount }}
+          </span>
+          <span
+            v-if="hidsSummaryFor(asBaseline(row)).privilegedContainerCount !== null"
+            class="badge"
+            :class="(hidsSummaryFor(asBaseline(row)).privilegedContainerCount ?? 0) > 0 ? 'badge-rose' : 'badge-emerald'"
+          >
+            Privileged Containers: {{ hidsSummaryFor(asBaseline(row)).privilegedContainerCount }}
+          </span>
+        </div>
         <div class="row-actions m-actions">
           <button
             type="button"
@@ -670,7 +750,8 @@ defineExpose({ loadDrift });
 .capture-field { display: flex; flex-direction: column; gap: 8px; }
 .capture-target { flex: 1; min-width: 200px; }
 .filter-sel { width: auto; min-width: 132px; max-width: 100%; }
-.cell-col { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.cell-col { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.hids-chip-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 2px; }
 .sub-copy { font-size: 11px; color: var(--text-muted); overflow-wrap: anywhere; }
 .status-cell { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .row-actions { display: inline-flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }

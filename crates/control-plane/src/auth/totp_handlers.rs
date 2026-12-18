@@ -305,6 +305,20 @@ pub async fn totp_verify(
         .execute(&mut *tx)
         .await?;
 
+        let revoked_siblings: Vec<uuid::Uuid> = sqlx::query_scalar(
+            "UPDATE auth_sessions \
+             SET revoked_at = now() \
+             WHERE user_id = $1 \
+               AND token_kind = 'refresh' \
+               AND revoked_at IS NULL \
+               AND ($2::uuid IS NULL OR id <> $2) \
+             RETURNING id",
+        )
+        .bind(auth.user_id.as_uuid())
+        .bind(auth.session_id)
+        .fetch_all(&mut *tx)
+        .await?;
+
         record_audit_event(
             &mut tx,
             state.audit_chain_key.as_bytes(),
@@ -316,12 +330,22 @@ pub async fn totp_verify(
                 action: "auth.totp.disabled",
                 target_type: "user",
                 target_id: &auth.user_id.to_string(),
-                metadata: serde_json::json!({}),
+                metadata: serde_json::json!({
+                    "revoked_sibling_sessions": revoked_siblings.len(),
+                }),
                 ip_addr,
             },
         )
         .await?;
         tx.commit().await?;
+        if !revoked_siblings.is_empty() {
+            crate::auth::sessions_device::cancel_and_publish_revoked_sessions(
+                &state,
+                auth.user_id,
+                &revoked_siblings,
+            )
+            .await;
+        }
         return Ok(ok_json(
             &req_id,
             serde_json::json!({ "totp_enabled": false }),
@@ -380,6 +404,20 @@ pub async fn totp_verify(
         .execute(&mut *tx)
         .await?;
 
+    let revoked_siblings: Vec<uuid::Uuid> = sqlx::query_scalar(
+        "UPDATE auth_sessions \
+         SET revoked_at = now() \
+         WHERE user_id = $1 \
+           AND token_kind = 'refresh' \
+           AND revoked_at IS NULL \
+           AND ($2::uuid IS NULL OR id <> $2) \
+         RETURNING id",
+    )
+    .bind(auth.user_id.as_uuid())
+    .bind(auth.session_id)
+    .fetch_all(&mut *tx)
+    .await?;
+
     record_audit_event(
         &mut tx,
         state.audit_chain_key.as_bytes(),
@@ -391,12 +429,23 @@ pub async fn totp_verify(
             action: "auth.totp.enabled",
             target_type: "user",
             target_id: &auth.user_id.to_string(),
-            metadata: serde_json::json!({}),
+            metadata: serde_json::json!({
+                "revoked_sibling_sessions": revoked_siblings.len(),
+            }),
             ip_addr,
         },
     )
     .await?;
     tx.commit().await?;
+
+    if !revoked_siblings.is_empty() {
+        crate::auth::sessions_device::cancel_and_publish_revoked_sessions(
+            &state,
+            auth.user_id,
+            &revoked_siblings,
+        )
+        .await;
+    }
 
     Ok(ok_json(
         &req_id,

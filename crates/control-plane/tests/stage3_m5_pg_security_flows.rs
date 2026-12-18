@@ -203,6 +203,9 @@ fn make_snapshot(
         docker_server_version: Some("27.1.1".to_owned()),
         docker_storage_driver: Some("overlay2".to_owned()),
         docker_cgroup_driver: Some("systemd".to_owned()),
+        fim_files: BTreeMap::new(),
+        wildcard_listeners: Vec::new(),
+        privileged_containers: Vec::new(),
         captured_at,
     }
 }

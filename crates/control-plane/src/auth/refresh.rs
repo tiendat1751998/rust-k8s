@@ -1,18 +1,23 @@
 //! Rotating `SHA-256` refresh token handler (`POST /api/v1/auth/refresh`) with reuse family revocation.
 
+use std::net::IpAddr;
+
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use common::{ErrorCode, UserId, WorkspaceId};
 use sqlx::Row;
+use subtle::ConstantTimeEq;
 use url::Url;
 use uuid::Uuid;
 
 use crate::AppState;
+use crate::alerts::security_incidents::{SecurityIncidentKind, emit_security_incident_for_user};
 use crate::auth::jwt::sign_access_token_with_config;
 use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{generate_opaque_token, sha256_hex};
+use crate::auth::sessions_device::{cancel_and_publish_revoked_sessions, normalize_user_agent};
 use crate::db::{AuditEventInsert, record_audit_event};
 use crate::error::AppError;
 use crate::http::middleware::RequestId;
@@ -200,6 +205,7 @@ pub async fn refresh(
     ClientIp(ip_addr): ClientIp,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
+    state.ingress_rl.check_auth_refresh(ip_addr)?;
     validate_refresh_csrf_with_config(&state.config, &headers)?;
     let cookie_secure = state.config.security.cookie_secure;
     let Some(raw_refresh) = extract_refresh_cookie(&headers) else {
@@ -211,10 +217,12 @@ pub async fn refresh(
     };
     require_csrf_protection_header(&headers)?;
 
+    let (req_ua_hash, req_ua_hint) = normalize_user_agent(&headers);
     let old_hash = sha256_hex(&raw_refresh);
     let mut tx = state.pool.begin().await?;
     let session_row = sqlx::query(
-        "SELECT id, user_id, workspace_id, label, totp_verified_at, expires_at, revoked_at \
+        "SELECT id, user_id, workspace_id, label, totp_verified_at, expires_at, revoked_at, \
+                user_agent_hash, user_agent_hint, host(created_ip) AS created_ip \
          FROM auth_sessions \
          WHERE token_hash = $1 AND token_kind = 'refresh' \
          FOR UPDATE",
@@ -239,6 +247,11 @@ pub async fn refresh(
     let totp_verified_at: Option<DateTime<Utc>> = row.try_get("totp_verified_at")?;
     let expires_at: DateTime<Utc> = row.try_get("expires_at")?;
     let revoked_at: Option<DateTime<Utc>> = row.try_get("revoked_at")?;
+    let stored_ua_hash: Option<String> = row.try_get("user_agent_hash")?;
+    let stored_ua_hint: Option<String> = row.try_get("user_agent_hint")?;
+    let stored_created_ip: Option<IpAddr> = row
+        .try_get::<Option<String>, _>("created_ip")?
+        .and_then(|s| s.parse::<IpAddr>().ok());
 
     if revoked_at.is_some() {
         let mut revoked_ids: Vec<Uuid> = sqlx::query_scalar(
@@ -276,23 +289,23 @@ pub async fn refresh(
         .await?;
         tx.commit().await?;
 
-        let mesh_secret = state.config.ha.internal_mesh_secret();
-        let cluster_mode = state.config.ha.is_cluster();
-        for sid in revoked_ids {
-            state.active_ws.cancel_session(user_id, Some(sid));
-            crate::ha::event_bus::publish_system_event(
-                &state.pool,
-                &state.event_tx,
-                state.replica_id,
-                mesh_secret,
-                cluster_mode,
-                crate::SystemEvent::AuthSessionRevoked {
-                    user_id,
-                    session_id: Some(sid),
-                },
-            )
-            .await;
-        }
+        cancel_and_publish_revoked_sessions(&state, user_id, &revoked_ids).await;
+        let ip_text = ip_addr
+            .map(|ip| ip.to_string())
+            .unwrap_or_else(|| "unknown".to_owned());
+        emit_security_incident_for_user(
+            &state,
+            user_id,
+            false,
+            Some(workspace_id),
+            SecurityIncidentKind::AuthRefreshReuseDetected,
+            format!("security:auth-refresh-reuse:{user_id}"),
+            format!("Refresh token reuse detected for user {user_id}"),
+            format!(
+                "Revoked refresh session {session_id} was replayed from IP {ip_text}; all active refresh sessions for this user were terminated."
+            ),
+        )
+        .await;
 
         return Ok(cleared_error(
             ErrorCode::Unauthorized,
@@ -313,6 +326,82 @@ pub async fn refresh(
             cookie_secure,
         ));
     }
+
+    if let Some(ref expected_ua_hash) = stored_ua_hash {
+        let ua_matches = req_ua_hash
+            .as_deref()
+            .is_some_and(|actual| bool::from(expected_ua_hash.as_bytes().ct_eq(actual.as_bytes())));
+        if !ua_matches {
+            let mut revoked_ids: Vec<Uuid> = sqlx::query_scalar(
+                "UPDATE auth_sessions SET revoked_at = now() \
+                 WHERE user_id = $1 AND token_kind = 'refresh' AND revoked_at IS NULL \
+                 RETURNING id",
+            )
+            .bind(user_id.as_uuid())
+            .fetch_all(&mut *tx)
+            .await?;
+            if !revoked_ids.contains(&session_id) {
+                revoked_ids.push(session_id);
+            }
+
+            sqlx::query("SELECT set_config('app.workspace_id', $1, true)")
+                .bind(workspace_id.to_string())
+                .execute(&mut *tx)
+                .await?;
+
+            record_audit_event(
+                &mut tx,
+                state.audit_chain_key.as_bytes(),
+                AuditEventInsert {
+                    workspace_id,
+                    actor_user_id: Some(user_id),
+                    request_id: req_id.as_uuid(),
+                    step_up: false,
+                    action: "auth.refresh.ua_mismatch",
+                    target_type: "auth_session",
+                    target_id: &session_id.to_string(),
+                    metadata: serde_json::json!({
+                        "session_id": session_id,
+                        "expected_ua_hint": stored_ua_hint,
+                        "observed_ua_hint": req_ua_hint,
+                    }),
+                    ip_addr,
+                },
+            )
+            .await?;
+            tx.commit().await?;
+
+            cancel_and_publish_revoked_sessions(&state, user_id, &revoked_ids).await;
+            let ip_text = ip_addr
+                .map(|ip| ip.to_string())
+                .unwrap_or_else(|| "unknown".to_owned());
+            emit_security_incident_for_user(
+                &state,
+                user_id,
+                false,
+                Some(workspace_id),
+                SecurityIncidentKind::AuthRefreshUaMismatch,
+                format!("security:auth-refresh-ua-mismatch:{user_id}"),
+                format!("Refresh session User-Agent mismatch for user {user_id}"),
+                format!(
+                    "Refresh session {session_id} presented a mismatched User-Agent from IP {ip_text}; all active refresh sessions for this user were terminated."
+                ),
+            )
+            .await;
+
+            return Ok(cleared_error(
+                ErrorCode::Unauthorized,
+                "refresh session user-agent mismatch",
+                cookie_secure,
+            ));
+        }
+    }
+
+    let (next_ua_hash, next_ua_hint) = match stored_ua_hash {
+        Some(h) => (Some(h), stored_ua_hint),
+        None => (req_ua_hash, req_ua_hint),
+    };
+    let next_created_ip = stored_created_ip.or(ip_addr);
 
     let user_row = sqlx::query("SELECT is_superadmin, is_active FROM users WHERE id = $1")
         .bind(user_id.as_uuid())
@@ -361,8 +450,9 @@ pub async fn refresh(
 
     sqlx::query(
         "INSERT INTO auth_sessions \
-         (id, user_id, workspace_id, token_kind, token_hash, label, totp_verified_at, expires_at) \
-         VALUES ($1, $2, $3, 'refresh', $4, $5, $6, $7)",
+         (id, user_id, workspace_id, token_kind, token_hash, label, totp_verified_at, \
+          user_agent_hash, user_agent_hint, created_ip, last_ip, last_used_at, expires_at) \
+         VALUES ($1, $2, $3, 'refresh', $4, $5, $6, $7, $8, $9, $10, now(), $11)",
     )
     .bind(new_session_id)
     .bind(user_id.as_uuid())
@@ -370,6 +460,10 @@ pub async fn refresh(
     .bind(&new_hash)
     .bind(label.as_deref())
     .bind(totp_verified_at)
+    .bind(next_ua_hash.as_deref())
+    .bind(next_ua_hint.as_deref())
+    .bind(next_created_ip)
+    .bind(ip_addr)
     .bind(new_expires_at)
     .execute(&mut *tx)
     .await?;

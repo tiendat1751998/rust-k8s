@@ -1,3 +1,4 @@
+#![cfg(feature = "test-support")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 //! Stage 11 — Enterprise Defense-in-Depth Control-Plane PG16 Integration Suite (`DEC-035`).

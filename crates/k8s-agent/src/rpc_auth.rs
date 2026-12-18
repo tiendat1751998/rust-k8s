@@ -724,7 +724,11 @@ pub fn is_read_only_command(cmd: &AgentCommand) -> bool {
         | AgentCommand::AnalyzeDiskUsage(_)
         | AgentCommand::ListSwarmTasks { .. }
         | AgentCommand::StreamSwarmServiceLogs { .. }
-        | AgentCommand::ResolveDockerVolumeMount { .. } => true,
+        | AgentCommand::ResolveDockerVolumeMount { .. }
+        | AgentCommand::ScanHostSecOpsPosture(_)
+        | AgentCommand::InspectAuthIntrusionRadar(_) => true,
+
+        AgentCommand::InspectDockerRegistryV2(req) => req.auth.is_none() && !req.allow_private_lan,
 
         AgentCommand::SystemdOp { action, .. } => matches!(action, SystemdAction::Status),
         AgentCommand::K8sApiProxy(req) => {
@@ -778,6 +782,7 @@ pub fn is_read_only_command(cmd: &AgentCommand) -> bool {
         | AgentCommand::RunHostScript(_)
         | AgentCommand::CancelScriptRun { .. }
         | AgentCommand::SignalHostProcess(_)
+        | AgentCommand::MutateHostIpBanlist(_)
         | AgentCommand::AddFirewallRule(_)
         | AgentCommand::DeleteFirewallRule(_)
         | AgentCommand::RefreshAptIndex(_)

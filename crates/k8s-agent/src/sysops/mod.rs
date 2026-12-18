@@ -4,6 +4,7 @@ pub mod certbot;
 pub mod firewall;
 pub mod hardening;
 pub mod hardening_policy;
+pub mod ip_banlist;
 pub mod nginx;
 pub mod nginx_dns;
 mod nginx_fs;
@@ -13,9 +14,10 @@ pub mod nginx_traffic;
 pub mod packages;
 pub mod process;
 pub mod schedules;
+pub mod secops_scan;
 
 use std::io::ErrorKind;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,11 +25,12 @@ use std::time::Duration;
 use common::{
     AddFirewallRuleRequest, AgentResponse, ApplyHostNginxVhostRequest, DeleteFirewallRuleRequest,
     DeleteHostNginxVhostRequest, DeleteManagedCronJobRequest, ErrorCode,
-    HostSecurityHardeningRequest, InStreamRedactor, InspectHostFirewallRequest,
-    InspectHostNginxRequest, InspectHostNginxTrafficRequest, IssueNginxTlsCertRequest,
-    ListHostPackagesRequest, ListHostSchedulesRequest, MAX_SYSOPS_OUTPUT_BYTES,
-    QueryHostNginxLogsRequest, ReadHostNginxVhostRequest, RefreshAptIndexRequest,
-    SignalHostProcessRequest, UpgradeHostPackagesRequest, UpsertManagedCronJobRequest,
+    HostSecurityHardeningRequest, InStreamRedactor, InspectAuthIntrusionRadarRequest,
+    InspectHostFirewallRequest, InspectHostNginxRequest, InspectHostNginxTrafficRequest,
+    IssueNginxTlsCertRequest, ListHostPackagesRequest, ListHostSchedulesRequest,
+    MAX_SYSOPS_OUTPUT_BYTES, MutateHostIpBanlistRequest, QueryHostNginxLogsRequest,
+    ReadHostNginxVhostRequest, RefreshAptIndexRequest, SignalHostProcessRequest,
+    UpgradeHostPackagesRequest, UpsertManagedCronJobRequest,
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
@@ -41,6 +44,7 @@ use crate::config::sysops::SYSOPS_SAFE_LC_ALL;
 #[cfg(unix)]
 use crate::config::sysops::SYSOPS_SAFE_PATH_UNIX;
 use crate::config::{AgentConfig, SysOpsAgentConfig};
+use crate::docker_ops::DockerOps;
 use crate::process_guard::StreamEmitter;
 
 const MAX_ERR_DETAIL_BYTES: usize = 1024;
@@ -50,7 +54,9 @@ const MAX_ERR_DETAIL_BYTES: usize = 1024;
 pub struct HostSysOpsService {
     pub(crate) cfg: SysOpsAgentConfig,
     pub(crate) proc_root: PathBuf,
+    pub(crate) root_mount: PathBuf,
     pub(crate) state_dir: PathBuf,
+    pub(crate) control_plane_url: String,
     pub(crate) allow_host_hardening: bool,
     pub(crate) apt_sem: Arc<Semaphore>,
     pub(crate) nginx_sem: Arc<Semaphore>,
@@ -63,7 +69,9 @@ impl HostSysOpsService {
         Self {
             cfg: config.sysops.clone(),
             proc_root: config.proc_root.clone(),
+            root_mount: config.root_mount.clone(),
             state_dir: config.zero_ssh.state_dir.clone(),
+            control_plane_url: config.control_plane_url.clone(),
             allow_host_hardening: config.zero_ssh.allow_host_hardening,
             apt_sem: Arc::new(Semaphore::new(1)),
             nginx_sem: Arc::new(Semaphore::new(1)),
@@ -224,22 +232,140 @@ impl HostSysOpsService {
         }
     }
 
-    pub async fn list_packages(&self, _req: ListHostPackagesRequest) -> AgentResponse {
-        if !self.cfg.allow_apt {
+    /// Runs a read-only host CIS/runtime SecOps posture scan across SSH, sysctl, FIM, firewall, APT, and Docker.
+    pub async fn scan_host_secops_posture(
+        &self,
+        docker: &DockerOps,
+        etc_root: &Path,
+    ) -> AgentResponse {
+        let paths = secops_scan::SecOpsScanPaths::from_agent_roots(
+            self.proc_root.clone(),
+            self.root_mount.clone(),
+            etc_root.to_path_buf(),
+            self.state_dir.clone(),
+        );
+        secops_scan::scan_host_secops_posture(&self.cfg, docker, &paths).await
+    }
+
+    /// Inspects SSH/PAM auth logs (`/var/log/auth.log`, `/var/log/secure`, bounded `journalctl` fallback).
+    pub async fn inspect_auth_intrusion_radar(
+        &self,
+        req: InspectAuthIntrusionRadarRequest,
+        etc_root: &Path,
+        journalctl_override: Option<&str>,
+    ) -> AgentResponse {
+        let mut paths = secops_scan::SecOpsScanPaths::from_agent_roots(
+            self.proc_root.clone(),
+            self.root_mount.clone(),
+            etc_root.to_path_buf(),
+            self.state_dir.clone(),
+        );
+        paths.journalctl_bin = journalctl_override.map(str::to_owned);
+        secops_scan::inspect_auth_intrusion_radar(&self.cfg, req, &paths).await
+    }
+
+    /// Mutates the reboot-persistent host IP quarantine chain (`K8SAGENTS_IP_BANLIST`) with fail-closed anti-lockout.
+    pub async fn mutate_host_ip_banlist_with_lease(
+        &self,
+        req: MutateHostIpBanlistRequest,
+        lease_granted: bool,
+    ) -> AgentResponse {
+        let paths = ip_banlist::IpBanlistPaths::default_linux(
+            self.state_dir.clone(),
+            self.proc_root.clone(),
+            self.control_plane_url.clone(),
+        );
+        ip_banlist::mutate_host_ip_banlist_with_paths(
+            &self.cfg,
+            &self.ufw_sem,
+            req,
+            self.allow_host_hardening,
+            lease_granted,
+            &paths,
+        )
+        .await
+    }
+
+    /// Re-applies any reboot-persisted `$AGENT_STATE_DIR/ip_banlist.json` on agent startup pre-tunnel.
+    /// Logs errors cleanly and NEVER panics or aborts daemon startup on missing/corrupt banlist files.
+    pub async fn reconcile_persisted_ip_banlist_on_startup(&self) {
+        let paths = ip_banlist::IpBanlistPaths::default_linux(
+            self.state_dir.clone(),
+            self.proc_root.clone(),
+            self.control_plane_url.clone(),
+        );
+        match self.reconcile_persisted_ip_banlist_with_paths(&paths).await {
+            Ok(Some(active_count)) => {
+                tracing::info!(
+                    active_bans = active_count,
+                    state_dir = %self.state_dir.display(),
+                    "reconciled persisted host IP banlist on startup"
+                );
+            }
+            Ok(None) => {
+                tracing::debug!(
+                    state_dir = %self.state_dir.display(),
+                    "no persisted host IP banlist found on startup"
+                );
+            }
+            Err(err) => {
+                tracing::error!(
+                    state_dir = %self.state_dir.display(),
+                    error = %err,
+                    "failed reconciling persisted host IP banlist on startup; continuing boot"
+                );
+            }
+        }
+    }
+
+    /// Parameterizable IP banlist startup reconciliation entrypoint used in prod and isolated tests.
+    pub async fn reconcile_persisted_ip_banlist_with_paths(
+        &self,
+        paths: &ip_banlist::IpBanlistPaths,
+    ) -> Result<Option<usize>, String> {
+        ip_banlist::reconcile_persisted_ip_banlist_with_paths(&self.cfg, &self.ufw_sem, paths).await
+    }
+
+    pub async fn list_packages(&self, req: ListHostPackagesRequest) -> AgentResponse {
+        self.list_packages_with_lease(req, false).await
+    }
+
+    pub async fn list_packages_with_lease(
+        &self,
+        _req: ListHostPackagesRequest,
+        lease_granted: bool,
+    ) -> AgentResponse {
+        if !self.cfg.allow_apt && !lease_granted {
             return disabled_err("apt packages");
         }
         packages::list_host_packages(&self.cfg).await
     }
 
-    pub async fn refresh_apt_index(&self, _req: RefreshAptIndexRequest) -> AgentResponse {
-        if !self.cfg.allow_apt {
+    pub async fn refresh_apt_index(&self, req: RefreshAptIndexRequest) -> AgentResponse {
+        self.refresh_apt_index_with_lease(req, false).await
+    }
+
+    pub async fn refresh_apt_index_with_lease(
+        &self,
+        _req: RefreshAptIndexRequest,
+        lease_granted: bool,
+    ) -> AgentResponse {
+        if !self.cfg.allow_apt && !lease_granted {
             return disabled_err("apt packages");
         }
         packages::refresh_apt_index(&self.cfg, &self.apt_sem).await
     }
 
     pub async fn upgrade_packages(&self, req: UpgradeHostPackagesRequest) -> AgentResponse {
-        if !self.cfg.allow_apt {
+        self.upgrade_packages_with_lease(req, false).await
+    }
+
+    pub async fn upgrade_packages_with_lease(
+        &self,
+        req: UpgradeHostPackagesRequest,
+        lease_granted: bool,
+    ) -> AgentResponse {
+        if !self.cfg.allow_apt && !lease_granted {
             return disabled_err("apt packages");
         }
         packages::upgrade_host_packages(&self.cfg, &self.apt_sem, req).await
@@ -251,7 +377,18 @@ impl HostSysOpsService {
         emitter: &StreamEmitter,
         cancel: &CancellationToken,
     ) {
-        if !self.cfg.allow_apt {
+        self.upgrade_packages_stream_with_lease(req, emitter, cancel, false)
+            .await;
+    }
+
+    pub async fn upgrade_packages_stream_with_lease(
+        &self,
+        req: UpgradeHostPackagesRequest,
+        emitter: &StreamEmitter,
+        cancel: &CancellationToken,
+        lease_granted: bool,
+    ) {
+        if !self.cfg.allow_apt && !lease_granted {
             emitter
                 .finish_error(
                     ErrorCode::Forbidden,

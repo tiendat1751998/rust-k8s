@@ -30,6 +30,7 @@ import GitOpsWebhooksTab from '@/components/automation/GitOpsWebhooksTab.vue';
 import ScriptRunnerPanel from '@/components/automation/ScriptRunnerPanel.vue';
 import GitDeployAppsPanel from '@/components/automation/GitDeployAppsPanel.vue';
 import FleetScheduleMatrixTab from '@/components/automation/FleetScheduleMatrixTab.vue';
+import FleetSysOpsTab from '@/components/automation/FleetSysOpsTab.vue';
 import { capitalizeLabel, formatRelativeTime, isAbortError, playbookCommandLabel, triggerKindLabel } from '@/utils/format';
 
 const EXEC_STATUS = {
@@ -44,6 +45,7 @@ const AUTOMATION_TAB = {
   GITOPS: 'gitops',
   DEPLOY: 'deploy',
   SCHEDULES: 'schedules',
+  FLEET_SYSOPS: 'fleet-sysops',
 } as const;
 type AutomationTab = (typeof AUTOMATION_TAB)[keyof typeof AUTOMATION_TAB];
 
@@ -54,6 +56,7 @@ const AUTOMATION_TAB_MAP: Record<string, AutomationTab> = {
   gitops: AUTOMATION_TAB.GITOPS,
   deploy: AUTOMATION_TAB.DEPLOY,
   schedules: AUTOMATION_TAB.SCHEDULES,
+  'fleet-sysops': AUTOMATION_TAB.FLEET_SYSOPS,
 };
 
 const route = useRoute();
@@ -75,6 +78,7 @@ const canViewSchedules = computed<boolean>(() =>
     CAPABILITY.SCRIPTS_RUN,
   ]),
 );
+const canViewFleetSysops = computed<boolean>(() => auth.can(CAPABILITY.SYSOPS_READ));
 const canReadHosts = computed<boolean>(() => auth.can(CAPABILITY.HOSTS_READ));
 const canReadBackups = computed<boolean>(() => auth.can(CAPABILITY.BACKUPS_READ));
 const canReadAudit = computed<boolean>(() => auth.can(CAPABILITY.AUDIT_READ));
@@ -95,6 +99,9 @@ const allowedTabIds = computed<AutomationTab[]>(() => {
   }
   if (canViewSchedules.value) {
     list.push(AUTOMATION_TAB.SCHEDULES);
+  }
+  if (canViewFleetSysops.value) {
+    list.push(AUTOMATION_TAB.FLEET_SYSOPS);
   }
   return list;
 });
@@ -271,6 +278,7 @@ const tabs = computed(() => [
   ...(canViewScripts.value ? [{ id: AUTOMATION_TAB.SCRIPTS, label: 'Script Runner' }] : []),
   ...(canViewDeploy.value ? [{ id: AUTOMATION_TAB.DEPLOY, label: 'Git Deploy Apps' }] : []),
   ...(canViewSchedules.value ? [{ id: AUTOMATION_TAB.SCHEDULES, label: 'Schedule Matrix' }] : []),
+  ...(canViewFleetSysops.value ? [{ id: AUTOMATION_TAB.FLEET_SYSOPS, label: 'Fleet SysOps' }] : []),
 ]);
 
 const isStandaloneTab = computed(
@@ -279,7 +287,8 @@ const isStandaloneTab = computed(
     activeTab.value === AUTOMATION_TAB.GITOPS ||
     activeTab.value === AUTOMATION_TAB.SCRIPTS ||
     activeTab.value === AUTOMATION_TAB.DEPLOY ||
-    (activeTab.value === AUTOMATION_TAB.SCHEDULES && canViewSchedules.value),
+    (activeTab.value === AUTOMATION_TAB.SCHEDULES && canViewSchedules.value) ||
+    (activeTab.value === AUTOMATION_TAB.FLEET_SYSOPS && canViewFleetSysops.value),
 );
 
 function handleRefresh(): void {
@@ -297,6 +306,10 @@ function handleRefresh(): void {
   }
   if (activeTab.value === AUTOMATION_TAB.SCHEDULES && canViewSchedules.value) {
     void schedulesRef.value?.refresh();
+    return;
+  }
+  if (activeTab.value === AUTOMATION_TAB.FLEET_SYSOPS && canViewFleetSysops.value) {
+    void loadAll();
     return;
   }
   if (canReadAutomation.value) {
@@ -559,6 +572,13 @@ onUnmounted(() => controller?.abort());
       ref="schedulesRef"
       :workspace-id="auth.workspaceId"
       :hosts="hosts"
+    />
+
+    <FleetSysOpsTab
+      v-else-if="activeTab === AUTOMATION_TAB.FLEET_SYSOPS && canViewFleetSysops"
+      :hosts="hosts"
+      :is-admin="auth.isAdmin"
+      :workspace-id="auth.workspaceId"
     />
 
     <template v-else-if="activeTab === AUTOMATION_TAB.HISTORY && canReadAutomation">

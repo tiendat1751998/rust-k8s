@@ -18,7 +18,7 @@ import {
   type RestoreRunResponse,
 } from '@/api/backups';
 import { listHosts, type HostSummaryDto } from '@/api/hosts';
-import { CAPABILITY } from '@/api/iam';
+import { CAPABILITY, ROUTE_CAPABILITY_MAP } from '@/api/iam';
 import { getWorkspaceSettings, type WorkspaceSettingsDto } from '@/api/settings';
 import { useAuthStore } from '@/stores/authStore';
 import { useAppStore } from '@/stores/appStore';
@@ -32,7 +32,6 @@ import StorageTab from '@/components/backups/StorageTab.vue';
 import BackupPolicyDrawer from '@/components/backups/BackupPolicyDrawer.vue';
 import BackupJobLogDrawer from '@/components/backups/BackupJobLogDrawer.vue';
 import RestoreBackupModal from '@/components/backups/RestoreBackupModal.vue';
-import DbOpsPanel from '@/components/backups/DbOpsPanel.vue';
 import { formatBytes, formatRelativeTime, isAbortError } from '@/utils/format';
 
 const BACKUP_STATUS = {
@@ -46,12 +45,12 @@ const BACKUPS_TAB = {
   SNAPSHOTS: 'snapshots',
   POLICIES: 'policies',
   STORAGE: 'storage',
-  DB_OPS: 'db-ops',
 } as const;
+const LEGACY_DB_OPS_TAB = 'db-ops' as const;
 type BackupsTab = (typeof BACKUPS_TAB)[keyof typeof BACKUPS_TAB];
 
 function normalizeBackupsTab(raw: unknown): BackupsTab {
-  if (raw === BACKUPS_TAB.POLICIES || raw === BACKUPS_TAB.STORAGE || raw === BACKUPS_TAB.DB_OPS) {
+  if (raw === BACKUPS_TAB.POLICIES || raw === BACKUPS_TAB.STORAGE) {
     return raw;
   }
   return BACKUPS_TAB.SNAPSHOTS;
@@ -65,30 +64,18 @@ const app = useAppStore();
 const canReadBackups = computed(() => auth.can(CAPABILITY.BACKUPS_READ));
 const canReadHosts = computed(() => auth.can(CAPABILITY.HOSTS_READ));
 const canReadSettings = computed(() => auth.isAdmin && auth.can(CAPABILITY.SETTINGS_MANAGE));
-const canAccessDbOps = computed(() =>
-  auth.canAny([
-    CAPABILITY.POSTGRES_READ,
-    CAPABILITY.POSTGRES_WRITE,
-    CAPABILITY.REDIS_READ,
-    CAPABILITY.REDIS_WRITE,
-    CAPABILITY.DB_CONNECTIONS_MANAGE,
-  ]),
-);
+const canAccessDatabases = computed(() => auth.canAny(ROUTE_CAPABILITY_MAP['/databases']));
 const canViewPgHa = computed(() => auth.canAny([CAPABILITY.HOSTS_READ, CAPABILITY.POSTGRES_READ]));
 
-function resolveAllowedTab(raw: unknown): BackupsTab {
-  const normalized = normalizeBackupsTab(raw);
-  if (!canReadBackups.value && canAccessDbOps.value) {
-    return BACKUPS_TAB.DB_OPS;
+function redirectLegacyDbOpsTab(rawTab: unknown): boolean {
+  if (rawTab === LEGACY_DB_OPS_TAB && canAccessDatabases.value) {
+    void router.replace({ path: '/databases' });
+    return true;
   }
-  if (normalized === BACKUPS_TAB.DB_OPS && !canAccessDbOps.value && canReadBackups.value) {
-    return BACKUPS_TAB.SNAPSHOTS;
-  }
-  return normalized;
+  return false;
 }
 
-const activeTab = ref<BackupsTab>(resolveAllowedTab(route.query.tab));
-const dbOpsRef = ref<InstanceType<typeof DbOpsPanel> | null>(null);
+const activeTab = ref<BackupsTab>(normalizeBackupsTab(route.query.tab));
 const runs = ref<BackupRunDto[]>([]);
 const runsCursor = ref<string | null>(null);
 const runsHasMore = ref(false);
@@ -135,22 +122,9 @@ function upsertRunInList(nextRun: BackupRunDto): void {
 watch(
   () => route.query.tab,
   (q) => {
-    activeTab.value = resolveAllowedTab(q);
+    if (redirectLegacyDbOpsTab(q)) return;
+    activeTab.value = normalizeBackupsTab(q);
   },
-);
-
-watch(
-  [canReadBackups, canAccessDbOps],
-  ([readsBackups, hasDbOps]) => {
-    const allowed = resolveAllowedTab(activeTab.value);
-    if (allowed !== activeTab.value) {
-      activeTab.value = allowed;
-    }
-    if (!readsBackups && hasDbOps && route.query.tab !== BACKUPS_TAB.DB_OPS) {
-      void router.replace({ query: { ...route.query, tab: BACKUPS_TAB.DB_OPS } });
-    }
-  },
-  { immediate: true },
 );
 
 const hostNames = computed(() => {
@@ -277,19 +251,10 @@ const tabs = computed(() => {
       { id: BACKUPS_TAB.STORAGE, label: 'Storage & X25519 Keys' },
     );
   }
-  if (canAccessDbOps.value) {
-    items.push({ id: BACKUPS_TAB.DB_OPS, label: 'Database Ops' });
-  }
   return items;
 });
 
-const isDbOpsTab = computed(() => activeTab.value === BACKUPS_TAB.DB_OPS);
-
 function handleSyncOrRefresh(): void {
-  if (isDbOpsTab.value) {
-    void dbOpsRef.value?.refreshAll();
-    return;
-  }
   void loadAll();
 }
 
@@ -541,7 +506,10 @@ function openEditPolicy(pol: BackupPolicyDto): void {
   policyDrawerOpen.value = true;
 }
 
-onMounted(() => void loadAll());
+onMounted(() => {
+  if (redirectLegacyDbOpsTab(route.query.tab)) return;
+  void loadAll();
+});
 onUnmounted(() => {
   if (pollTimer) {
     clearInterval(pollTimer);
@@ -555,6 +523,16 @@ onUnmounted(() => {
   <div class="view-container">
     <PageHeader title="Backups">
       <template #actions>
+        <router-link
+          v-if="canAccessDatabases"
+          to="/databases"
+          class="btn btn-secondary btn-sm"
+          data-testid="backups-open-databases-link"
+        >
+          <BaseIcon name="database" :size="14" />
+          <span>Open Databases &amp; Cache Studio</span>
+          <BaseIcon name="arrow-right" :size="13" />
+        </router-link>
         <router-link
           v-if="canViewPgHa"
           to="/hosts?tab=pg-ha"
@@ -573,8 +551,8 @@ onUnmounted(() => {
         >
           <BaseIcon name="plus" :size="14" /><span>New Policy</span>
         </button>
-        <button type="button" class="btn btn-secondary btn-sm" :disabled="loading && !isDbOpsTab" @click="handleSyncOrRefresh">
-          <span v-if="loading && !isDbOpsTab" class="spinner" aria-hidden="true" /><BaseIcon v-else name="refresh" :size="14" />
+        <button type="button" class="btn btn-secondary btn-sm" :disabled="loading" @click="handleSyncOrRefresh">
+          <span v-if="loading" class="spinner" aria-hidden="true" /><BaseIcon v-else name="refresh" :size="14" />
           <span>Refresh</span>
         </button>
       </template>
@@ -582,12 +560,12 @@ onUnmounted(() => {
 
     <UnderlineTabs v-model="activeTab" :tabs="tabs" query-param="tab" sync-url />
 
-    <div v-if="actionNotice && !isDbOpsTab" class="notice-banner" role="status">
+    <div v-if="actionNotice" class="notice-banner" role="status">
       <span>{{ actionNotice }}</span>
       <button type="button" class="btn btn-ghost btn-xs" @click="actionNotice = null">Dismiss</button>
     </div>
 
-    <div v-if="errorMessage && !isDbOpsTab" class="alert-banner" role="alert">
+    <div v-if="errorMessage" class="alert-banner" role="alert">
       <BaseIcon name="alert-circle" :size="16" /><span class="err-copy">{{ errorMessage }}</span>
       <button type="button" class="btn btn-secondary btn-xs" @click="loadAll">Retry</button>
     </div>
@@ -638,16 +616,6 @@ onUnmounted(() => {
       @trigger="handleTriggerPolicy"
       @toggle-enabled="handleTogglePolicy"
       @retry="loadAll"
-    />
-
-    <DbOpsPanel
-      v-else-if="activeTab === BACKUPS_TAB.DB_OPS"
-      ref="dbOpsRef"
-      :hosts="hosts"
-      :policies="policies"
-      :is-admin="auth.isAdmin"
-      :is-operator-or-higher="auth.isOperatorOrHigher"
-      :workspace-id="auth.workspaceId"
     />
 
     <StorageTab

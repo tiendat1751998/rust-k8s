@@ -49,7 +49,7 @@ import {
 import { createAppRouter } from '@/router';
 import { useAppStore } from '@/stores/appStore';
 import { useAuthStore, type AuthUserProfile } from '@/stores/authStore';
-import BackupsView from '@/views/BackupsView.vue';
+import DatabasesCenterView from '@/views/DatabasesCenterView.vue';
 import DbWorkbenchDrawer from '@/components/backups/DbWorkbenchDrawer.vue';
 import RedisKeyStudioPanel from '@/components/backups/db/RedisKeyStudioPanel.vue';
 import RedisCollectionEditor from '@/components/backups/db/RedisCollectionEditor.vue';
@@ -773,7 +773,7 @@ describe('Stage 8 M8.3B — Redis 8 6-Structure Deep Studio, PG16 SQL/EXPLAIN/Lo
   // CLASS 1B & 2A: User C Zero-403 IAM Flow & Per-Connection Read vs Write Gating
   // =========================================================================
 
-  it('C1.3 & C2.1: User C (redis:read|write on tiki_redis only) lands on db-ops with ZERO calls to /backups/runs or /backups/policies, sees NO Add/Edit/Delete controls, and unlocks Redis Studio writes while read-only hides writes', async () => {
+  it('C1.3 & C2.1: User C (redis:read|write on tiki_redis only) redirects /backups -> /databases with ZERO calls to /backups/runs or /backups/policies, sees NO Add/Edit/Delete controls, and unlocks Redis Studio writes while read-only hides writes', async () => {
     const auth = useAuthStore();
     auth.setSession('jwt-user-c', makeProfile({ id: USER_C_ID, role: 'viewer' }));
     auth.setPermissions(makeUserCPerms(true));
@@ -804,24 +804,31 @@ describe('Stage 8 M8.3B — Redis 8 6-Structure Deep Studio, PG16 SQL/EXPLAIN/Lo
     const router = createAppRouter(createMemoryHistory());
     await router.push('/backups');
     await router.isReady();
+    expect(router.currentRoute.value.path).toBe('/databases');
 
-    const wrapper = mount(BackupsView, {
+    await router.push('/databases?tab=connections');
+    await router.isReady();
+
+    const wrapper = mount(DatabasesCenterView, {
       global: { plugins: [router, ui] },
       attachTo: document.body,
     });
     await flushPromises();
 
-    // ZERO 403 bursts: never called backups/runs, backups/policies, backups/storage, hosts, or settings
+    // ZERO 403 bursts: never called backups/runs, backups/policies, backups/storage, hosts, pg-ha, or settings
     expect(fetchedUrls.some((u) => u.includes('/backups/runs'))).toBe(false);
     expect(fetchedUrls.some((u) => u.includes('/backups/policies'))).toBe(false);
     expect(fetchedUrls.some((u) => u.includes('/backups/storage'))).toBe(false);
-    expect(fetchedUrls.some((u) => u.includes('/api/v1/hosts'))).toBe(false);
+    expect(fetchedUrls.some((u) => u.includes('/api/v1/hosts') && !u.includes('/db/redis/'))).toBe(false);
     expect(fetchedUrls.some((u) => u.includes('/api/v1/settings'))).toBe(false);
+    expect(fetchedUrls.some((u) => u.includes('/pg-ha'))).toBe(false);
     expect(fetchedUrls.some((u) => u.includes('/api/v1/db-ops/connections'))).toBe(true);
 
-    // Backups/Policies/Storage tabs hidden; lands directly on Database Ops
-    const tabLabels = wrapper.findAll('[role="tab"]').map((t) => t.text());
-    expect(tabLabels).toEqual(['Database Ops']);
+    // PG HA tab hidden for Redis-only user; Studio Workbench & Saved Connections shown
+    const tabLabels = wrapper
+      .findAll('.underline-tabs [role="tab"]')
+      .map((t) => t.text().replace(/\s*\(\d+\)\s*$/, '').trim());
+    expect(tabLabels).toEqual(['Studio Workbench', 'Saved Connections']);
     expect(wrapper.text()).toContain('tiki_redis');
 
     // No Add / Edit / Delete DB connection controls (db_connections:manage is false)

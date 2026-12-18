@@ -30,6 +30,7 @@ use crate::health::AgentTelemetryState;
 use crate::k8s_rescue::static_pods::detect_etcd_bbolt_corruption_in_logs;
 use crate::sysops::hardening::{HARDENING_CHAIN_DOCKER_2375, HARDENING_CHAIN_REDIS_6379};
 use crate::sysops::hardening_policy::has_valid_persisted_hardening_policy;
+use crate::sysops::ip_banlist::count_active_ip_bans;
 
 const MAX_PROC_NET_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_PROC_NET_LINES: usize = 32_768;
@@ -39,6 +40,7 @@ const MAX_CMD_OUTPUT_BYTES: usize = 64 * 1024;
 const PORT_DOCKER_TCP: u16 = 2375;
 const PORT_SWARM_MGMT: u16 = 2377;
 const PORT_ETCD_CLIENT: u16 = 2379;
+const PORT_LOCAL_REGISTRY: u16 = 5000;
 const PORT_POSTGRES: u16 = 5432;
 const PORT_REDIS: u16 = 6379;
 const PORT_K8S_APISERVER: u16 = 6443;
@@ -80,6 +82,7 @@ pub struct ListeningPortsSnapshot {
     pub docker_2375_non_loopback: bool,
     pub swarm_mgmt_2377: bool,
     pub etcd_2379_listening: bool,
+    pub local_registry_5000_listening: bool,
     pub postgres_5432_listening: bool,
     pub redis_6379_listening: bool,
     pub redis_6379_non_loopback: bool,
@@ -246,6 +249,7 @@ pub fn probe_discovered_capabilities(
         .state_dir
         .as_deref()
         .is_some_and(has_valid_persisted_hardening_policy);
+    let active_ip_bans_count = paths.state_dir.as_deref().map_or(0, count_active_ip_bans);
 
     let docker_swarm_manager = if listening.proc_net_present {
         swarm_active && listening.swarm_mgmt_2377
@@ -273,6 +277,8 @@ pub fn probe_discovered_capabilities(
         unprotected_k8s_control_ports,
         ssh_port_22_unthrottled,
         hardening_policy_persisted,
+        local_registry_5000: listening.local_registry_5000_listening,
+        active_ip_bans_count,
     }
 }
 
@@ -344,6 +350,9 @@ pub fn parse_proc_net_listening<R: BufRead>(
             }
             PORT_ETCD_CLIENT => {
                 snap.etcd_2379_listening = true;
+            }
+            PORT_LOCAL_REGISTRY => {
+                snap.local_registry_5000_listening = true;
             }
             PORT_POSTGRES => {
                 snap.postgres_5432_listening = true;

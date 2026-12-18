@@ -18,9 +18,10 @@ import {
 import AgentLeaseQuickBar from '@/components/common/AgentLeaseQuickBar.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
+import KpiTelemetryRibbon, { type KpiRibbonItem } from '@/components/common/KpiTelemetryRibbon.vue';
 import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
-import { formatUtcTimestamp, isAbortError } from '@/utils/format';
+import { formatBytes, formatPct, formatUtcTimestamp, isAbortError } from '@/utils/format';
 
 const PG_STATE = {
   ACTIVE: 'active',
@@ -69,6 +70,8 @@ watch(
   ],
   async () => {
     const seq = ++targetHashSeq;
+    // LES-030: synchronously clear stale target digest so approvalPayload becomes null before WebCrypto SHA-256.
+    targetSha256.value = null;
     try {
       const sha = await computeDbTargetSha256(dbConnectionToTargetShaInput(props.connection));
       if (seq === targetHashSeq) {
@@ -82,6 +85,71 @@ watch(
   },
   { immediate: true },
 );
+
+const dbStatsItems = computed<KpiRibbonItem[]>(() => {
+  const stats = activity.value?.db_stats;
+  if (!stats) return [];
+  const hit = stats.cache_hit_ratio_pct;
+  const hitTone: KpiRibbonItem['tone'] =
+    hit === null || hit === undefined
+      ? 'neutral'
+      : hit >= 98
+        ? 'success'
+        : hit >= 90
+          ? 'warning'
+          : 'danger';
+  const totalXact = stats.xact_commit + stats.xact_rollback;
+  const rollbackHigh = totalXact > 0 && stats.xact_rollback / totalXact > 0.05;
+  const usedConns = stats.active_connections + stats.idle_connections + stats.idle_in_tx_connections;
+  const connUtil = stats.max_connections > 0 ? usedConns / stats.max_connections : 0;
+  const connTone: KpiRibbonItem['tone'] =
+    connUtil >= 0.9 || stats.idle_in_tx_connections >= 5
+      ? 'danger'
+      : connUtil >= 0.75 || stats.idle_in_tx_connections > 0
+        ? 'warning'
+        : 'success';
+
+  return [
+    {
+      key: 'db-size',
+      label: 'DB Size',
+      value: formatBytes(stats.database_size_bytes),
+      subtitle: stats.temp_bytes > 0 ? `Temp ${formatBytes(stats.temp_bytes)}` : undefined,
+      tone: 'neutral',
+      icon: 'database',
+    },
+    {
+      key: 'cache-hit',
+      label: 'Cache Hit',
+      value: hit !== null && hit !== undefined ? formatPct(hit, 1) : '--',
+      tone: hitTone,
+      icon: 'zap',
+    },
+    {
+      key: 'xact',
+      label: 'Commits / Rollbacks',
+      value: `${stats.xact_commit.toLocaleString()} / ${stats.xact_rollback.toLocaleString()}`,
+      tone: rollbackHigh ? 'warning' : 'neutral',
+      icon: 'activity',
+    },
+    {
+      key: 'deadlocks',
+      label: 'Deadlocks',
+      value: stats.deadlocks,
+      tone: stats.deadlocks > 0 ? 'danger' : 'success',
+      mutedZero: false,
+      icon: 'shield-alert',
+    },
+    {
+      key: 'conns',
+      label: 'Connections',
+      value: `${stats.active_connections} / ${stats.max_connections}`,
+      subtitle: `Idle ${stats.idle_connections} · In-TX ${stats.idle_in_tx_connections}`,
+      tone: connTone,
+      icon: 'layers',
+    },
+  ];
+});
 
 const approvalPayload = computed<Record<string, unknown> | null>(() => {
   if (!pendingSignal.value || !targetSha256.value) return null;
@@ -203,7 +271,7 @@ async function handleSignal(session: PgSessionActivityDto, signalKind: PgSession
 
 watch(includeIdle, () => void loadActivity());
 watch(
-  () => props.connection.id,
+  () => [props.connection.id, auth.workspaceId] as const,
   () => {
     abortAll();
     activity.value = null;
@@ -249,6 +317,13 @@ onBeforeUnmount(() => abortAll());
           <span>Refresh</span>
         </button>
       </div>
+    </div>
+
+    <div v-if="dbStatsItems.length > 0" class="live-stats-wrap" data-testid="pg-live-stats-strip">
+      <KpiTelemetryRibbon
+        :items="dbStatsItems"
+        aria-label="PostgreSQL Live Database Stats"
+      />
     </div>
 
     <div v-if="noticeMessage" class="notice-banner" role="status">
@@ -391,6 +466,7 @@ onBeforeUnmount(() => abortAll());
 
 <style scoped>
 .activity-stack { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.live-stats-wrap { min-width: 0; }
 .activity-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .idle-switch { display: inline-flex; align-items: center; gap: 8px; font-size: var(--text-caption); color: var(--text-primary); cursor: pointer; }
 .toolbar-right, .row-actions { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }

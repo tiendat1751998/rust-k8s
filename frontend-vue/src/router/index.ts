@@ -14,17 +14,21 @@ export const CANONICAL_ROUTES = [
   '/',
   '/hosts',
   '/workloads',
-  '/github',
+  '/networking',
+  '/databases',
   '/logs',
+  '/github',
+  '/cicd',
+  '/automation',
+  '/security',
   '/alerts',
   '/backups',
-  '/automation',
   '/settings',
 ] as const;
 
 export interface RouteMetaInfo {
   title: string;
-  section?: 'Operations' | 'Governance & Admin';
+  section?: 'Operations' | 'DevOps & Delivery' | 'DevSecOps & Governance';
   public?: boolean;
   requiresAdmin?: boolean;
   requiredAnyCapabilities?: readonly Capability[];
@@ -36,13 +40,19 @@ const OPERATIONAL_ROUTE_ORDER = [
   '/',
   '/hosts',
   '/workloads',
-  '/github',
+  '/networking',
+  '/databases',
   '/logs',
+  '/github',
+  '/cicd',
+  '/automation',
+  '/security',
   '/alerts',
   '/backups',
-  '/automation',
   '/settings',
 ] as const;
+
+const LEGACY_DB_OPS_QUERY_TAB = 'db-ops' as const;
 
 export function findFirstPermittedRoute(
   canAnyFn: (caps: readonly Capability[]) => boolean,
@@ -54,6 +64,36 @@ export function findFirstPermittedRoute(
     }
   }
   return null;
+}
+
+export function canAccessRoute(
+  auth: {
+    isAdmin: boolean;
+    isCustomPolicyOnly: boolean;
+    canAny: (caps: readonly Capability[]) => boolean;
+  },
+  target: string,
+): boolean {
+  const [rawPath = '/'] = target.split(/[?#]/);
+  const path = rawPath === '/' ? '/' : rawPath.replace(/\/+$/, '');
+  if (path === '/login') {
+    return true;
+  }
+  const queryIdx = target.indexOf('?');
+  if (path === '/settings' && queryIdx >= 0) {
+    const queryStr = target.slice(queryIdx + 1).split('#')[0] ?? '';
+    if (new URLSearchParams(queryStr).get('tab') === 'security') {
+      return true;
+    }
+  }
+  const required = ROUTE_CAPABILITY_MAP[path];
+  if (!required || required.length === 0) {
+    return true;
+  }
+  if (!auth.canAny(required)) {
+    return false;
+  }
+  return true;
 }
 
 export function isSafeRedirect(target: unknown): target is string {
@@ -69,11 +109,15 @@ const LoginView = () => import('@/views/LoginView.vue');
 const OverviewView = () => import('@/views/OverviewView.vue');
 const HostsView = () => import('@/views/HostsView.vue');
 const WorkloadsView = () => import('@/views/WorkloadsView.vue');
-const GitHubHubView = () => import('@/views/GitHubHubView.vue');
+const NetworkingCenterView = () => import('@/views/NetworkingCenterView.vue');
+const DatabasesCenterView = () => import('@/views/DatabasesCenterView.vue');
 const LogsView = () => import('@/views/LogsView.vue');
+const GitHubHubView = () => import('@/views/GitHubHubView.vue');
+const CicdCenterView = () => import('@/views/CicdCenterView.vue');
+const AutomationView = () => import('@/views/AutomationView.vue');
+const SecurityCenterView = () => import('@/views/SecurityCenterView.vue');
 const AlertsView = () => import('@/views/AlertsView.vue');
 const BackupsView = () => import('@/views/BackupsView.vue');
-const AutomationView = () => import('@/views/AutomationView.vue');
 const SettingsView = () => import('@/views/SettingsView.vue');
 
 const routes: RouteRecordRaw[] = [
@@ -117,13 +161,23 @@ const routes: RouteRecordRaw[] = [
     } satisfies RouteMetaInfo,
   },
   {
-    path: '/github',
-    name: 'github',
-    component: GitHubHubView,
+    path: '/networking',
+    name: 'networking',
+    component: NetworkingCenterView,
     meta: {
-      title: 'GitHub & GitOps',
+      title: 'Ingress & Network',
       section: 'Operations',
-      requiredAnyCapabilities: ROUTE_CAPABILITY_MAP['/github'],
+      requiredAnyCapabilities: ROUTE_CAPABILITY_MAP['/networking'],
+    } satisfies RouteMetaInfo,
+  },
+  {
+    path: '/databases',
+    name: 'databases',
+    component: DatabasesCenterView,
+    meta: {
+      title: 'Databases & Cache',
+      section: 'Operations',
+      requiredAnyCapabilities: ROUTE_CAPABILITY_MAP['/databases'],
     } satisfies RouteMetaInfo,
   },
   {
@@ -131,7 +185,7 @@ const routes: RouteRecordRaw[] = [
     name: 'logs',
     component: LogsView,
     meta: {
-      title: 'Log Stream',
+      title: 'Logs & Traces',
       section: 'Operations',
       requiredAnyCapabilities: ROUTE_CAPABILITY_MAP['/logs'],
       showContextSelector: true,
@@ -139,12 +193,52 @@ const routes: RouteRecordRaw[] = [
     } satisfies RouteMetaInfo,
   },
   {
+    path: '/github',
+    name: 'github',
+    component: GitHubHubView,
+    meta: {
+      title: 'GitHub & GitOps',
+      section: 'DevOps & Delivery',
+      requiredAnyCapabilities: ROUTE_CAPABILITY_MAP['/github'],
+    } satisfies RouteMetaInfo,
+  },
+  {
+    path: '/cicd',
+    name: 'cicd',
+    component: CicdCenterView,
+    meta: {
+      title: 'CI/CD & Registries',
+      section: 'DevOps & Delivery',
+      requiredAnyCapabilities: ROUTE_CAPABILITY_MAP['/cicd'],
+    } satisfies RouteMetaInfo,
+  },
+  {
+    path: '/automation',
+    name: 'automation',
+    component: AutomationView,
+    meta: {
+      title: 'Automation & Fleet',
+      section: 'DevOps & Delivery',
+      requiredAnyCapabilities: ROUTE_CAPABILITY_MAP['/automation'],
+    } satisfies RouteMetaInfo,
+  },
+  {
+    path: '/security',
+    name: 'security',
+    component: SecurityCenterView,
+    meta: {
+      title: 'Security & Threat',
+      section: 'DevSecOps & Governance',
+      requiredAnyCapabilities: ROUTE_CAPABILITY_MAP['/security'],
+    } satisfies RouteMetaInfo,
+  },
+  {
     path: '/alerts',
     name: 'alerts',
     component: AlertsView,
     meta: {
-      title: 'Alerts & SLOs',
-      section: 'Governance & Admin',
+      title: 'Alerts & Incidents',
+      section: 'DevSecOps & Governance',
       requiredAnyCapabilities: ROUTE_CAPABILITY_MAP['/alerts'],
     } satisfies RouteMetaInfo,
   },
@@ -153,19 +247,9 @@ const routes: RouteRecordRaw[] = [
     name: 'backups',
     component: BackupsView,
     meta: {
-      title: 'Backups',
-      section: 'Governance & Admin',
+      title: 'Backups & DR',
+      section: 'DevSecOps & Governance',
       requiredAnyCapabilities: ROUTE_CAPABILITY_MAP['/backups'],
-    } satisfies RouteMetaInfo,
-  },
-  {
-    path: '/automation',
-    name: 'automation',
-    component: AutomationView,
-    meta: {
-      title: 'Automation',
-      section: 'Governance & Admin',
-      requiredAnyCapabilities: ROUTE_CAPABILITY_MAP['/automation'],
     } satisfies RouteMetaInfo,
   },
   {
@@ -173,8 +257,8 @@ const routes: RouteRecordRaw[] = [
     name: 'settings',
     component: SettingsView,
     meta: {
-      title: 'Settings',
-      section: 'Governance & Admin',
+      title: 'Settings & IAM',
+      section: 'DevSecOps & Governance',
       requiresAdmin: true,
       requiredAnyCapabilities: ROUTE_CAPABILITY_MAP['/settings'],
     } satisfies RouteMetaInfo,
@@ -210,6 +294,14 @@ export function createAppRouter(history?: RouterHistory): Router {
           path: '/login',
           query: { redirect: to.fullPath },
         };
+      }
+      if (
+        to.path === '/backups' &&
+        to.query.tab === LEGACY_DB_OPS_QUERY_TAB &&
+        !auth.canAny(ROUTE_CAPABILITY_MAP['/backups']) &&
+        auth.canAny(ROUTE_CAPABILITY_MAP['/databases'])
+      ) {
+        return { path: '/databases' };
       }
       const isPersonalSecurityRoute = to.path === '/settings' && to.query.tab === 'security';
       if (!isPersonalSecurityRoute) {

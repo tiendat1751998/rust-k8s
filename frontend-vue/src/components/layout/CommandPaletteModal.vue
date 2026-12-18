@@ -4,9 +4,10 @@ import { useRouter } from 'vue-router';
 import { listIncidents } from '@/api/alerts';
 import { listPlaybooks } from '@/api/automation';
 import { listClusters, listHosts } from '@/api/hosts';
-import { ROUTE_CAPABILITY_MAP } from '@/api/iam';
+import { CAPABILITY } from '@/api/iam';
 import { listWorkloads } from '@/api/workloads';
-import { useAppStore } from '@/stores/appStore';
+import { canAccessRoute } from '@/router';
+import { THEME_MODE, useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
 import { useTerminalStore } from '@/stores/terminalStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
@@ -60,11 +61,21 @@ async function loadLiveEntities(): Promise<void> {
   try {
     const [hostsRes, clustersRes, workloadsRes, incidentsRes, playbooksRes] =
       await Promise.all([
-        listHosts({ limit: 25 }, controller.signal).catch(() => null),
-        listClusters(25, controller.signal).catch(() => null),
-        listWorkloads({ limit: 25 }, controller.signal).catch(() => null),
-        listIncidents({ status: 'open', limit: 15 }, controller.signal).catch(() => null),
-        listPlaybooks({ limit: 15 }, controller.signal).catch(() => null),
+        auth.can(CAPABILITY.HOSTS_READ)
+          ? listHosts({ limit: 25 }, controller.signal).catch(() => null)
+          : Promise.resolve(null),
+        auth.can(CAPABILITY.K8S_READ)
+          ? listClusters(25, controller.signal).catch(() => null)
+          : Promise.resolve(null),
+        auth.canAny([CAPABILITY.DOCKER_READ, CAPABILITY.K8S_READ])
+          ? listWorkloads({ limit: 25 }, controller.signal).catch(() => null)
+          : Promise.resolve(null),
+        auth.can(CAPABILITY.ALERTS_READ)
+          ? listIncidents({ status: 'open', limit: 15 }, controller.signal).catch(() => null)
+          : Promise.resolve(null),
+        auth.can(CAPABILITY.AUTOMATION_READ)
+          ? listPlaybooks({ limit: 15 }, controller.signal).catch(() => null)
+          : Promise.resolve(null),
       ]);
 
     if (controller.signal.aborted) return;
@@ -137,43 +148,46 @@ async function loadLiveEntities(): Promise<void> {
 }
 
 const entries = computed<PaletteEntry[]>(() => {
-  const base: PaletteEntry[] = [
+  const routeEntries: PaletteEntry[] = [
     { id: 'overview', label: 'Fleet Overview', group: 'Operations', to: '/' },
     { id: 'hosts', label: 'Nodes & Clusters', group: 'Operations', to: '/hosts' },
-    { id: 'clusters', label: 'Cluster Registry', group: 'Operations', to: '/hosts?tab=clusters' },
-    { id: 'workloads', label: 'Workloads & Containers', group: 'Operations', to: '/workloads' },
-    ...(auth.canAny(ROUTE_CAPABILITY_MAP['/github'])
-      ? [{ id: 'github', label: 'GitHub & GitOps', group: 'Operations', to: '/github' }]
+    ...(auth.canAny([CAPABILITY.K8S_READ, CAPABILITY.POSTGRES_READ])
+      ? [{ id: 'clusters', label: 'Cluster Registry', group: 'Operations', to: '/hosts?tab=clusters' }]
       : []),
-    { id: 'logs', label: 'Live Log Stream', group: 'Operations', to: '/logs' },
-    { id: 'alerts', label: 'Alerts & SLOs', group: 'Governance', to: '/alerts' },
-    { id: 'backups', label: 'Encrypted Backup Vault', group: 'Governance', to: '/backups' },
-    { id: 'automation', label: 'Automation Playbooks', group: 'Governance', to: '/automation' },
+    { id: 'workloads', label: 'Workloads & Containers', group: 'Operations', to: '/workloads' },
+    { id: 'networking', label: 'Ingress & Network', group: 'Operations', to: '/networking' },
+    { id: 'databases', label: 'Databases & Cache', group: 'Operations', to: '/databases' },
+    { id: 'logs', label: 'Logs & Traces', group: 'Operations', to: '/logs' },
+    { id: 'github', label: 'GitHub & GitOps', group: 'DevOps & Delivery', to: '/github' },
+    { id: 'cicd', label: 'CI/CD & Registries', group: 'DevOps & Delivery', to: '/cicd' },
+    { id: 'automation', label: 'Automation & Fleet', group: 'DevOps & Delivery', to: '/automation' },
+    { id: 'security', label: 'Security & Threat', group: 'DevSecOps & Governance', to: '/security' },
+    { id: 'alerts', label: 'Alerts & Incidents', group: 'DevSecOps & Governance', to: '/alerts' },
+    { id: 'backups', label: 'Backups & DR', group: 'DevSecOps & Governance', to: '/backups' },
+    { id: 'settings', label: 'Settings & IAM', group: 'DevSecOps & Governance', to: '/settings' },
+  ];
+
+  const permittedRoutes = routeEntries.filter((e) => !e.to || canAccessRoute(auth, e.to));
+  const permittedLive = liveEntries.value.filter((e) => !e.to || canAccessRoute(auth, e.to));
+
+  const actions: PaletteEntry[] = [
     {
       id: 'theme',
-      label: `Switch to ${app.theme === 'dark' ? 'Light' : 'Dark'} Mode`,
+      label: `Switch to ${app.theme === THEME_MODE.DARK ? 'Light' : 'Dark'} Mode`,
       group: 'Preferences',
       action: () => app.toggleTheme(),
     },
   ];
-  if (auth.isAdmin) {
-    base.push({
-      id: 'settings',
-      label: 'Settings & Audit Ledger',
-      group: 'Governance',
-      to: '/settings',
-    });
-  }
   if (terminalStore.tabs.length > 0) {
     const isCollapsed = terminalStore.dockMode === 'minimized' || terminalStore.dockMode === 'hidden';
-    base.push({
+    actions.push({
       id: 'toggle-dock',
       label: isCollapsed ? 'Show Terminal Dock' : 'Minimize Terminal Dock',
       group: 'Terminal',
       action: () => terminalStore.setDockMode(isCollapsed ? 'open' : 'minimized'),
     });
   }
-  return [...base, ...liveEntries.value];
+  return [...permittedRoutes, ...actions, ...permittedLive];
 });
 
 const filteredEntries = computed(() => {

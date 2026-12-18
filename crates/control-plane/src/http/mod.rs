@@ -61,6 +61,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::git_hub::rest_router())
         .merge(crate::git_hub::webhook_router())
         .merge(crate::db_ops::router())
+        .merge(crate::secops::router())
         .merge(crate::vault::router())
         .route(
             "/api/v1/sessions/terminals/{stream_id}",
@@ -75,7 +76,8 @@ pub fn build_router(state: AppState) -> Router {
             .merge(crate::workloads::long_ops_router())
             .merge(crate::deploy::long_ops_router())
             .merge(crate::git_hub::long_ops_router())
-            .merge(crate::db_ops::long_ops_router()),
+            .merge(crate::db_ops::long_ops_router())
+            .merge(crate::secops::long_ops_router()),
         state.config.timings.http_long_ops_timeout,
     );
     let stream_routes = crate::inventory::stream_router()

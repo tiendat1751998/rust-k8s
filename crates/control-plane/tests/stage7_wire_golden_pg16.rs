@@ -1,8 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-//! Stage 7/8/9/10/11 Permanent Contract Gate — 21 Canonical 4-Eyes/Step-Up Wire Golden Vectors + PG16 Round-Trip.
+//! Stage 7/8/9/10/11/12 Permanent Contract Gate — 23 Canonical 4-Eyes/Step-Up Wire Golden Vectors + PG16 Round-Trip.
 //!
-//! Locks 1:1 FE<->BE JSON canonicalization and SHA-256 parity across all 21 high-risk mutations,
+//! Locks 1:1 FE<->BE JSON canonicalization and SHA-256 parity across all 23 high-risk mutations,
 //! verified strictly against real Rust `canonical_payload_sha256` and live PG16 `change_requests`
 //! (create -> peer approve -> single-use atomic consume + cross-workspace + 1-byte tamper + dual-task
 //! concurrent consume race proving strictly 1 winner).
@@ -18,18 +18,20 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use common::{
     BackupDestKind, BackupDriver, ClusterId, ContainerPortBinding, DbAccessMode, DbEngine,
     DbTargetSpec, DbTlsMode, DockerPortProtocol, DockerRestartPolicy, FirewallDirection,
-    FirewallProtocol, FirewallRuleAction, HostSecurityHardeningRequest, NodeId,
-    NodeLeaseCapability, NodeLeaseMode, RedisMutateAction, RedisStreamMutationField,
-    SwarmNodeAvailability, SysctlKeyValue, UserId, WorkspaceId, sha256_hex,
+    FirewallProtocol, FirewallRuleAction, HostSecurityHardeningRequest, IpBanAction, NodeId,
+    NodeLeaseCapability, NodeLeaseMode, PgSessionSignalKind, RedisMutateAction,
+    RedisStreamMutationField, SwarmNodeAvailability, SysctlKeyValue, UserId, WorkspaceId,
+    sha256_hex,
 };
 use control_plane::approvals::{
-    ACTION_BACKUP_ETCD_POLICY_MUTATE, ACTION_DOCKER_CONTAINER_BIND_MOUNT,
+    ACTION_BACKUP_ETCD_POLICY_MUTATE, ACTION_DB_SESSION_SIGNAL, ACTION_DOCKER_CONTAINER_BIND_MOUNT,
     ACTION_DOCKER_CONTAINER_REMOVE, ACTION_HELM_INSTALL, ACTION_HOST_CAPABILITY_LEASE_GRANT,
-    ACTION_HOST_FILE_MUTATE, ACTION_HOST_FIREWALL_MUTATE, ACTION_HOST_K8S_ETCD_RECOVER,
-    ACTION_HOST_NGINX_MUTATE, ACTION_HOST_SECURITY_HARDENING, ACTION_HOST_SYSCTL_WRITE,
-    ACTION_K8S_KUBE_SYSTEM_MUTATE, ACTION_K8S_SECRET_MUTATE, ACTION_PG_PROMOTE,
-    ACTION_REDIS_MUTATE, ACTION_SCRIPT_SCHEDULE_MUTATE, ACTION_SWARM_NODE_AVAILABILITY,
-    X_APPROVAL_REQUEST_ID_HEADER, build_backup_policy_etcd_upsert_approval_payload,
+    ACTION_HOST_FILE_MUTATE, ACTION_HOST_FIREWALL_MUTATE, ACTION_HOST_IP_BANLIST_MUTATE,
+    ACTION_HOST_K8S_ETCD_RECOVER, ACTION_HOST_NGINX_MUTATE, ACTION_HOST_SECURITY_HARDENING,
+    ACTION_HOST_SYSCTL_WRITE, ACTION_K8S_KUBE_SYSTEM_MUTATE, ACTION_K8S_SECRET_MUTATE,
+    ACTION_PG_PROMOTE, ACTION_REDIS_MUTATE, ACTION_SCRIPT_SCHEDULE_MUTATE,
+    ACTION_SWARM_NODE_AVAILABILITY, X_APPROVAL_REQUEST_ID_HEADER,
+    build_backup_policy_etcd_upsert_approval_payload, build_host_ip_banlist_approval_payload,
     build_host_security_hardening_approval_payload, build_host_sysctl_apply_approval_payload,
     build_k8s_etcd_recover_approval_payload, build_k8s_secret_create_approval_payload,
     build_node_capability_lease_grant_approval_payload,
@@ -811,6 +813,68 @@ fn build_canonical_golden_fixture() -> Value {
         v21_payload,
     );
 
+    // v22: Host SecOps IP Banlist Mutate (Stage 12 reboot-persistent netfilter IP quarantine)
+    let ban_ip: std::net::IpAddr = "198.51.100.77".parse().unwrap();
+    let v22_payload = build_host_ip_banlist_approval_payload(
+        node_1,
+        IpBanAction::Ban,
+        ban_ip,
+        Some(86_400),
+        Some("SSH brute-force threshold exceeded"),
+    );
+    let v22 = build_vector(
+        "v22_host_secops_ip_banlist_mutate",
+        "stage12",
+        ACTION_HOST_IP_BANLIST_MUTATE,
+        &node_1.to_string(),
+        "crates/control-plane/src/approvals/stage12_payloads.rs::build_host_ip_banlist_approval_payload",
+        "buildHostIpBanlistApprovalPayload",
+        json!({
+            "node_id": node_1,
+            "action": IpBanAction::Ban,
+            "ip": "198.51.100.77",
+            "ttl_secs": 86_400,
+            "reason": "SSH brute-force threshold exceeded",
+        }),
+        v22_payload,
+    );
+
+    // v23: DB Session Signal Terminate (Stage 12 locking live pg_inspector.rs + dbOps.ts parity)
+    let pg_target = DbTargetSpec {
+        engine: DbEngine::Postgres,
+        access_mode: DbAccessMode::DockerContainer,
+        container_name: Some("postgres-prod-01".to_owned()),
+        host: None,
+        port: None,
+        database: Some("app_prod".to_owned()),
+        redis_db: None,
+        tls_mode: DbTlsMode::Prefer,
+    };
+    let pg_target_sha = compute_db_target_sha256(node_1, &pg_target);
+    let v23 = build_vector(
+        "v23_db_session_signal_terminate",
+        "stage12",
+        ACTION_DB_SESSION_SIGNAL,
+        &format!("{node_1}:42819"),
+        "crates/control-plane/src/db_ops/pg_inspector.rs::signal_pg_session",
+        "buildHostDbSessionSignalApprovalPayload",
+        json!({
+            "node_id": node_1,
+            "target": &pg_target,
+            "database": "app_prod",
+            "pid": 42819,
+            "signal": PgSessionSignalKind::Terminate,
+            "target_sha256": &pg_target_sha,
+        }),
+        json!({
+            "node_id": node_1,
+            "database": "app_prod",
+            "pid": 42819,
+            "signal": PgSessionSignalKind::Terminate,
+            "target_sha256": &pg_target_sha,
+        }),
+    );
+
     json!({
         "schema_version": 1,
         "canonicalization_rules": {
@@ -821,7 +885,7 @@ fn build_canonical_golden_fixture() -> Value {
         },
         "vectors": [
             v01, v02, v03, v04, v05, v06, v07, v08, v09, v10, v11, v12,
-            v13, v14, v15, v16, v17, v18, v19, v20, v21
+            v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23
         ],
     })
 }
@@ -843,7 +907,7 @@ fn stage7_wire_golden_fixture_matches_canonical_rust_digests() {
     let vectors = on_disk["vectors"]
         .as_array()
         .expect("vectors must be an array");
-    assert_eq!(vectors.len(), 21, "expected exactly 21 golden vectors");
+    assert_eq!(vectors.len(), 23, "expected exactly 23 golden vectors");
 
     for vec_entry in vectors {
         let id = vec_entry["id"].as_str().unwrap();
@@ -879,7 +943,7 @@ async fn stage7_wire_golden_pg16_create_approve_consume_tamper_rls_and_concurren
         serde_json::from_str(&fs::read_to_string(&path).expect("golden fixture must exist"))
             .expect("valid golden fixture JSON");
     let vectors = fixture["vectors"].as_array().unwrap();
-    assert_eq!(vectors.len(), 21);
+    assert_eq!(vectors.len(), 23);
 
     let ws_a = WorkspaceId::new_v4();
     let ws_b = WorkspaceId::new_v4();

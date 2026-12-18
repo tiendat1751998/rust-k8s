@@ -343,9 +343,10 @@ describe('Stage 8 Live 4-Persona IAM Gating Regression Matrix (Zero Unexpected 4
       CAPABILITY.DEPLOY_READ,
       CAPABILITY.GITHUB_MANAGE,
       CAPABILITY.SCRIPTS_RUN,
+      CAPABILITY.SYSOPS_READ,
     ]);
 
-    // User A: sees /, /hosts, /logs, /automation (NO /workloads, NO /github)
+    // User A: sees /, /hosts, /networking, /logs, /cicd, /automation, /security (NO /workloads, NO /github, NO /databases, NO /backups)
     seedSession({ id: USER_A_ID, role: 'operator', permissions: makeUserA() });
     const routerA = createAppRouter(createMemoryHistory());
     await routerA.push('/hosts');
@@ -354,12 +355,15 @@ describe('Stage 8 Live 4-Persona IAM Gating Regression Matrix (Zero Unexpected 4
     expect(sidebarA.findAll('.sidebar-link').map((el) => el.attributes('href'))).toEqual([
       '/',
       '/hosts',
+      '/networking',
       '/logs',
+      '/cicd',
       '/automation',
+      '/security',
     ]);
     sidebarA.unmount();
 
-    // User B: findFirstPermittedRoute lands on /github (NOT /workloads!), sees /github & /automation
+    // User B: findFirstPermittedRoute lands on /github (NOT /workloads!), sees /github, /cicd & /automation
     seedSession({ id: USER_B_ID, role: 'operator', permissions: makeUserB() });
     const authB = useAuthStore();
     expect(findFirstPermittedRoute((caps) => authB.canAny(caps))).toBe('/github');
@@ -374,11 +378,12 @@ describe('Stage 8 Live 4-Persona IAM Gating Regression Matrix (Zero Unexpected 4
     const sidebarB = mount(AppSidebar, { global: { plugins: [routerB, ui] } });
     expect(sidebarB.findAll('.sidebar-link').map((el) => el.attributes('href'))).toEqual([
       '/github',
+      '/cicd',
       '/automation',
     ]);
     sidebarB.unmount();
 
-    // User C: sees /, /hosts, /backups ONLY (NO /automation!)
+    // User C: sees /, /hosts, /networking, /databases, /security ONLY (NO /automation, NO /backups!)
     seedSession({ id: USER_C_ID, role: 'operator', permissions: makeUserC() });
     const routerC = createAppRouter(createMemoryHistory());
     await routerC.push('/automation');
@@ -389,7 +394,9 @@ describe('Stage 8 Live 4-Persona IAM Gating Regression Matrix (Zero Unexpected 4
     expect(sidebarC.findAll('.sidebar-link').map((el) => el.attributes('href'))).toEqual([
       '/',
       '/hosts',
-      '/backups',
+      '/networking',
+      '/databases',
+      '/security',
     ]);
     sidebarC.unmount();
   });

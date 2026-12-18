@@ -19,10 +19,12 @@ import {
   type SysctlKeyValueInput,
 } from '@/api/approvals';
 import {
+  buildHostDbSessionSignalApprovalPayload,
   buildHostRedisMutateApprovalPayload,
   computeDbTargetSha256,
   type DbAccessMode,
   type DbTargetSha256Input,
+  type PgSessionSignalKind,
   type RedisMutateAction,
   type RedisStreamFieldDto,
 } from '@/api/dbOps';
@@ -46,6 +48,7 @@ import {
   type SecretUpdateMode,
 } from '@/api/k8sOps';
 import { buildPgPromoteApprovalPayload } from '@/api/pgHa';
+import { buildHostIpBanlistApprovalPayload, type IpBanAction } from '@/api/secops';
 import {
   buildFirewallAddApprovalPayload,
   type FirewallDirection,
@@ -70,7 +73,7 @@ export interface GoldenVectorsFile {
 
 export interface GoldenVector {
   id: string;
-  stage: 'stage3' | 'stage5' | 'stage6' | 'stage8' | 'stage9' | 'stage10' | 'stage11';
+  stage: 'stage3' | 'stage5' | 'stage6' | 'stage8' | 'stage9' | 'stage10' | 'stage11' | 'stage12';
   action_kind: string;
   target_id: string;
   rust_handler_ref: string;
@@ -109,6 +112,8 @@ export const STAGE7_GOLDEN_VECTOR_IDS = [
   'v19_k8s_etcd_corrupt_recovery',
   'v20_host_security_hardening_apply',
   'v21_host_security_hardening_v2_apply',
+  'v22_host_secops_ip_banlist_mutate',
+  'v23_db_session_signal_terminate',
 ] as const;
 
 export type Stage7GoldenVectorId = (typeof STAGE7_GOLDEN_VECTOR_IDS)[number];
@@ -578,6 +583,46 @@ async function buildPayloadForVector(v: GoldenVector): Promise<Record<string, un
           'throttleSshPort22Bruteforce',
         ),
       });
+    }
+
+    case 'v22_host_secops_ip_banlist_mutate': {
+      return buildHostIpBanlistApprovalPayload({
+        node_id: reqStr(inp, 'node_id', 'nodeId'),
+        action: reqStr(inp, 'action') as IpBanAction,
+        ip: reqStr(inp, 'ip'),
+        ttl_secs: optNum(inp, 'ttl_secs', 'ttlSecs'),
+        reason: optStr(inp, 'reason'),
+      });
+    }
+
+    case 'v23_db_session_signal_terminate': {
+      const nodeId = reqStr(inp, 'node_id', 'nodeId');
+      const database = optStr(inp, 'database');
+      const targetRec = optRecord(inp, 'target');
+      const explicitTargetSha = optStr(inp, 'target_sha256', 'targetSha256');
+      let targetSha256: string;
+      if (targetRec) {
+        const targetInput: DbTargetSha256Input = {
+          node_id: optStr(targetRec, 'node_id', 'nodeId') ?? nodeId,
+          access_mode: reqStr(targetRec, 'access_mode', 'accessMode') as DbAccessMode,
+          container_name: optStr(targetRec, 'container_name', 'containerName'),
+          database: optStr(targetRec, 'database'),
+          host: optStr(targetRec, 'host'),
+          port: optNum(targetRec, 'port'),
+          redis_db: optNum(targetRec, 'redis_db', 'redisDb'),
+        };
+        targetSha256 = await computeDbTargetSha256(targetInput);
+      } else if (explicitTargetSha) {
+        targetSha256 = explicitTargetSha;
+      } else {
+        throw new Error('v23_db_session_signal_terminate requires target or target_sha256');
+      }
+      return buildHostDbSessionSignalApprovalPayload(
+        { node_id: nodeId, database_name: database },
+        reqNum(inp, 'pid'),
+        reqStr(inp, 'signal') as PgSessionSignalKind,
+        targetSha256,
+      );
     }
 
     default:

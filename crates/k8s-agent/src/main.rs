@@ -113,6 +113,9 @@ async fn main() -> anyhow::Result<()> {
     sysops_startup
         .reconcile_persisted_hardening_on_startup(docker.is_swarm_active())
         .await;
+    sysops_startup
+        .reconcile_persisted_ip_banlist_on_startup()
+        .await;
 
     let discovery_paths = DiscoveryProbePaths::from_agent_paths(
         config.proc_root.clone(),

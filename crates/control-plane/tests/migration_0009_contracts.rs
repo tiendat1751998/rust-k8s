@@ -1,3 +1,4 @@
+#![cfg(feature = "test-support")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod pg_test_helpers;

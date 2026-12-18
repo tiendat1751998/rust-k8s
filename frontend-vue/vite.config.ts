@@ -52,6 +52,21 @@ export default defineConfig({
       output: {
         manualChunks(id: string): string | undefined {
           const normalized = id.replaceAll('\\', '/');
+          if (
+            normalized.includes('/src/views/SecurityCenterView.vue') ||
+            normalized.includes('/src/components/secops/')
+          ) {
+            return 'view-secops';
+          }
+          if (normalized.includes('/src/views/NetworkingCenterView.vue')) {
+            return 'view-networking';
+          }
+          if (normalized.includes('/src/views/DatabasesCenterView.vue')) {
+            return 'view-databases';
+          }
+          if (normalized.includes('/src/views/CicdCenterView.vue')) {
+            return 'view-cicd';
+          }
           if (!normalized.includes('/node_modules/')) {
             return undefined;
           }

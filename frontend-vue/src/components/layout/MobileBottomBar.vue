@@ -20,8 +20,6 @@ const PINNED_TABS: readonly PinnedTab[] = [
   { to: '/alerts', label: 'Alerts', icon: 'alerts', requiredAnyCapabilities: ROUTE_CAPABILITY_MAP['/alerts'] },
 ];
 
-const MORE_ROUTES = ['/github', '/logs', '/backups', '/automation', '/settings'];
-
 const route = useRoute();
 const app = useAppStore();
 const auth = useAuthStore();
@@ -30,14 +28,14 @@ const visiblePinnedTabs = computed(() =>
   PINNED_TABS.filter((tab) => auth.canAny(tab.requiredAnyCapabilities)),
 );
 
-const isMoreActive = computed(() =>
-  MORE_ROUTES.some((p) => route.path === p || route.path.startsWith(`${p}/`)),
-);
-
 function isActive(path: string): boolean {
   if (path === '/') return route.path === '/';
   return route.path === path || route.path.startsWith(`${path}/`);
 }
+
+const isMoreActive = computed(
+  () => route.path !== '/login' && !PINNED_TABS.some((t) => isActive(t.to)),
+);
 </script>
 
 <template>

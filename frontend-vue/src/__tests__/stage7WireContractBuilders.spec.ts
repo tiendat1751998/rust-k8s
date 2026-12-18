@@ -2,12 +2,14 @@ import { describe, expect, it } from 'vitest';
 import {
   ACTION_BACKUP_ETCD_POLICY_MUTATE,
   ACTION_HOST_CAPABILITY_LEASE_GRANT,
+  ACTION_HOST_IP_BANLIST_MUTATE,
   ACTION_HOST_K8S_ETCD_RECOVER,
   ACTION_HOST_SECURITY_HARDENING,
   ACTION_HOST_SYSCTL_WRITE,
   ACTION_SCRIPT_SCHEDULE_MUTATE,
   ACTION_SWARM_NODE_AVAILABILITY,
   buildBackupPolicyEtcdUpsertApprovalPayload,
+  buildHostIpBanlistApprovalPayload,
   buildHostSecurityHardeningApprovalPayload,
   buildHostSysctlApplyApprovalPayload,
   buildK8sEtcdRecoverApprovalPayload,
@@ -32,10 +34,14 @@ import {
   SWARM_NODE_AVAILABILITY,
 } from '@/api/approvals';
 import {
+  ACTION_DB_SESSION_SIGNAL,
+  buildHostDbSessionSignalApprovalPayload,
   computeDbTargetSha256,
   DB_ACCESS_MODE,
+  PG_SESSION_SIGNAL,
   REDIS_MUTATE_ACTION,
 } from '@/api/dbOps';
+import { IP_BAN_ACTION } from '@/api/secops';
 import {
   computeEnvOverridesSha256,
   DOCKER_PORT_PROTOCOL,
@@ -760,6 +766,74 @@ async function buildSelfContainedGoldenVectors(): Promise<GoldenVectorsFile> {
         throttle_ssh_port_22_bruteforce: true,
       },
     }),
+    await makeVector({
+      id: 'v22_host_secops_ip_banlist_mutate',
+      stage: 'stage12',
+      action_kind: ACTION_HOST_IP_BANLIST_MUTATE,
+      target_id: NODE_ID,
+      rust_handler_ref:
+        'crates/control-plane/src/approvals/stage12_payloads.rs::build_host_ip_banlist_approval_payload',
+      ts_builder_fn: 'api/secops.ts#buildHostIpBanlistApprovalPayload',
+      builder_inputs: {
+        action: IP_BAN_ACTION.BAN,
+        ip: '198.51.100.77',
+        node_id: NODE_ID,
+        reason: 'SSH brute-force threshold exceeded',
+        ttl_secs: 86400,
+      },
+      expected_payload: {
+        action: IP_BAN_ACTION.BAN,
+        ip: '198.51.100.77',
+        node_id: NODE_ID,
+        reason: 'SSH brute-force threshold exceeded',
+        ttl_secs: 86400,
+      },
+    }),
+    await makeVector({
+      id: 'v23_db_session_signal_terminate',
+      stage: 'stage12',
+      action_kind: ACTION_DB_SESSION_SIGNAL,
+      target_id: `${NODE_ID}:42819`,
+      rust_handler_ref: 'crates/control-plane/src/db_ops/pg_inspector.rs::signal_pg_session',
+      ts_builder_fn: 'api/dbOps.ts#buildHostDbSessionSignalApprovalPayload',
+      builder_inputs: {
+        database: 'app_prod',
+        node_id: NODE_ID,
+        pid: 42819,
+        signal: PG_SESSION_SIGNAL.TERMINATE,
+        target: {
+          access_mode: DB_ACCESS_MODE.DOCKER_CONTAINER,
+          container_name: 'postgres-prod-01',
+          database: 'app_prod',
+          engine: 'postgres',
+          tls_mode: 'prefer',
+        },
+        target_sha256: await computeDbTargetSha256({
+          node_id: NODE_ID,
+          access_mode: DB_ACCESS_MODE.DOCKER_CONTAINER,
+          container_name: 'postgres-prod-01',
+          database: 'app_prod',
+          host: null,
+          port: null,
+          redis_db: null,
+        }),
+      },
+      expected_payload: {
+        database: 'app_prod',
+        node_id: NODE_ID,
+        pid: 42819,
+        signal: PG_SESSION_SIGNAL.TERMINATE,
+        target_sha256: await computeDbTargetSha256({
+          node_id: NODE_ID,
+          access_mode: DB_ACCESS_MODE.DOCKER_CONTAINER,
+          container_name: 'postgres-prod-01',
+          database: 'app_prod',
+          host: null,
+          port: null,
+          redis_db: null,
+        }),
+      },
+    }),
   ];
 
   return {
@@ -774,11 +848,11 @@ async function buildSelfContainedGoldenVectors(): Promise<GoldenVectorsFile> {
   };
 }
 
-describe('Stage 7/8/9/10/11 — Canonical 4-Eyes / Step-Up Wire Golden Vector Runner (v01..v21)', () => {
-  it('Class 1: Evaluates all 21 canonical builders (v01..v21) with exact payload, compact UTF-8 canonical JSON, and 64-hex SHA-256 parity', async () => {
+describe('Stage 7/8/9/10/11/12 — Canonical 4-Eyes / Step-Up Wire Golden Vector Runner (v01..v23)', () => {
+  it('Class 1: Evaluates all 23 canonical builders (v01..v23) with exact payload, compact UTF-8 canonical JSON, and 64-hex SHA-256 parity', async () => {
     const file = await buildSelfContainedGoldenVectors();
     expect(file.schema_version).toBe(1);
-    expect(file.vectors).toHaveLength(21);
+    expect(file.vectors).toHaveLength(23);
     expect(file.vectors.map((v) => v.id)).toEqual([...STAGE7_GOLDEN_VECTOR_IDS]);
 
     for (const vector of file.vectors) {
@@ -830,6 +904,15 @@ describe('Stage 7/8/9/10/11 — Canonical 4-Eyes / Step-Up Wire Golden Vector Ru
     );
     expect(byId.get('v20_host_security_hardening_apply')?.expected_sha256_hex).toBe(
       'd70a197a1fbd4113a148384b691bf282f8b5ed8d4556531b36f2a06317766d89',
+    );
+    expect(byId.get('v21_host_security_hardening_v2_apply')?.expected_sha256_hex).toBe(
+      '975704127d0a3aa3fb420a20f10702a592ce4b86253afd4e13197c07da03c9a3',
+    );
+    expect(byId.get('v22_host_secops_ip_banlist_mutate')?.expected_sha256_hex).toBe(
+      '8103fa6dab3acf06ba9c9cd92c6f99d1e550245c903c738b79c29d50a6162a1c',
+    );
+    expect(byId.get('v23_db_session_signal_terminate')?.expected_sha256_hex).toBe(
+      '7ecd345a1ea5a83ee66c35d4ceaf80e1280808cf2ee2795ac9a11198f94ae000',
     );
   });
 
@@ -1426,12 +1509,71 @@ describe('Stage 7/8/9/10/11 — Canonical 4-Eyes / Step-Up Wire Golden Vector Ru
       '{"close_docker_tcp_2375":false,"dry_run":true,"ensure_lan_safe_host_firewall":false,"node_id":"11111111-1111-4111-8111-111111111101","restrict_redis_6379_to_local_and_lan":false,"throttle_ssh_port_22_bruteforce":true}',
     );
   });
+
+  it('Class 2 & 3 (v22 & v23): Stage 12 builders normalize IPv4-mapped IPv6, fail closed on invalid IP/TTL, bind PG target_sha256, and register human action labels', async () => {
+    const mappedV6 = buildHostIpBanlistApprovalPayload({
+      node_id: ` ${NODE_ID.toUpperCase()} `,
+      action: IP_BAN_ACTION.BAN,
+      ip: '::ffff:198.51.100.77',
+      ttl_secs: 86400,
+      reason: '  SSH brute-force threshold exceeded  ',
+    });
+    expect(await computeCanonicalSha256Hex(mappedV6)).toBe(
+      '8103fa6dab3acf06ba9c9cd92c6f99d1e550245c903c738b79c29d50a6162a1c',
+    );
+    expect(() =>
+      buildHostIpBanlistApprovalPayload({
+        node_id: NODE_ID,
+        action: IP_BAN_ACTION.BAN,
+        ip: '999.999.0.1',
+        ttl_secs: 3600,
+      }),
+    ).toThrow(/Invalid IP/);
+    expect(() =>
+      buildHostIpBanlistApprovalPayload({
+        node_id: NODE_ID,
+        action: IP_BAN_ACTION.BAN,
+        ip: '198.51.100.77',
+        ttl_secs: 10,
+      }),
+    ).toThrow(/ttl_secs/);
+
+    const pgTargetSha = await computeDbTargetSha256({
+      node_id: NODE_ID,
+      access_mode: DB_ACCESS_MODE.DOCKER_CONTAINER,
+      container_name: 'postgres-prod-01',
+      database: 'app_prod',
+      host: null,
+      port: null,
+      redis_db: null,
+    });
+    const pgTerm = buildHostDbSessionSignalApprovalPayload(
+      { node_id: NODE_ID, database_name: 'app_prod' },
+      42819,
+      PG_SESSION_SIGNAL.TERMINATE,
+      pgTargetSha,
+    );
+    const pgCancel = buildHostDbSessionSignalApprovalPayload(
+      { node_id: NODE_ID, database_name: 'app_prod' },
+      42819,
+      PG_SESSION_SIGNAL.CANCEL,
+      pgTargetSha,
+    );
+    expect(await computeCanonicalSha256Hex(pgTerm)).toBe(
+      '7ecd345a1ea5a83ee66c35d4ceaf80e1280808cf2ee2795ac9a11198f94ae000',
+    );
+    expect(await computeCanonicalSha256Hex(pgCancel)).not.toBe(
+      await computeCanonicalSha256Hex(pgTerm),
+    );
+    expect(formatApprovalActionLabel(ACTION_HOST_IP_BANLIST_MUTATE)).toBe('Mutate Host IP Banlist');
+    expect(formatApprovalActionLabel(ACTION_DB_SESSION_SIGNAL)).toBe('Signal PostgreSQL Session');
+  });
 });
 
 const sharedGoldenFixture = rawGoldenFixture as unknown as GoldenVectorsFile;
 
-describe('Stage 7/8/9/10/11 — Shared Rust-Generated Golden Fixture Parity (v01..v21)', () => {
-  it('Class 1: Shared fixture has schema_version === 1 and all 21 canonical vector IDs (v01..v21) with zero silent skips', async () => {
+describe('Stage 7/8/9/10/11/12 — Shared Rust-Generated Golden Fixture Parity (v01..v23)', () => {
+  it('Class 1: Shared fixture has schema_version === 1 and all 23 canonical vector IDs (v01..v23) with zero silent skips', async () => {
     const selfContained = await buildSelfContainedGoldenVectors();
     const selfContainedById = new Map(selfContained.vectors.map((v) => [v.id, v]));
 
@@ -1452,7 +1594,8 @@ describe('Stage 7/8/9/10/11 — Shared Rust-Generated Golden Fixture Parity (v01
         v.stage === 'stage8' ||
         v.stage === 'stage9' ||
         v.stage === 'stage10' ||
-        v.stage === 'stage11'
+        v.stage === 'stage11' ||
+        v.stage === 'stage12'
       ) {
         expect(v.expected_canonical_json).toBe(registered!.expected_canonical_json);
         expect(v.expected_sha256_hex).toBe(registered!.expected_sha256_hex);

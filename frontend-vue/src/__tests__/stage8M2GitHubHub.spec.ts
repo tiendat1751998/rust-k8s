@@ -551,18 +551,22 @@ describe('Stage 8 M8.2B — Dedicated /github Hub, Wire Contracts, RBAC & Tracea
     expect(validateRepoFullName('acme\\app')).not.toBeNull();
   });
 
-  it('Class 1: expands CANONICAL_ROUTES to 10, renders offline Lucide Git icons, and enforces adaptive nav + router guards across Admin, User B, User A, and User C', async () => {
-    expect(CANONICAL_ROUTES).toHaveLength(10);
+  it('Class 1: expands CANONICAL_ROUTES to 14, renders offline Lucide Git icons, and enforces adaptive nav + router guards across Admin, User B, User A, and User C', async () => {
+    expect(CANONICAL_ROUTES).toHaveLength(14);
     expect(CANONICAL_ROUTES).toEqual([
       '/login',
       '/',
       '/hosts',
       '/workloads',
-      '/github',
+      '/networking',
+      '/databases',
       '/logs',
+      '/github',
+      '/cicd',
+      '/automation',
+      '/security',
       '/alerts',
       '/backups',
-      '/automation',
       '/settings',
     ]);
     expect(ROUTE_CAPABILITY_MAP['/github']).toEqual([CAPABILITY.GITHUB_MANAGE]);
@@ -577,12 +581,12 @@ describe('Stage 8 M8.2B — Dedicated /github Hub, Wire Contracts, RBAC & Tracea
     }
     expect(fetchSpy).not.toHaveBeenCalled();
 
-    // User C (redis:read|write only): Sidebar & CommandPalette hide /github; router redirects /github -> /backups cleanly
+    // User C (redis:read|write only): Sidebar & CommandPalette hide /github; router redirects /github -> /databases cleanly
     seedSession({ id: USER_C_ID, role: 'viewer', permissions: makeUserC() });
     const routerC = createAppRouter(createMemoryHistory());
     await routerC.push('/github');
     await routerC.isReady();
-    expect(routerC.currentRoute.value.path).toBe('/backups');
+    expect(routerC.currentRoute.value.path).toBe('/databases');
 
     const sidebarC = mount(AppSidebar, { global: { plugins: [routerC, ui] } });
     expect(sidebarC.findAll('.sidebar-link').map((el) => el.attributes('href'))).not.toContain('/github');

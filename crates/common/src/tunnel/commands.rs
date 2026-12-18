@@ -50,7 +50,11 @@ use crate::k8s_discovery::InspectK8sClusterDiscoveryRequest;
 use crate::k8s_relay::K8sApiProxyRequest;
 use crate::k8s_rescue::{InspectK8sNodeHealthRequest, RemediateK8sNodeRequest};
 use crate::pg_ha::{InspectPgReplicationRequest, PromotePgStandbyRequest};
+use crate::registry_v2::InspectDockerRegistryV2Request;
 use crate::script_runner::RunHostScriptRequest;
+use crate::secops::{
+    InspectAuthIntrusionRadarRequest, MutateHostIpBanlistRequest, ScanHostSecOpsPostureRequest,
+};
 use crate::swarm_ops::{
     DEFAULT_SWARM_SERVICE_LOG_TAIL_LINES, SwarmNodeAvailability, UpdateSwarmServiceRequest,
 };
@@ -418,6 +422,10 @@ pub enum AgentCommand {
         volume_name: String,
     },
     ApplyHostSecurityHardening(HostSecurityHardeningRequest),
+    ScanHostSecOpsPosture(ScanHostSecOpsPostureRequest),
+    InspectAuthIntrusionRadar(InspectAuthIntrusionRadarRequest),
+    MutateHostIpBanlist(MutateHostIpBanlistRequest),
+    InspectDockerRegistryV2(InspectDockerRegistryV2Request),
 }
 
 const fn default_stream_docker_log_tail() -> u32 {

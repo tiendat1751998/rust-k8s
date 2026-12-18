@@ -590,11 +590,25 @@ export interface PgSessionActivityDto {
   is_current_backend: boolean;
 }
 
+export interface PgDatabaseLiveStatsDto {
+  database_size_bytes: number;
+  cache_hit_ratio_pct?: number | null;
+  xact_commit: number;
+  xact_rollback: number;
+  deadlocks: number;
+  temp_bytes: number;
+  active_connections: number;
+  idle_connections: number;
+  idle_in_tx_connections: number;
+  max_connections: number;
+}
+
 export interface DbActivityListResult {
   sessions: PgSessionActivityDto[];
   truncated: boolean;
   captured_at: string;
   duration_ms: number;
+  db_stats?: PgDatabaseLiveStatsDto | null;
 }
 
 export interface DbSignalSessionResult {

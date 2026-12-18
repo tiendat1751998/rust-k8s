@@ -88,6 +88,7 @@ pub const ACTION_BACKUP_ETCD_POLICY_MUTATE: &str = "backup_policy.etcd_mutate";
 pub const ACTION_HOST_CAPABILITY_LEASE_GRANT: &str = "host.capability_lease.grant";
 pub const ACTION_HOST_K8S_ETCD_RECOVER: &str = "host.k8s_rescue.etcd_recover";
 pub const ACTION_HOST_SECURITY_HARDENING: &str = "host.security_hardening.apply";
+pub const ACTION_HOST_IP_BANLIST_MUTATE: &str = "host.secops.ip_banlist.mutate";
 
 const MIN_APPROVAL_TTL_SECS: i64 = 60;
 const MAX_APPROVAL_TTL_SECS: i64 = 86_400;
@@ -432,6 +433,7 @@ mod tests {
             ACTION_HOST_CAPABILITY_LEASE_GRANT,
             ACTION_HOST_K8S_ETCD_RECOVER,
             ACTION_HOST_SECURITY_HARDENING,
+            ACTION_HOST_IP_BANLIST_MUTATE,
         ] {
             assert_eq!(validate_action_kind(sysops_action).unwrap(), sysops_action);
         }

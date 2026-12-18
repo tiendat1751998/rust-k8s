@@ -181,11 +181,15 @@ describe('T013 Calm Operational Shell & Primitives', () => {
       '/',
       '/hosts',
       '/workloads',
-      '/github',
+      '/networking',
+      '/databases',
       '/logs',
+      '/github',
+      '/cicd',
+      '/automation',
+      '/security',
       '/alerts',
       '/backups',
-      '/automation',
       '/settings',
     ]);
 
@@ -265,7 +269,8 @@ describe('T013 Calm Operational Shell & Primitives', () => {
     });
     await nextTick();
     const opHrefs = wrapper.findAll('.app-sidebar .sidebar-link').map((el) => el.attributes('href'));
-    expect(opHrefs[8]).toBe('/settings?tab=security');
+    expect(opHrefs).toHaveLength(13);
+    expect(opHrefs[12]).toBe('/settings?tab=security');
 
     wrapper.unmount();
   });

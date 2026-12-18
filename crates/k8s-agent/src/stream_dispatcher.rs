@@ -302,7 +302,13 @@ pub(crate) fn dispatch_streaming_command(
             )
         }
         AgentCommand::StreamAptUpgrade(req) => {
-            if !deps.sysops.cfg.allow_apt {
+            let apt_lease = deps
+                .exec_ctx
+                .has_capability(NodeLeaseCapability::SystemdMutate)
+                || deps
+                    .exec_ctx
+                    .has_capability(NodeLeaseCapability::FirewallAndHardening);
+            if !deps.sysops.cfg.allow_apt && !apt_lease {
                 return AgentResponse::Error {
                     code: ErrorCode::Forbidden,
                     message:
@@ -319,7 +325,9 @@ pub(crate) fn dispatch_streaming_command(
                 deps.active_streams_sem,
                 None,
                 move |em, cancel| async move {
-                    sysops.upgrade_packages_stream(req, &em, &cancel).await;
+                    sysops
+                        .upgrade_packages_stream_with_lease(req, &em, &cancel, apt_lease)
+                        .await;
                 },
             )
         }

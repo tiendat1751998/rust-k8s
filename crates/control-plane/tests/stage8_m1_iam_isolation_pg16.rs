@@ -1,3 +1,4 @@
+#![cfg(feature = "test-support")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 //! Stage 8 Milestone 8.1 — Granular IAM Engine, 4-Persona Isolation Matrix & Concurrency PG16 Suite.

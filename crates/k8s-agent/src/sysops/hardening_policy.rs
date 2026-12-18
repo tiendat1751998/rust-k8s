@@ -452,7 +452,7 @@ pub fn merge_and_save_hardening_policy(
 }
 
 #[cfg(unix)]
-fn open_0600_regular_nofollow_nonblock_opt(path: &Path) -> anyhow::Result<Option<File>> {
+pub(crate) fn open_0600_regular_nofollow_nonblock_opt(path: &Path) -> anyhow::Result<Option<File>> {
     use rustix::fs::{CWD, FileType, Mode, OFlags, fstat, openat};
     use rustix::io::Errno;
 
@@ -501,7 +501,7 @@ fn open_0600_regular_nofollow_nonblock_opt(path: &Path) -> anyhow::Result<Option
 }
 
 #[cfg(not(unix))]
-fn open_0600_regular_nofollow_nonblock_opt(path: &Path) -> anyhow::Result<Option<File>> {
+pub(crate) fn open_0600_regular_nofollow_nonblock_opt(path: &Path) -> anyhow::Result<Option<File>> {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),

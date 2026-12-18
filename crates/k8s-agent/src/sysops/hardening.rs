@@ -1287,7 +1287,7 @@ fn chain_rules_match_exact(stdout: &str, expected_rules: &[String]) -> bool {
         .all(|(a, e)| a == &e.as_str())
 }
 
-async fn run_iptables_checked(
+pub(crate) async fn run_iptables_checked(
     cfg: &SysOpsAgentConfig,
     bin: &str,
     args: &[&str],
@@ -1309,7 +1309,7 @@ async fn run_iptables_checked(
     }
 }
 
-async fn iptables_chain_exists(cfg: &SysOpsAgentConfig, bin: &str, chain: &str) -> bool {
+pub(crate) async fn iptables_chain_exists(cfg: &SysOpsAgentConfig, bin: &str, chain: &str) -> bool {
     let args = vec!["-L".to_owned(), chain.to_owned(), "-n".to_owned()];
     matches!(
         run_sysops_command(cfg, bin, &args, &[], HARDENING_CMD_TIMEOUT).await,
@@ -1318,7 +1318,7 @@ async fn iptables_chain_exists(cfg: &SysOpsAgentConfig, bin: &str, chain: &str) 
 }
 
 /// Idempotently ensures an iptables rule exists (`-C` check first; inserts with `-I <chain> 1` or appends `-A`).
-async fn ensure_iptables_rule(
+pub(crate) async fn ensure_iptables_rule(
     cfg: &SysOpsAgentConfig,
     bin: &str,
     chain: &str,
@@ -1470,7 +1470,7 @@ fn write_dropin_atomic(dropin_dir: &Path, target: &Path, bytes: &[u8]) -> Result
     Ok(())
 }
 
-fn resolve_bin(candidates: &[&str], fallback: &str) -> String {
+pub(crate) fn resolve_bin(candidates: &[&str], fallback: &str) -> String {
     for &cand in candidates {
         // Use Path::is_file() so Debian/Ubuntu /etc/alternatives symlinks (e.g. /usr/sbin/iptables) resolve cleanly.
         if Path::new(cand).is_file() {

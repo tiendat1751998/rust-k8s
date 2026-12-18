@@ -587,6 +587,7 @@ fn handle_peer_rpc(cmd: AgentCommand, trace: &Arc<Mutex<PeerTrace>>) -> AgentRes
                 truncated: false,
                 captured_at: Utc::now(),
                 duration_ms: 4,
+                db_stats: None,
             })
         }
         AgentCommand::DbSignalSession(req) => {

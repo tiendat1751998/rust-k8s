@@ -289,9 +289,25 @@ impl AgentDispatcher {
                     )
                     .await
             }
-            AgentCommand::ListHostPackages(req) => self.sysops.list_packages(req).await,
-            AgentCommand::RefreshAptIndex(req) => self.sysops.refresh_apt_index(req).await,
-            AgentCommand::UpgradeHostPackages(req) => self.sysops.upgrade_packages(req).await,
+            AgentCommand::ListHostPackages(req) => {
+                let apt_lease = exec_ctx.has_capability(NodeLeaseCapability::SystemdMutate)
+                    || exec_ctx.has_capability(NodeLeaseCapability::FirewallAndHardening);
+                self.sysops.list_packages_with_lease(req, apt_lease).await
+            }
+            AgentCommand::RefreshAptIndex(req) => {
+                let apt_lease = exec_ctx.has_capability(NodeLeaseCapability::SystemdMutate)
+                    || exec_ctx.has_capability(NodeLeaseCapability::FirewallAndHardening);
+                self.sysops
+                    .refresh_apt_index_with_lease(req, apt_lease)
+                    .await
+            }
+            AgentCommand::UpgradeHostPackages(req) => {
+                let apt_lease = exec_ctx.has_capability(NodeLeaseCapability::SystemdMutate)
+                    || exec_ctx.has_capability(NodeLeaseCapability::FirewallAndHardening);
+                self.sysops
+                    .upgrade_packages_with_lease(req, apt_lease)
+                    .await
+            }
             AgentCommand::ListHostSchedules(req) => self.sysops.list_schedules(req).await,
             AgentCommand::UpsertManagedCronJob(req) => self.sysops.upsert_managed_cron(req).await,
             AgentCommand::DeleteManagedCronJob(req) => self.sysops.delete_managed_cron(req).await,
@@ -348,6 +364,38 @@ impl AgentDispatcher {
                 }
                 res
             }
+            AgentCommand::ScanHostSecOpsPosture(_) => {
+                self.sysops
+                    .scan_host_secops_posture(&self.docker, self.diagnostics.etc_root())
+                    .await
+            }
+            AgentCommand::InspectAuthIntrusionRadar(req) => {
+                #[cfg(any(test, feature = "test-support"))]
+                let journal_override = self.journalctl_override.as_deref();
+                #[cfg(not(any(test, feature = "test-support")))]
+                let journal_override: Option<&str> = None;
+                self.sysops
+                    .inspect_auth_intrusion_radar(
+                        req,
+                        self.diagnostics.etc_root(),
+                        journal_override,
+                    )
+                    .await
+            }
+            AgentCommand::MutateHostIpBanlist(req) => {
+                let res = self
+                    .sysops
+                    .mutate_host_ip_banlist_with_lease(
+                        req,
+                        exec_ctx.has_capability(NodeLeaseCapability::FirewallAndHardening),
+                    )
+                    .await;
+                if matches!(res, AgentResponse::HostIpBanlistMutated(_)) {
+                    self.telemetry.trigger_discovery_refresh();
+                }
+                res
+            }
+            AgentCommand::InspectDockerRegistryV2(req) => self.registry_v2.inspect(req).await,
             other => return DispatchOutcome::unhandled(other),
         };
         DispatchOutcome::handled(resp)

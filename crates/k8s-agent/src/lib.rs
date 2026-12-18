@@ -44,6 +44,7 @@ pub mod mtls;
 pub mod pg_ha;
 pub mod process_guard;
 pub mod pty_session;
+pub mod registry_v2;
 pub mod rpc_auth;
 pub mod script_runner;
 pub mod stream_dispatcher;

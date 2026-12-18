@@ -1,3 +1,4 @@
+#![cfg(feature = "test-support")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 //! Stage 9 Milestone 9.2 — Git-to-Deploy v2 (Monorepo Multi-App Fan-Out, `watch_paths`,

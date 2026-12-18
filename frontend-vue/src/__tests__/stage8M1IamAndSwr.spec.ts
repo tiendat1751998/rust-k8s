@@ -837,7 +837,7 @@ describe('Stage 8 M8.1B — Granular IAM Contracts, 4 Personas, UI & useSwrQuery
   });
 
   it('Class 1 & 2: filters AppSidebar & MobileBottomBar adaptively and enforces non-looping router guards for custom_policy_only users', async () => {
-    // User A holds deploy:read + logs:read -> sees /logs and /automation in sidebar (NOT /workloads or /github)
+    // User A holds deploy:read + logs:read -> redirects to /logs (before /cicd), sees /logs, /cicd and /automation (NOT /workloads or /github)
     seedSession({ id: USER_A_ID, role: 'operator', permissions: makePersonaUserA() });
     const routerA = createAppRouter(createMemoryHistory());
     await routerA.push('/hosts');
@@ -846,7 +846,7 @@ describe('Stage 8 M8.1B — Granular IAM Contracts, 4 Personas, UI & useSwrQuery
 
     const sidebarA = mount(AppSidebar, { global: { plugins: [routerA, ui] } });
     const hrefsA = sidebarA.findAll('.sidebar-link').map((el) => el.attributes('href'));
-    expect(hrefsA).toEqual(['/logs', '/automation']);
+    expect(hrefsA).toEqual(['/logs', '/cicd', '/automation']);
     expect(sidebarA.findAll('.sidebar-group')).toHaveLength(2);
     sidebarA.unmount();
 
@@ -855,27 +855,33 @@ describe('Stage 8 M8.1B — Granular IAM Contracts, 4 Personas, UI & useSwrQuery
     expect(mobileHrefsA).toEqual([]);
     mobileA.unmount();
 
-    // User B sees ONLY /backups and redirects cleanly from / and /settings -> /backups
+    // User B (postgres:read + redis:read) sees ONLY /databases and redirects cleanly from /, /backups and /settings -> /databases
     seedSession({ id: USER_B_ID, role: 'viewer', permissions: makePersonaUserB() });
     const routerB = createAppRouter(createMemoryHistory());
     await routerB.push('/');
     await routerB.isReady();
-    expect(routerB.currentRoute.value.path).toBe('/backups');
+    expect(routerB.currentRoute.value.path).toBe('/databases');
     await routerB.push('/settings');
-    expect(routerB.currentRoute.value.path).toBe('/backups');
+    expect(routerB.currentRoute.value.path).toBe('/databases');
 
     const sidebarB = mount(AppSidebar, { global: { plugins: [routerB, ui] } });
-    expect(sidebarB.findAll('.sidebar-link').map((el) => el.attributes('href'))).toEqual(['/backups']);
+    expect(sidebarB.findAll('.sidebar-link').map((el) => el.attributes('href'))).toEqual(['/databases']);
     sidebarB.unmount();
 
-    // User C sees / and /hosts only
+    // User C (hosts:read + nginx + sysops:read + host_files:read) sees /, /hosts, /networking, /automation, /security
     seedSession({ id: USER_C_ID, role: 'operator', permissions: makePersonaUserC() });
     const routerC = createAppRouter(createMemoryHistory());
     await routerC.push('/workloads');
     await routerC.isReady();
     expect(routerC.currentRoute.value.path).toBe('/');
     const sidebarC = mount(AppSidebar, { global: { plugins: [routerC, ui] } });
-    expect(sidebarC.findAll('.sidebar-link').map((el) => el.attributes('href'))).toEqual(['/', '/hosts']);
+    expect(sidebarC.findAll('.sidebar-link').map((el) => el.attributes('href'))).toEqual([
+      '/',
+      '/hosts',
+      '/networking',
+      '/automation',
+      '/security',
+    ]);
     sidebarC.unmount();
 
     // Adversarial: Zero-capability custom_policy_only user MUST NOT infinite-loop on router guard

@@ -40,6 +40,7 @@ use crate::git_deploy::{
     serialize_wire_git_fetch_manifest, serialize_wire_stream_git_deploy_build,
 };
 use crate::ids::BackupRunId;
+use crate::registry_v2::serialize_wire_inspect_docker_registry_v2;
 use crate::swarm_ops::MAX_SWARM_SERVICE_LOG_TAIL_LINES;
 
 use super::commands::AgentCommand;
@@ -180,6 +181,9 @@ impl serde::Serialize for WireCmd<'_> {
             AgentCommand::DbInspectLocks(req) => serialize_wire_db_inspect_locks(req, serializer),
             AgentCommand::UpdateSwarmService(req) => {
                 serialize_wire_update_swarm_service(req, serializer)
+            }
+            AgentCommand::InspectDockerRegistryV2(req) => {
+                serialize_wire_inspect_docker_registry_v2(req, serializer)
             }
             other => other.serialize(serializer),
         }
@@ -602,6 +606,10 @@ pub(super) fn validate_agent_command(cmd: &AgentCommand) -> Result<(), DomainErr
             "invalid volume_name"
         }
         AgentCommand::ApplyHostSecurityHardening(r) => return r.validate(),
+        AgentCommand::ScanHostSecOpsPosture(r) => return r.validate(),
+        AgentCommand::InspectAuthIntrusionRadar(r) => return r.validate(),
+        AgentCommand::MutateHostIpBanlist(r) => return r.validate(),
+        AgentCommand::InspectDockerRegistryV2(r) => return r.validate(),
         AgentCommand::ShipLogArchives { s3_uri } => {
             crate::s3::parse_s3_uri_parts(s3_uri, false).map_err(bad_in)?;
             return Ok(());

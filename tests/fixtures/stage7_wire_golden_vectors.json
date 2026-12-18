@@ -723,6 +723,61 @@
       "stage": "stage11",
       "target_id": "11111111-1111-4111-8111-111111111101",
       "ts_builder_fn": "buildHostSecurityHardeningApprovalPayload"
+    },
+    {
+      "action_kind": "host.secops.ip_banlist.mutate",
+      "builder_inputs": {
+        "action": "ban",
+        "ip": "198.51.100.77",
+        "node_id": "11111111-1111-4111-8111-111111111101",
+        "reason": "SSH brute-force threshold exceeded",
+        "ttl_secs": 86400
+      },
+      "expected_canonical_json": "{\"action\":\"ban\",\"ip\":\"198.51.100.77\",\"node_id\":\"11111111-1111-4111-8111-111111111101\",\"reason\":\"SSH brute-force threshold exceeded\",\"ttl_secs\":86400}",
+      "expected_payload": {
+        "action": "ban",
+        "ip": "198.51.100.77",
+        "node_id": "11111111-1111-4111-8111-111111111101",
+        "reason": "SSH brute-force threshold exceeded",
+        "ttl_secs": 86400
+      },
+      "expected_sha256_hex": "8103fa6dab3acf06ba9c9cd92c6f99d1e550245c903c738b79c29d50a6162a1c",
+      "id": "v22_host_secops_ip_banlist_mutate",
+      "rust_handler_ref": "crates/control-plane/src/approvals/stage12_payloads.rs::build_host_ip_banlist_approval_payload",
+      "stage": "stage12",
+      "target_id": "11111111-1111-4111-8111-111111111101",
+      "ts_builder_fn": "buildHostIpBanlistApprovalPayload"
+    },
+    {
+      "action_kind": "db_ops.session.signal",
+      "builder_inputs": {
+        "database": "app_prod",
+        "node_id": "11111111-1111-4111-8111-111111111101",
+        "pid": 42819,
+        "signal": "terminate",
+        "target": {
+          "access_mode": "docker_container",
+          "container_name": "postgres-prod-01",
+          "database": "app_prod",
+          "engine": "postgres",
+          "tls_mode": "prefer"
+        },
+        "target_sha256": "38ecab73000518a70f5412bc399836ca50cb1f5077480f8dada13ee1a6d09129"
+      },
+      "expected_canonical_json": "{\"database\":\"app_prod\",\"node_id\":\"11111111-1111-4111-8111-111111111101\",\"pid\":42819,\"signal\":\"terminate\",\"target_sha256\":\"38ecab73000518a70f5412bc399836ca50cb1f5077480f8dada13ee1a6d09129\"}",
+      "expected_payload": {
+        "database": "app_prod",
+        "node_id": "11111111-1111-4111-8111-111111111101",
+        "pid": 42819,
+        "signal": "terminate",
+        "target_sha256": "38ecab73000518a70f5412bc399836ca50cb1f5077480f8dada13ee1a6d09129"
+      },
+      "expected_sha256_hex": "7ecd345a1ea5a83ee66c35d4ceaf80e1280808cf2ee2795ac9a11198f94ae000",
+      "id": "v23_db_session_signal_terminate",
+      "rust_handler_ref": "crates/control-plane/src/db_ops/pg_inspector.rs::signal_pg_session",
+      "stage": "stage12",
+      "target_id": "11111111-1111-4111-8111-111111111101:42819",
+      "ts_builder_fn": "buildHostDbSessionSignalApprovalPayload"
     }
   ]
 }

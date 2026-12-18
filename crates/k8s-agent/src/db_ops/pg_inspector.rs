@@ -13,9 +13,10 @@ use common::{
     DbTablesListResult, ErrorCode, MAX_DB_ACTIVITY_ROWS, MAX_DB_EXPLAIN_JSON_BYTES,
     MAX_DB_EXPLAIN_JSON_DEPTH, MAX_DB_LIST_TABLES, MAX_DB_LOCKS_QUERY_PREVIEW_BYTES,
     MAX_DB_LOCKS_ROWS, MAX_DB_OPS_RESPONSE_FRAME_BYTES, MAX_DB_QUERY_OUTPUT_BYTES,
-    MAX_DB_TABLE_PREVIEW_ROWS, MIN_DB_EXPLAIN_TIMEOUT_MS, PgLockSessionDto, PgSessionActivityDto,
-    PgTableColumnDto, PgTableIndexDto, PgTableListEntryDto, check_json_max_depth,
-    quote_pg_identifier, validate_pg_explain_target_sql, validate_pg_identifier,
+    MAX_DB_TABLE_PREVIEW_ROWS, MIN_DB_EXPLAIN_TIMEOUT_MS, PgDatabaseLiveStatsDto, PgLockSessionDto,
+    PgSessionActivityDto, PgTableColumnDto, PgTableIndexDto, PgTableListEntryDto,
+    check_json_max_depth, quote_pg_identifier, validate_pg_explain_target_sql,
+    validate_pg_identifier,
 };
 
 use crate::config::db_ops::{
@@ -429,11 +430,90 @@ pub(crate) async fn list_activity(
         });
     }
 
+    let stats_remaining = DB_OPS_QUERY_TIMEOUT.saturating_sub(started.elapsed());
+    let db_stats = if stats_remaining >= DB_OPS_INSPECT_MIN_REMAINING {
+        match run_db_command_captured(
+            ctx,
+            psql_bin(ctx),
+            &psql_csv_args(PG_DB_LIVE_STATS_SQL),
+            &env,
+            stats_remaining,
+            MAX_DB_QUERY_OUTPUT_BYTES,
+        )
+        .await
+        {
+            Ok(stats_out) => parse_pg_db_live_stats_csv(&stats_out.stdout),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+
     AgentResponse::DbActivityList(DbActivityListResult {
         sessions,
         truncated,
         captured_at: Utc::now(),
         duration_ms: elapsed_ms(started),
+        db_stats,
+    })
+}
+
+const PG_DB_LIVE_STATS_SQL: &str = "\
+SELECT \
+  COALESCE(pg_database_size(current_database()), 0)::bigint, \
+  COALESCE(d.blks_hit, 0)::bigint, \
+  COALESCE(d.blks_read, 0)::bigint, \
+  COALESCE(d.xact_commit, 0)::bigint, \
+  COALESCE(d.xact_rollback, 0)::bigint, \
+  COALESCE(d.deadlocks, 0)::bigint, \
+  COALESCE(d.temp_bytes, 0)::bigint, \
+  COALESCE((SELECT COUNT(*) FROM pg_stat_activity WHERE datname = current_database() AND state = 'active'), 0)::int, \
+  COALESCE((SELECT COUNT(*) FROM pg_stat_activity WHERE datname = current_database() AND state = 'idle'), 0)::int, \
+  COALESCE((SELECT COUNT(*) FROM pg_stat_activity WHERE datname = current_database() AND state LIKE 'idle in transaction%'), 0)::int, \
+  COALESCE(NULLIF(current_setting('max_connections'), '')::int, 0) \
+FROM pg_stat_database d \
+WHERE d.datname = current_database() \
+LIMIT 1";
+
+/// Parses 11-column read-only `pg_stat_database` + connection-count CSV output into [`PgDatabaseLiveStatsDto`].
+/// Strictly requires all 11 numeric columns so unrelated `psql` responses return `None`.
+pub fn parse_pg_db_live_stats_csv(raw: &str) -> Option<PgDatabaseLiveStatsDto> {
+    let (_, rows) = parse_rfc4180_csv(raw);
+    let row = rows.first()?;
+    if row.len() < 11 {
+        return None;
+    }
+    let database_size_bytes = csv_cell(row, 0).trim().parse::<u64>().ok()?;
+    let blks_hit = csv_cell(row, 1).trim().parse::<u64>().ok()?;
+    let blks_read = csv_cell(row, 2).trim().parse::<u64>().ok()?;
+    let xact_commit = csv_cell(row, 3).trim().parse::<u64>().ok()?;
+    let xact_rollback = csv_cell(row, 4).trim().parse::<u64>().ok()?;
+    let deadlocks = csv_cell(row, 5).trim().parse::<u64>().ok()?;
+    let temp_bytes = csv_cell(row, 6).trim().parse::<u64>().ok()?;
+    let active_connections = csv_cell(row, 7).trim().parse::<u32>().ok()?;
+    let idle_connections = csv_cell(row, 8).trim().parse::<u32>().ok()?;
+    let idle_in_tx_connections = csv_cell(row, 9).trim().parse::<u32>().ok()?;
+    let max_connections = csv_cell(row, 10).trim().parse::<u32>().ok()?;
+
+    let total_blks = blks_hit.saturating_add(blks_read);
+    let cache_hit_ratio_pct = if total_blks > 0 {
+        let pct = (blks_hit as f64 / total_blks as f64) * 100.0;
+        Some(((pct * 100.0).round() / 100.0).clamp(0.0, 100.0))
+    } else {
+        None
+    };
+
+    Some(PgDatabaseLiveStatsDto {
+        database_size_bytes,
+        cache_hit_ratio_pct,
+        xact_commit,
+        xact_rollback,
+        deadlocks,
+        temp_bytes,
+        active_connections,
+        idle_connections,
+        idle_in_tx_connections,
+        max_connections,
     })
 }
 

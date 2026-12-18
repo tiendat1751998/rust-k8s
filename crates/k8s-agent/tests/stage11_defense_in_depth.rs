@@ -18,10 +18,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(feature = "test-support")]
 use std::time::Duration;
 
 use common::{AgentResponse, CaptureHostBaselineRequest, ErrorCode, HostSecurityHardeningRequest};
-use k8s_agent::baseline::{FIM_WATCHLIST_PATHS, capture_host_baseline};
+#[cfg(feature = "test-support")]
+use k8s_agent::baseline::FIM_WATCHLIST_PATHS;
+use k8s_agent::baseline::capture_host_baseline;
 use k8s_agent::config::AgentConfig;
 use k8s_agent::config::zero_ssh::{
     HARDENING_CHAIN_INTERNAL_SVC, HARDENING_CHAIN_K8S_PLANE, HARDENING_CHAIN_LOCAL_8765,
@@ -46,10 +49,14 @@ use k8s_agent::sysops::hardening::{
 use k8s_agent::sysops::hardening_policy::{
     PersistedHardeningPolicy, load_persisted_hardening_policy, save_persisted_hardening_policy,
 };
+#[cfg(feature = "test-support")]
 use sha2::{Digest, Sha256};
+#[cfg(feature = "test-support")]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(feature = "test-support")]
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
+#[cfg(feature = "test-support")]
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 

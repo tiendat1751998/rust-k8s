@@ -41,6 +41,7 @@ use crate::logs_ring::LogRingSlab;
 use crate::logs_watcher::LogSourceSpec;
 #[cfg(any(test, feature = "test-support"))]
 use crate::pty_session::PtyCommandSpec;
+use crate::registry_v2::RegistryV2Client;
 use crate::rpc_auth::{AgentRpcAuthEngine, RpcExecutionContext};
 use crate::script_runner::ScriptRunner;
 pub use crate::stream_dispatcher::StreamRegistry;
@@ -233,6 +234,7 @@ pub struct AgentDispatcher {
     pub(super) docker_compose: DockerComposeRunner,
     pub(super) git_deploy: GitDeployService,
     pub(super) db_ops: DbOpsService,
+    pub(super) registry_v2: RegistryV2Client,
     pub(super) prev_proc_sample: Arc<Mutex<Option<crate::host_telemetry::PrevProcSample>>>,
     pub(super) net_mount_limiter: crate::host_telemetry::NetMountProbeLimiter,
     pub(super) stream_stall_timeout: Duration,
@@ -376,6 +378,7 @@ impl AgentDispatcher {
             docker_compose,
             git_deploy,
             db_ops,
+            registry_v2: RegistryV2Client::new(config.health_bind.port()),
             prev_proc_sample: Arc::new(Mutex::new(None)),
             net_mount_limiter: crate::host_telemetry::NetMountProbeLimiter::new(),
             stream_stall_timeout: config.stream_stall_timeout,

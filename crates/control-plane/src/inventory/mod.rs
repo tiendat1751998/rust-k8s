@@ -16,6 +16,7 @@ pub mod hosts;
 pub mod k8s_rescue;
 pub mod leases;
 mod mtls_auth;
+pub mod networking_fleet;
 pub mod node_state;
 pub mod pg_ha;
 pub mod pki;
@@ -343,6 +344,14 @@ pub fn rest_router() -> Router<AppState> {
                 .put(pg_ha::update_pg_ha_cluster)
                 .delete(pg_ha::delete_pg_ha_cluster),
         )
+        .route(
+            "/api/v1/networking/overview",
+            get(networking_fleet::get_fleet_networking_overview),
+        )
+        .route(
+            "/api/v1/networking/mesh-probe",
+            post(networking_fleet::run_fleet_mesh_probe),
+        )
 }
 
 /// Long-operation routes (`http_long_ops_timeout`) for PostgreSQL HA inspect & failover promote.
@@ -422,6 +431,14 @@ pub fn long_ops_router() -> Router<AppState> {
         .route(
             "/api/v1/hosts/{id}/nginx/certbot",
             post(sysops::certbot::issue_nginx_tls_cert),
+        )
+        .route(
+            "/api/v1/sysops/fleet/systemd",
+            post(sysops::fleet::fleet_systemd_op),
+        )
+        .route(
+            "/api/v1/sysops/fleet/packages",
+            post(sysops::fleet::fleet_packages_op),
         )
 }
 

@@ -35,7 +35,11 @@ use crate::k8s_relay::K8sApiProxyResponse;
 use crate::k8s_rescue::{K8sNodeHealthSnapshot, K8sNodeRemediationResult};
 use crate::log_archive::{LogArchiveManifestFrame, LogSourceInfoDto};
 use crate::pg_ha::{PgReplicationSnapshot, PromotePgStandbyResult};
+use crate::registry_v2::DockerRegistryV2Result;
 use crate::script_runner::HostScriptOutcome;
+use crate::secops::{
+    AuthIntrusionRadarSnapshot, HostSecOpsPostureSnapshot, MutateHostIpBanlistResult,
+};
 use crate::swarm_ops::{
     MAX_SWARM_OPS_RESPONSE_FRAME_BYTES, MAX_SWARM_WARNING_LEN, MAX_SWARM_WARNINGS,
     ResolvedDockerVolumeMount, SwarmNodeAvailability, SwarmTaskSummary, validate_swarm_tasks,
@@ -230,6 +234,12 @@ pub enum AgentResponse {
     },
     DockerVolumeMountResolved(ResolvedDockerVolumeMount),
     HostSecurityHardeningResult(HostSecurityHardeningReport),
+    HostSecOpsPosture(Box<HostSecOpsPostureSnapshot>),
+    AuthIntrusionRadar(AuthIntrusionRadarSnapshot),
+    HostIpBanlistMutated(MutateHostIpBanlistResult),
+    DockerRegistryV2 {
+        result: Box<DockerRegistryV2Result>,
+    },
     Error {
         code: ErrorCode,
         message: String,
@@ -356,6 +366,10 @@ pub(super) fn validate_rpc_response(resp: &AgentResponse) -> Result<(), DomainEr
         }
         AgentResponse::DockerVolumeMountResolved(res) => res.validate(),
         AgentResponse::HostSecurityHardeningResult(rep) => rep.validate(),
+        AgentResponse::HostSecOpsPosture(snap) => snap.validate(),
+        AgentResponse::AuthIntrusionRadar(snap) => snap.validate(),
+        AgentResponse::HostIpBanlistMutated(res) => res.validate(),
+        AgentResponse::DockerRegistryV2 { result } => result.validate(),
         _ => Ok(()),
     }
 }

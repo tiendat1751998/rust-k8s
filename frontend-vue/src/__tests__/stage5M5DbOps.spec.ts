@@ -36,7 +36,7 @@ import { useAuthStore, type AuthUserProfile } from '@/stores/authStore';
 import DbOpsPanel from '@/components/backups/DbOpsPanel.vue';
 import DbConnectionModal from '@/components/backups/DbConnectionModal.vue';
 import DbWorkbenchDrawer from '@/components/backups/DbWorkbenchDrawer.vue';
-import BackupsView from '@/views/BackupsView.vue';
+import DatabasesCenterView from '@/views/DatabasesCenterView.vue';
 
 const WS_ID = '1111aaaa-2222-4333-8444-555555555501';
 const WS_ID_B = '1111aaaa-2222-4333-8444-555555555502';
@@ -352,7 +352,7 @@ describe('Stage 5 M5 Wave 5C — Pillar B: Quick PostgreSQL & Redis DB Ops UI (3
     });
   });
 
-  it('C1.2 mounts ?tab=db-ops Database Ops tab in BackupsView and creates a DB connection via DbConnectionModal', async () => {
+  it('C1.2 mounts ?tab=connections Saved Connections tab in DatabasesCenterView and creates a DB connection via DbConnectionModal', async () => {
     const appStore = useAppStore();
     vi.spyOn(appStore, 'requestStepUp').mockResolvedValue(SOLO_DIRECT_CONFIRMATION_TOKEN);
 
@@ -373,16 +373,16 @@ describe('Stage 5 M5 Wave 5C — Pillar B: Quick PostgreSQL & Redis DB Ops UI (3
     });
 
     const router = createAppRouter(createMemoryHistory());
-    await router.push('/backups?tab=db-ops');
+    await router.push('/databases?tab=connections');
     await router.isReady();
 
-    const wrapper = mount(BackupsView, {
+    const wrapper = mount(DatabasesCenterView, {
       global: { plugins: [router, ui] },
       attachTo: document.body,
     });
     await flushPromises();
 
-    expect(wrapper.text()).toContain('Database Ops');
+    expect(wrapper.text()).toContain('Saved Connections');
     expect(wrapper.text()).toContain('prod-postgres');
     expect(wrapper.text()).toContain('prod-redis');
     expect(wrapper.text()).toContain('postgres_db');

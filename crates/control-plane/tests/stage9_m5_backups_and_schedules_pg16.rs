@@ -1,3 +1,4 @@
+#![cfg(feature = "test-support")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 //! Stage 9 Milestone 9.5 — Wave 9.2C 3-Class Real-Boundary PG16 + Loopback S3/PagerDuty Suite.

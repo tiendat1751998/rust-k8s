@@ -334,6 +334,10 @@ pub struct NodeDiscoveredCapabilities {
     pub ssh_port_22_unthrottled: bool,
     #[serde(default)]
     pub hardening_policy_persisted: bool,
+    #[serde(default)]
+    pub local_registry_5000: bool,
+    #[serde(default)]
+    pub active_ip_bans_count: u32,
 }
 
 /// Normalizes and signs a [`CapabilityLeaseClaims`] into a canonical [`SignedCapabilityLeaseWire`].

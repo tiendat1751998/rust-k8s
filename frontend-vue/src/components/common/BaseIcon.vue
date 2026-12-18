@@ -86,7 +86,7 @@ const ICON_MAP: Record<string, string> = {
   workloads: 'lucide:layers',
   logs: 'lucide:terminal',
   alerts: 'lucide:bell',
-  backups: 'lucide:database',
+  backups: 'lucide:hard-drive',
   database: 'lucide:database',
   'hard-drive': 'lucide:hard-drive',
   cpu: 'lucide:cpu',

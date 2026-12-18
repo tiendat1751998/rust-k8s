@@ -141,6 +141,7 @@ const APPROVAL_ACTION_LABELS: Record<string, string> = {
   'db_ops.conn.mutate': 'Mutate DB Connection',
   'db_ops.conn.delete': 'Delete DB Connection',
   'db_ops.conn.dump': 'Logical Database Dump',
+  'db_ops.session.signal': 'Signal PostgreSQL Session',
   'iam.role.mutate': 'Mutate IAM Role',
   'iam.role.delete': 'Delete IAM Role',
   'iam.member_policy.update': 'Update Member IAM Policy',
@@ -153,6 +154,7 @@ const APPROVAL_ACTION_LABELS: Record<string, string> = {
   'host.capability_lease.grant': 'Grant Node Capability Lease',
   'host.k8s_rescue.etcd_recover': 'Recover Corrupt Etcd Data Dir',
   'host.security_hardening.apply': 'Apply Host Security Hardening',
+  'host.secops.ip_banlist.mutate': 'Mutate Host IP Banlist',
   'vault.secret.rotate': 'Rotate Vault Secret',
 };
 
@@ -864,3 +866,13 @@ export function buildHostSecurityHardeningApprovalPayload(
   if (throttleSsh) payload.throttle_ssh_port_22_bruteforce = true;
   return payload;
 }
+
+// =============================================================================
+// Stage 12 Re-Exports (`v22_host_secops_ip_banlist_mutate`)
+// =============================================================================
+
+export {
+  ACTION_HOST_IP_BANLIST_MUTATE,
+  buildHostIpBanlistApprovalPayload,
+  type HostIpBanlistApprovalInput,
+} from '@/api/secops';

@@ -6,6 +6,7 @@ pub mod agent_lease;
 pub mod backup_contracts;
 pub mod compose_guard;
 mod compose_yaml_parser;
+pub mod db_activity_stats;
 pub mod db_ops;
 pub mod db_ops_ext;
 mod db_ops_ext_wire;
@@ -31,8 +32,10 @@ pub mod log_archive;
 pub mod pg_ha;
 pub mod pki;
 pub mod redactor;
+pub mod registry_v2;
 pub mod s3;
 pub mod script_runner;
+pub mod secops;
 pub mod ssrf;
 pub mod swarm_ops;
 pub mod sysops;
@@ -181,15 +184,15 @@ pub use db_ops_ext::{
     MAX_REDIS_MUTATE_VALUE_BYTES, MAX_REDIS_SCORE_LEN, MAX_REDIS_STREAM_ENTRY_FIELDS,
     MAX_REDIS_STREAM_FIELD_BYTES, MAX_REDIS_STREAM_ID_LEN, MAX_REDIS_STREAM_MUTATION_FIELDS,
     MAX_REDIS_TTL_SECS, MAX_STREAM_DB_DUMP_BYTES, MIN_DB_EXPLAIN_TIMEOUT_MS,
-    MIN_DB_RESTORE_EXEC_TIMEOUT_SECS, PgLockSessionDto, PgSessionActivityDto, PgSessionSignalKind,
-    PgTableColumnDto, PgTableIndexDto, PgTableListEntryDto, RedisBrowseKeysRequest,
-    RedisBrowseKeysResult, RedisDiagnosticsResult, RedisGetKeyRequest, RedisGetKeyResult,
-    RedisInspectDiagnosticsRequest, RedisKeyType, RedisMutateAction, RedisMutateKeyRequest,
-    RedisMutateKeyResult, RedisScoredMemberDto, RedisSlowlogEntryDto, RedisStreamEntryDto,
-    RedisStreamFieldDto, RedisStreamMutationField, check_json_max_depth, quote_pg_identifier,
-    validate_pg_identifier, validate_redis_field_name, validate_redis_key,
-    validate_redis_match_pattern, validate_redis_score, validate_redis_stream_bound,
-    validate_redis_stream_id,
+    MIN_DB_RESTORE_EXEC_TIMEOUT_SECS, PgDatabaseLiveStatsDto, PgLockSessionDto,
+    PgSessionActivityDto, PgSessionSignalKind, PgTableColumnDto, PgTableIndexDto,
+    PgTableListEntryDto, RedisBrowseKeysRequest, RedisBrowseKeysResult, RedisDiagnosticsResult,
+    RedisGetKeyRequest, RedisGetKeyResult, RedisInspectDiagnosticsRequest, RedisKeyType,
+    RedisMutateAction, RedisMutateKeyRequest, RedisMutateKeyResult, RedisScoredMemberDto,
+    RedisSlowlogEntryDto, RedisStreamEntryDto, RedisStreamFieldDto, RedisStreamMutationField,
+    check_json_max_depth, quote_pg_identifier, validate_pg_identifier, validate_redis_field_name,
+    validate_redis_key, validate_redis_match_pattern, validate_redis_score,
+    validate_redis_stream_bound, validate_redis_stream_id,
 };
 pub use devsecops::{
     AgentTokenRotatedAck, CaptureHostBaselineRequest, FimFileDigest, HostBaselineSnapshot,
@@ -322,6 +325,14 @@ pub use pki::{
     verify_cert_matches_key,
 };
 pub use redactor::{InStreamRedactor, REDACTOR_TAIL_CAPACITY};
+pub use registry_v2::{
+    DEFAULT_REGISTRY_V2_LIMIT, DockerRegistryV2Result, InspectDockerRegistryV2Request,
+    MAX_REGISTRY_V2_BODY_BYTES, MAX_REGISTRY_V2_ITEMS, MAX_REGISTRY_V2_LAYERS,
+    REGISTRY_V2_SENSITIVE_PORTS, RegistryLayerSummaryDto, RegistryV2Op,
+    ensure_bearer_realm_https_if_required, normalize_registry_base_url, validate_oci_reference,
+    validate_oci_repository, validate_registry_v2_endpoint_url,
+    verify_registry_auth_origin_binding,
+};
 pub use s3::{
     EMPTY_SHA256, SigV4Credentials, SigV4Request, SigV4Scope, SigV4SignedHeaders, aws_pct_encode,
     build_s3_object_url, build_sigv4_presigned_query, canonicalize_sigv4_headers,
@@ -333,6 +344,16 @@ pub use script_runner::{
     MAX_SCRIPT_STREAM_BYTES, MAX_SCRIPT_TARGETS, MAX_SCRIPT_TIMEOUT_SECS, MIN_SCRIPT_TIMEOUT_SECS,
     RunHostScriptRequest, SCRIPT_KILL_GRACE_SECS, SCRIPT_STALE_GRACE_SECS, ScriptRunStatus,
     ScriptShellKind, ScriptTargetStatus,
+};
+pub use secops::{
+    AuthIntrusionOffenderDto, AuthIntrusionRadarSnapshot, DEFAULT_INTRUSION_MAX_OFFENDERS,
+    DEFAULT_INTRUSION_WINDOW_SECS, HARDENING_CHAIN_IP_BANLIST, HostIpBanEntryDto,
+    HostSecOpsPostureSnapshot, IP_BANLIST_FILENAME, InspectAuthIntrusionRadarRequest, IpBanAction,
+    MAX_AUTH_LOG_SCAN_BYTES, MAX_INTRUSION_OFFENDERS, MAX_INTRUSION_WINDOW_SECS,
+    MAX_IP_BAN_REASON_LEN, MAX_IP_BAN_TTL_SECS, MAX_IP_BANLIST_ENTRIES, MIN_INTRUSION_WINDOW_SECS,
+    MIN_IP_BAN_TTL_SECS, MutateHostIpBanlistRequest, MutateHostIpBanlistResult,
+    ScanHostSecOpsPostureRequest, SecOpsCategory, SecOpsCheckFindingDto, SecOpsSeverity,
+    is_non_bannable_special_ip, normalize_ip_addr, secops_grade_for_score,
 };
 pub use ssrf::{
     CanonicalOrigin, IpCidr, SsrfValidationError, ValidatedUrl, is_blocked_domain,

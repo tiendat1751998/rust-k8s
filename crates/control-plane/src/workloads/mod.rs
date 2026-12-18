@@ -1,5 +1,6 @@
 //! Workloads REST & streaming router (`/api/v1/workloads/*`, `/api/v1/hosts/{id}/drain`).
 
+pub mod cicd_registries;
 pub mod compose_env;
 pub mod compose_spec;
 mod compose_store;
@@ -493,6 +494,22 @@ pub fn rest_router() -> Router<AppState> {
         .route(
             "/api/v1/workloads/registries/{id}",
             axum::routing::put(registries::update_registry).delete(registries::delete_registry),
+        )
+        .route(
+            "/api/v1/cicd/registries/sources",
+            get(cicd_registries::list_registry_sources),
+        )
+        .route(
+            "/api/v1/cicd/registries/catalog",
+            post(cicd_registries::inspect_registry_catalog),
+        )
+        .route(
+            "/api/v1/cicd/registries/tags",
+            post(cicd_registries::inspect_registry_tags),
+        )
+        .route(
+            "/api/v1/cicd/registries/manifest",
+            post(cicd_registries::inspect_registry_manifest),
         )
         .route("/api/v1/workloads/docker/stacks", get(stacks::list_stacks))
         .route(

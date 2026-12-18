@@ -6,6 +6,7 @@
 
 pub mod certbot;
 pub mod firewall;
+pub mod fleet;
 pub mod nginx;
 pub mod nginx_revisions;
 pub mod nginx_store;

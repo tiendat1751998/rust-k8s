@@ -21,6 +21,7 @@ pub mod http;
 pub mod inventory;
 pub mod logs;
 pub mod observability;
+pub mod secops;
 pub mod spa;
 pub mod telemetry;
 pub mod terminal_relay;

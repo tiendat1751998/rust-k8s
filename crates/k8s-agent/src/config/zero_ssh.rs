@@ -137,6 +137,21 @@ pub const DEFAULT_DOCKER_DROPIN_DIR: &str = "/etc/systemd/system/docker.service.
 /// Managed drop-in filename stripping `-H tcp://...:2375` without restarting live Swarm containers.
 pub const DOCKER_NO_TCP_DROPIN_FILENAME: &str = "10-k8sagents-no-tcp.conf";
 
+/// Bounded timeout for APT security-upgradable snapshot during `ScanHostSecOpsPosture` (`3s`).
+pub const SECOPS_APT_SCAN_TIMEOUT: Duration = Duration::from_secs(3);
+/// Bounded timeout for `journalctl` SSH/PAM fallback during `InspectAuthIntrusionRadar` (`3s`).
+pub const SECOPS_JOURNAL_FALLBACK_TIMEOUT: Duration = Duration::from_secs(3);
+/// Bounded DNS timeout when resolving control-plane peer IP for anti-lockout banlist checks (`2s`).
+pub const IP_BANLIST_PEER_RESOLVE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Bounded timeout for node-local Docker Registry v2 HTTP calls (`5s`).
+pub const REGISTRY_V2_HTTP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum concurrent Docker Registry v2 inspection requests per edge agent.
+pub const REGISTRY_V2_MAX_CONCURRENCY: usize = 4;
+/// Maximum config blob size fetched when extracting image architecture/OS (`64 KiB`).
+pub const REGISTRY_V2_MAX_CONFIG_BLOB_BYTES: usize = 64 * 1024;
+/// Maximum Bearer realm token response body size (`64 KiB`).
+pub const REGISTRY_V2_MAX_TOKEN_BODY_BYTES: usize = 64 * 1024;
+
 /// Validated Stage 10 Zero-SSH edge configuration.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ZeroSshAgentConfig {

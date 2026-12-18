@@ -6,7 +6,7 @@ pub mod proc_sockets;
 pub mod ssh_posture;
 pub mod sysctl;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use common::{
@@ -66,6 +66,10 @@ impl HostDiagnosticsService {
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_etc_root(&mut self, etc_root: PathBuf) {
         self.etc_root = etc_root;
+    }
+
+    pub(crate) fn etc_root(&self) -> &Path {
+        &self.etc_root
     }
 
     #[cfg(any(test, feature = "test-support"))]

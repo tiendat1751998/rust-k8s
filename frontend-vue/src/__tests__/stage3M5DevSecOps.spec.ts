@@ -179,18 +179,22 @@ describe('Stage 3 M5-C DevSecOps Cert Radar, Drift Baselines & Grace Rotation UI
     document.body.innerHTML = '';
   });
 
-  it('Class 1: preserves 10 canonical routes, validates URL/grace bounds, and matches backend canonical 4-Eyes JSON shapes', () => {
-    expect(CANONICAL_ROUTES).toHaveLength(10);
+  it('Class 1: preserves 14 canonical routes, validates URL/grace bounds, and matches backend canonical 4-Eyes JSON shapes', () => {
+    expect(CANONICAL_ROUTES).toHaveLength(14);
     expect(CANONICAL_ROUTES).toEqual([
       '/login',
       '/',
       '/hosts',
       '/workloads',
-      '/github',
+      '/networking',
+      '/databases',
       '/logs',
+      '/github',
+      '/cicd',
+      '/automation',
+      '/security',
       '/alerts',
       '/backups',
-      '/automation',
       '/settings',
     ]);
 

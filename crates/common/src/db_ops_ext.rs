@@ -16,6 +16,8 @@ use crate::db_ops::{
 use crate::error::DomainError;
 use crate::host_files::{validate_base64_chunk, validate_sha256_hex};
 
+pub use crate::db_activity_stats::PgDatabaseLiveStatsDto;
+
 /// Maximum PostgreSQL identifier byte length (`NAMEDATALEN - 1`).
 pub const MAX_PG_IDENTIFIER_LEN: usize = 63;
 /// Maximum preview rows returned by `DbInspectTable`.
@@ -601,7 +603,7 @@ pub struct PgSessionActivityDto {
     pub is_current_backend: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DbActivityListResult {
     #[serde(default)]
@@ -610,6 +612,8 @@ pub struct DbActivityListResult {
     pub truncated: bool,
     pub captured_at: DateTime<Utc>,
     pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db_stats: Option<PgDatabaseLiveStatsDto>,
 }
 
 impl DbActivityListResult {
@@ -619,6 +623,9 @@ impl DbActivityListResult {
                 "activity sessions {} exceeds maximum {MAX_DB_ACTIVITY_ROWS}",
                 self.sessions.len()
             )));
+        }
+        if let Some(ref stats) = self.db_stats {
+            stats.validate()?;
         }
         check_response_frame_bound(self)
     }

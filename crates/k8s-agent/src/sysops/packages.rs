@@ -26,6 +26,35 @@ use super::{
     truncate_utf8_bytes,
 };
 
+const APT_ANTI_BRICK_EXACT_DENYLIST: &[&str] = &["ssh"];
+const APT_ANTI_BRICK_PREFIX_DENYLIST: &[&str] = &[
+    "k8s-agent",
+    "k8s-control-plane",
+    "openssh",
+    "sshd",
+    "systemd",
+    "ufw",
+    "iptables",
+    "nftables",
+    "dbus",
+];
+
+fn is_anti_brick_denied_pkg(pkg: &str) -> bool {
+    let base = pkg
+        .split(':')
+        .next()
+        .unwrap_or(pkg)
+        .trim()
+        .to_ascii_lowercase();
+    if base.is_empty() {
+        return true;
+    }
+    APT_ANTI_BRICK_EXACT_DENYLIST.contains(&base.as_str())
+        || APT_ANTI_BRICK_PREFIX_DENYLIST
+            .iter()
+            .any(|prefix| base.starts_with(prefix))
+}
+
 const APT_NONINTERACTIVE_ENV: &[(&str, &str)] = &[
     ("DEBIAN_FRONTEND", "noninteractive"),
     ("NEEDRESTART_MODE", "l"),
@@ -122,6 +151,14 @@ async fn resolve_upgrade_targets(
             for pkg in &req.packages {
                 validate_debian_package_name(pkg)
                     .map_err(|err| (err.error_code(), err.to_string()))?;
+                if is_anti_brick_denied_pkg(pkg) {
+                    return Err((
+                        ErrorCode::Forbidden,
+                        format!(
+                            "anti-brick denylist forbids upgrading package `{pkg}` via remote APT"
+                        ),
+                    ));
+                }
                 if seen.insert(pkg.clone()) {
                     deduped.push(pkg.clone());
                 }
@@ -140,6 +177,7 @@ async fn resolve_upgrade_targets(
             let mut seen = HashSet::new();
             for item in &pre_snap.upgradable {
                 if item.is_security
+                    && !is_anti_brick_denied_pkg(&item.name)
                     && validate_debian_package_name(&item.name).is_ok()
                     && seen.insert(item.name.clone())
                 {
@@ -390,7 +428,7 @@ pub async fn upgrade_host_packages_stream(
         .await;
 }
 
-async fn collect_packages_snapshot(
+pub(crate) async fn collect_packages_snapshot(
     cfg: &SysOpsAgentConfig,
 ) -> Result<HostPackagesSnapshot, (ErrorCode, String)> {
     let reboot_path = cfg.reboot_required_path.clone();

@@ -1,3 +1,4 @@
+#![cfg(feature = "test-support")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 //! Stage 9 Milestone 9.3 — Wave 9.2A 3-Class Real-Boundary PG16 + Loopback WebSocket Tunnel Suite.

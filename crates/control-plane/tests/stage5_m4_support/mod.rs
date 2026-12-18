@@ -1161,7 +1161,7 @@ async fn k8s_patch_misc(
     body: Bytes,
 ) -> Response {
     let val: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
-    if !q.get("dryRun").is_some_and(|v| v == "All") {
+    if q.get("dryRun").is_none_or(|v| v != "All") {
         s.lock()
             .unwrap()
             .applied_misc

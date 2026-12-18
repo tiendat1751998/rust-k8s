@@ -64,7 +64,21 @@ fn base_agent_config(extra: &[(&str, &str)]) -> AgentConfig {
         ("AGENT_OS_PAGE_SIZE", "4096"),
     ];
     vars.extend_from_slice(extra);
-    AgentConfig::from_vars(vars).unwrap()
+    let tmp = std::env::temp_dir().join(format!("k8sagent-s3-cfg-{}", Uuid::new_v4()));
+    let mut owned: Vec<(&str, String)> = vars.into_iter().map(|(k, v)| (k, v.to_owned())).collect();
+    for (key, sub) in [
+        ("AGENT_STATE_DIR", "state"),
+        ("AGENT_COMPOSE_STACKS_DIR", "stacks"),
+        ("AGENT_DEPLOY_APPS_DIR", "apps"),
+        ("AGENT_DB_OPS_DUMP_DIR", "db-dumps"),
+        ("AGENT_MTLS_CERT_DIR", "certs"),
+        ("AGENT_ETCD_SNAPSHOT_SCRATCH_DIR", "etcd-scratch"),
+    ] {
+        if !extra.iter().any(|(k, _)| *k == key) {
+            owned.push((key, tmp.join(sub).to_string_lossy().into_owned()));
+        }
+    }
+    AgentConfig::from_vars(owned).unwrap()
 }
 
 fn base_proxy_req(api_server_url: &str, path_and_query: &str) -> K8sApiProxyRequest {

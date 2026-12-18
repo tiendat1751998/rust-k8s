@@ -1150,10 +1150,11 @@ async fn stage9_c1_deep_uptime_probes_headers_body_tls_and_sample_cap_pg16() {
                 let tls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let tls_addr = tls_listener.local_addr().unwrap();
                 let tls_shutdown = shutdown.child_token();
+                let tls_shutdown_task = tls_shutdown.clone();
                 let tls_task = tokio::spawn(async move {
                     loop {
                         tokio::select! {
-                            () = tls_shutdown.cancelled() => break,
+                            () = tls_shutdown_task.cancelled() => break,
                             Ok((stream, _)) = tls_listener.accept() => {
                                 let acc = acceptor.clone();
                                 tokio::spawn(async move {

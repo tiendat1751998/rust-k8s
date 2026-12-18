@@ -127,6 +127,19 @@ fn build_config(extra: &[(&str, String)]) -> AgentConfig {
         ("AGENT_AUTH_TOKEN".to_owned(), tok),
         ("AGENT_HOSTNAME".to_owned(), "edge-stage10-test".to_owned()),
     ];
+    let tmp = std::env::temp_dir().join(format!("k8sagent-s10-cfg-{}", Uuid::new_v4()));
+    for (key, sub) in [
+        ("AGENT_STATE_DIR", "state"),
+        ("AGENT_COMPOSE_STACKS_DIR", "stacks"),
+        ("AGENT_DEPLOY_APPS_DIR", "apps"),
+        ("AGENT_DB_OPS_DUMP_DIR", "db-dumps"),
+        ("AGENT_MTLS_CERT_DIR", "certs"),
+        ("AGENT_ETCD_SNAPSHOT_SCRATCH_DIR", "etcd-scratch"),
+    ] {
+        if !extra.iter().any(|(k, _)| *k == key) {
+            vars.push((key.to_owned(), tmp.join(sub).to_string_lossy().into_owned()));
+        }
+    }
     for (k, v) in extra {
         vars.push(((*k).to_owned(), v.clone()));
     }

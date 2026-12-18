@@ -10,7 +10,7 @@ import {
   listDbConnections,
   type DbConnectionDto,
 } from '@/api/dbOps';
-import { listHosts, type HostSummaryDto } from '@/api/hosts';
+import { listAllWorkspaceHosts, type HostSummaryDto } from '@/api/hosts';
 import { CAPABILITY, RESOURCE_KIND } from '@/api/iam';
 import {
   deletePgHaCluster,
@@ -286,7 +286,7 @@ async function loadAll(): Promise<void> {
   try {
     const [connsSettled, hostsSettled, policiesSettled, pgHaSettled] = await Promise.allSettled([
       canAccessConnections.value ? listDbConnections({ limit: 100 }, ctrl.signal) : Promise.resolve(null),
-      canReadHosts.value ? listHosts({ limit: 200 }, ctrl.signal) : Promise.resolve(null),
+      canReadHosts.value ? listAllWorkspaceHosts(ctrl.signal) : Promise.resolve(null),
       canReadBackups.value ? listBackupPolicies({ limit: 100 }, ctrl.signal) : Promise.resolve(null),
       canReadPgHa.value ? listPgHaClusters(ctrl.signal) : Promise.resolve(null),
     ]);

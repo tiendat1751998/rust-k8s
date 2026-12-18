@@ -6,7 +6,7 @@ import {
   TCP_SOCKET_STATE,
   type NetProbeKind,
 } from '@/api/hostDiagnostics';
-import { listHosts, type HostSummaryDto } from '@/api/hosts';
+import { listAllWorkspaceHosts, type HostSummaryDto } from '@/api/hosts';
 import { CAPABILITY } from '@/api/iam';
 import {
   DEFAULT_FLEET_NETWORKING_WINDOW_SECS,
@@ -358,7 +358,7 @@ async function loadOverview(): Promise<void> {
   try {
     const [ovSettled, hostsSettled] = await Promise.allSettled([
       getNetworkingOverview(windowSecs.value, ctrl.signal),
-      canReadHosts.value ? listHosts({ limit: 200 }, ctrl.signal) : Promise.resolve(null),
+      canReadHosts.value ? listAllWorkspaceHosts(ctrl.signal) : Promise.resolve(null),
     ]);
     if (myEpoch !== loadEpoch || ctrl.signal.aborted) return;
 

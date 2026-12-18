@@ -21,7 +21,7 @@ import {
   listGitTraceability,
   type GitTraceabilityRowDto,
 } from '@/api/gitHub';
-import { listHosts, type HostSummaryDto } from '@/api/hosts';
+import { listAllWorkspaceHosts, type HostSummaryDto } from '@/api/hosts';
 import { CAPABILITY } from '@/api/iam';
 import GitDeployAppsPanel from '@/components/automation/GitDeployAppsPanel.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
@@ -415,7 +415,7 @@ async function loadAll(): Promise<void> {
 
   try {
     const [hostsSettled, appsSettled, regSettled, traceSettled] = await Promise.allSettled([
-      canReadHosts.value ? listHosts({ limit: 200 }, ctrl.signal) : Promise.resolve(null),
+      canReadHosts.value ? listAllWorkspaceHosts(ctrl.signal) : Promise.resolve(null),
       canReadDeploy.value ? listDeployApps({ limit: 100 }, ctrl.signal) : Promise.resolve(null),
       canReadRegistrySources.value ? listRegistrySources(ctrl.signal) : Promise.resolve(null),
       canReadDeploy.value ? listGitTraceability({ limit: 50 }, ctrl.signal) : Promise.resolve(null),

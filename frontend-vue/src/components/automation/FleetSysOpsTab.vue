@@ -23,7 +23,7 @@ import {
   type FleetSystemdResponse,
   type SystemdAction,
 } from '@/api/cicd';
-import { listHosts, type HostSummaryDto } from '@/api/hosts';
+import { listAllWorkspaceHosts, type HostSummaryDto } from '@/api/hosts';
 import { CAPABILITY, RESOURCE_KIND } from '@/api/iam';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import EmptyState from '@/components/common/EmptyState.vue';
@@ -195,7 +195,7 @@ async function loadFallbackHosts(): Promise<void> {
   const ctrl = new AbortController();
   hostsCtrl = ctrl;
   try {
-    const res = await listHosts({ limit: 200 }, ctrl.signal);
+    const res = await listAllWorkspaceHosts(ctrl.signal);
     if (myEpoch !== epoch || ctrl.signal.aborted) return;
     fallbackHosts.value = res.data;
     if (selectedNodeIds.value.length === 0) selectAllOnline();

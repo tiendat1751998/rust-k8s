@@ -2,8 +2,8 @@
 import { computed, onUnmounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import {
+  listAllWorkspaceHosts,
   listClusters,
-  listHosts,
   type ClusterSummaryDto,
   type HostSummaryDto,
 } from '@/api/hosts';
@@ -214,7 +214,7 @@ async function loadOverview(): Promise<void> {
   try {
     const [ovSettled, hostsSettled, clustersSettled] = await Promise.allSettled([
       getSecOpsOverview(ctrl.signal),
-      canReadHosts.value ? listHosts({ limit: 200 }, ctrl.signal) : Promise.resolve(null),
+      canReadHosts.value ? listAllWorkspaceHosts(ctrl.signal) : Promise.resolve(null),
       canReadK8s.value ? listClusters(100, ctrl.signal) : Promise.resolve(null),
     ]);
     if (myEpoch !== loadEpoch || ctrl.signal.aborted) return;

@@ -38,6 +38,10 @@ export const MAX_JIT_LEASE_TTL_SECS = 86_400;
 export const MAX_WORKSPACE_MANAGED_LEASE_TTL_SECS = 365 * 86_400;
 export const DEFAULT_JIT_LEASE_TTL_SECS = 4 * 3_600;
 export const DEFAULT_MANAGED_LEASE_TTL_SECS = 30 * 86_400;
+export const HOSTS_PAGE_MAX_LIMIT = 100;
+const HOSTS_PAGE_MIN_LIMIT = 1;
+const DEFAULT_ALL_HOSTS_MAX_PAGES = 2;
+const MAX_ALL_HOSTS_PAGES = 5;
 
 export interface NodeDiscoveredCapabilities {
   k8s_control_plane?: boolean;
@@ -316,7 +320,13 @@ export async function listHosts(
 ): Promise<ApiEnvelope<HostSummaryDto[]>> {
   const params = new URLSearchParams();
   if (filter.cursor) params.set('cursor', filter.cursor);
-  if (filter.limit !== undefined) params.set('limit', String(filter.limit));
+  if (filter.limit !== undefined && Number.isFinite(filter.limit)) {
+    const clampedLimit = Math.min(
+      HOSTS_PAGE_MAX_LIMIT,
+      Math.max(HOSTS_PAGE_MIN_LIMIT, Math.trunc(filter.limit)),
+    );
+    params.set('limit', String(clampedLimit));
+  }
   if (filter.status) params.set('status', filter.status);
   if (filter.runtime_kind) params.set('runtime_kind', filter.runtime_kind);
   if (filter.cluster_id) params.set('cluster_id', filter.cluster_id);
@@ -326,6 +336,46 @@ export async function listHosts(
     `/api/v1/hosts${qs ? `?${qs}` : ''}`,
     { method: 'GET', signal },
   );
+}
+
+export async function listAllWorkspaceHosts(
+  signal?: AbortSignal,
+  maxPages = DEFAULT_ALL_HOSTS_MAX_PAGES,
+): Promise<ApiEnvelope<HostSummaryDto[]>> {
+  const clampedMaxPages = Number.isFinite(maxPages)
+    ? Math.min(MAX_ALL_HOSTS_PAGES, Math.max(1, Math.trunc(maxPages)))
+    : DEFAULT_ALL_HOSTS_MAX_PAGES;
+
+  if (signal?.aborted) {
+    return { data: [], meta: { request_id: '' } };
+  }
+
+  const combined: HostSummaryDto[] = [];
+  const seenIds = new Set<string>();
+  let cursor: string | undefined;
+  let finalMeta: ApiEnvelope<HostSummaryDto[]>['meta'] = { request_id: '' };
+
+  for (let page = 1; page <= clampedMaxPages; page += 1) {
+    if (signal?.aborted) break;
+    const res = await listHosts(
+      cursor ? { cursor, limit: HOSTS_PAGE_MAX_LIMIT } : { limit: HOSTS_PAGE_MAX_LIMIT },
+      signal,
+    );
+    finalMeta = res.meta;
+    for (const host of Array.isArray(res.data) ? res.data : []) {
+      if (!seenIds.has(host.id)) {
+        seenIds.add(host.id);
+        combined.push(host);
+      }
+    }
+    const nextCursor = res.meta?.next_cursor?.trim() ?? '';
+    if (!nextCursor || nextCursor === cursor || page >= clampedMaxPages || signal?.aborted) {
+      break;
+    }
+    cursor = nextCursor;
+  }
+
+  return { data: combined, meta: finalMeta };
 }
 
 export async function getHost(

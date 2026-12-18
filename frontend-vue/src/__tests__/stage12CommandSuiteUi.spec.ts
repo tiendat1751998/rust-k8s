@@ -27,7 +27,12 @@ import {
 } from '@/api/cicd';
 import { GOVERNANCE_MODE } from '@/api/governance';
 import { NET_PROBE_KIND, TCP_SOCKET_STATE } from '@/api/hostDiagnostics';
-import type { HostSummaryDto } from '@/api/hosts';
+import {
+  HOSTS_PAGE_MAX_LIMIT,
+  listAllWorkspaceHosts,
+  listHosts,
+  type HostSummaryDto,
+} from '@/api/hosts';
 import {
   CAPABILITY,
   GRANT_EFFECT,
@@ -51,6 +56,7 @@ import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
 import AppSidebar from '@/components/layout/AppSidebar.vue';
 import CommandPaletteModal from '@/components/layout/CommandPaletteModal.vue';
 import MobileBottomBar from '@/components/layout/MobileBottomBar.vue';
+import FleetSysOpsTab from '@/components/automation/FleetSysOpsTab.vue';
 import AutomationView from '@/views/AutomationView.vue';
 import BackupsView from '@/views/BackupsView.vue';
 import CicdCenterView from '@/views/CicdCenterView.vue';
@@ -64,6 +70,7 @@ import { useAuthStore, type WorkspaceRole } from '@/stores/authStore';
 const WS_ID = '12121212-aaaa-4bbb-8ccc-000000000001';
 const NODE_1 = '11111111-1111-4111-8111-111111111101';
 const NODE_2 = '11111111-1111-4111-8111-111111111102';
+const NODE_3 = '11111111-1111-4111-8111-111111111103';
 const CLUSTER_1 = '22222222-2222-4222-8222-222222222201';
 const PG_CONN_ID = '33333333-3333-4333-8333-333333333301';
 const REDIS_CONN_ID = '33333333-3333-4333-8333-333333333302';
@@ -1834,5 +1841,304 @@ describe('Stage 12 — Full DevSecOps & DevOps Command Suite UI (3-Class Real-Mo
     expect(k8sCardWithSysops.exists()).toBe(true);
     expect(k8sCardWithSysops.text()).toContain('Intrusion Radar');
     secSysopsWrap.unmount();
+  });
+
+  // =========================================================================
+  // 7. DEFECT-1 Regressions: HOSTS_PAGE_MAX_LIMIT Clamping, Cursor Pagination
+  //    (listAllWorkspaceHosts), & All 5 Stage 12 Views (Zero limit=200 Calls)
+  // =========================================================================
+
+  it('DEFECT-1 Regression (Class 1 & 2): listHosts clamps limit into 1..=100 and omits non-finite values', async () => {
+    seedSession({ id: ADMIN_ID, role: 'admin' });
+    expect(HOSTS_PAGE_MAX_LIMIT).toBe(100);
+
+    const requestedUrls: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      requestedUrls.push(String(input));
+      return jsonRes({ data: [], meta: { request_id: 'r-clamp', next_cursor: null, has_more: false } });
+    });
+
+    await listHosts({ limit: 200 });
+    await listHosts({ limit: 0 });
+    await listHosts({ limit: -15 });
+    await listHosts({ limit: 42.9 });
+    await listHosts({ limit: Number.NaN });
+    await listHosts({ limit: Number.POSITIVE_INFINITY });
+
+    expect(requestedUrls).toEqual([
+      '/api/v1/hosts?limit=100',
+      '/api/v1/hosts?limit=1',
+      '/api/v1/hosts?limit=1',
+      '/api/v1/hosts?limit=42',
+      '/api/v1/hosts',
+      '/api/v1/hosts',
+    ]);
+  });
+
+  it('DEFECT-1 Regression (Class 1 & 3): listAllWorkspaceHosts fetches 1 page when next_cursor is null, follows 2 cursor pages with ID dedup, clamps maxPages 1..=5, and honors AbortSignal', async () => {
+    seedSession({ id: ADMIN_ID, role: 'admin' });
+
+    // (a) Single-page fleet (next_cursor: null) -> exactly 1 HTTP request
+    const singleUrls: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      singleUrls.push(String(input));
+      return jsonRes({
+        data: [makeHost(NODE_1, 'k8smater')],
+        meta: { request_id: 'r-single', next_cursor: null, has_more: false },
+      });
+    });
+
+    const singleRes = await listAllWorkspaceHosts();
+    expect(singleUrls).toEqual(['/api/v1/hosts?limit=100']);
+    expect(singleRes.data.map((h) => h.id)).toEqual([NODE_1]);
+    expect(singleRes.meta.request_id).toBe('r-single');
+
+    // (b) Multi-page fleet -> follows next_cursor across 2 pages, deduplicates overlapping NODE_2, stops at default maxPages=2
+    const pagedUrls: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      pagedUrls.push(url);
+      const params = new URLSearchParams(url.split('?')[1] ?? '');
+      const cursor = params.get('cursor');
+      if (!cursor) {
+        return jsonRes({
+          data: [makeHost(NODE_1, 'k8smater'), makeHost(NODE_2, 'swarm-edge-02')],
+          meta: { request_id: 'r-p1', next_cursor: 'cur-page-2', has_more: true },
+        });
+      }
+      if (cursor === 'cur-page-2') {
+        return jsonRes({
+          data: [makeHost(NODE_2, 'swarm-edge-02'), makeHost(NODE_3, 'worker-node-03')],
+          meta: { request_id: 'r-p2', next_cursor: 'cur-page-3', has_more: true },
+        });
+      }
+      return jsonRes({
+        data: [],
+        meta: { request_id: 'r-p3', next_cursor: null, has_more: false },
+      });
+    });
+
+    const pagedRes = await listAllWorkspaceHosts();
+    expect(pagedUrls).toEqual([
+      '/api/v1/hosts?limit=100',
+      '/api/v1/hosts?cursor=cur-page-2&limit=100',
+    ]);
+    expect(pagedRes.data.map((h) => h.id)).toEqual([NODE_1, NODE_2, NODE_3]);
+    expect(pagedRes.meta.request_id).toBe('r-p2');
+    expect(pagedRes.meta.next_cursor).toBe('cur-page-3');
+
+    // (c) maxPages clamping: maxPages=99 clamps to 5 pages max; maxPages=0 clamps to 1 page
+    let pageCounter = 0;
+    const boundedUrls: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      boundedUrls.push(String(input));
+      pageCounter += 1;
+      return jsonRes({
+        data: [],
+        meta: { request_id: `r-b${pageCounter}`, next_cursor: `cur-${pageCounter + 1}`, has_more: true },
+      });
+    });
+
+    await listAllWorkspaceHosts(undefined, 99);
+    expect(boundedUrls).toHaveLength(5);
+
+    boundedUrls.length = 0;
+    pageCounter = 0;
+    await listAllWorkspaceHosts(undefined, 0);
+    expect(boundedUrls).toHaveLength(1);
+
+    // (d) AbortSignal short-circuiting: pre-aborted fires 0 fetches; aborted after page 1 skips page 2
+    const abortUrls: string[] = [];
+    const preAborted = new AbortController();
+    preAborted.abort();
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      abortUrls.push(String(input));
+      return jsonRes({ data: [makeHost(NODE_1, 'k8smater')], meta: { request_id: 'r-ab', next_cursor: 'cur-next' } });
+    });
+
+    const preAbortedRes = await listAllWorkspaceHosts(preAborted.signal);
+    expect(abortUrls).toEqual([]);
+    expect(preAbortedRes.data).toEqual([]);
+
+    const midAbort = new AbortController();
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      abortUrls.push(String(input));
+      midAbort.abort();
+      return jsonRes({
+        data: [makeHost(NODE_1, 'k8smater')],
+        meta: { request_id: 'r-mid', next_cursor: 'cur-should-not-follow', has_more: true },
+      });
+    });
+
+    const midAbortedRes = await listAllWorkspaceHosts(midAbort.signal);
+    expect(abortUrls).toEqual(['/api/v1/hosts?limit=100']);
+    expect(midAbortedRes.data.map((h) => h.id)).toEqual([NODE_1]);
+  });
+
+  it('DEFECT-1 Regression (Class 2 Adversarial Mount): all 5 Stage 12 views issue strictly limit=100 (0 limit=200) and /databases + Add DB Connection populates host selector', async () => {
+    seedSession({ id: ADMIN_ID, role: 'admin' });
+
+    const allHostListUrls: string[] = [];
+    const fleetHosts = [makeHost(NODE_1, 'k8smater'), makeHost(NODE_2, 'swarm-edge-02')];
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      const [pathname, rawQs = ''] = url.split('?');
+      if (pathname === '/api/v1/hosts') {
+        allHostListUrls.push(url);
+        const params = new URLSearchParams(rawQs);
+        const rawLimit = params.get('limit');
+        const parsedLimit = rawLimit === null ? 50 : Number(rawLimit);
+        if (!Number.isInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > 100) {
+          return jsonRes(
+            {
+              error: {
+                code: 'INVALID_INPUT',
+                message: 'limit must be between 1 and 100',
+                request_id: 'r-bad-limit',
+              },
+            },
+            400,
+          );
+        }
+        return jsonRes({
+          data: fleetHosts,
+          meta: { request_id: 'r-hosts-ok', next_cursor: null, has_more: false, limit: parsedLimit },
+        });
+      }
+      if (url.includes('/api/v1/secops/overview')) {
+        return jsonRes({ data: makeSecOpsOverview(), meta: { request_id: 'r-sec-ov' } });
+      }
+      if (url.includes('/api/v1/networking/overview')) {
+        return jsonRes({
+          data: {
+            window_secs: 900,
+            nodes: [],
+            total_vhosts: 0,
+            total_rps: 0,
+            avg_5xx_rate_pct: 0,
+            total_established_sockets: 0,
+            total_listening_sockets: 0,
+            warnings: [],
+            collected_at: '2026-12-18T10:00:00Z',
+          },
+          meta: { request_id: 'r-net-ov' },
+        });
+      }
+      if (url.includes('/nginx/traffic')) {
+        return jsonRes({
+          data: {
+            checked_at: '2026-12-18T10:00:00Z',
+            installed: true,
+            active: true,
+            window_secs: 900,
+            summary: {
+              total_requests: 0,
+              total_rps: 0,
+              error_rate_pct: 0,
+              server_error_rate_pct: 0,
+              total_bandwidth_bytes_sec: 0,
+              upstreams_total: 0,
+              upstreams_healthy: 0,
+              vhosts_total: 0,
+            },
+            vhosts: [],
+            default_unmatched: null,
+            lines_parsed: 0,
+            bytes_scanned: 0,
+            truncated: false,
+            upstreams_truncated: false,
+          },
+          meta: { request_id: 'r-nt' },
+        });
+      }
+      if (url.includes('/api/v1/db-ops/connections')) {
+        return jsonRes({ data: [makePgConn()], meta: { request_id: 'r-dbc' } });
+      }
+      if (url.includes('/api/v1/cicd/registries/sources')) {
+        return jsonRes({
+          data: { workspace_registries: [], node_local_sources: [] },
+          meta: { request_id: 'r-reg-src' },
+        });
+      }
+      if (url.includes('/api/v1/git-hub/traceability')) {
+        return jsonRes({ data: { items: [], next_cursor: null }, meta: { request_id: 'r-tr' } });
+      }
+      return jsonRes({ data: [], meta: { request_id: 'r-def' } });
+    });
+
+    // 1. SecurityCenterView
+    const secRouter = createAppRouter(createMemoryHistory());
+    await secRouter.push('/security');
+    await secRouter.isReady();
+    const secWrap = mount(SecurityCenterView, { global: { plugins: [secRouter, ui] } });
+    await flushPromises();
+    await nextTick();
+    expect(secWrap.text()).not.toContain('Host inventory could not be loaded');
+    secWrap.unmount();
+
+    // 2. NetworkingCenterView
+    const netRouter = createAppRouter(createMemoryHistory());
+    await netRouter.push('/networking');
+    await netRouter.isReady();
+    const netWrap = mount(NetworkingCenterView, { global: { plugins: [netRouter, ui] } });
+    await flushPromises();
+    await nextTick();
+    expect(netWrap.text()).not.toContain('Host inventory could not be loaded');
+    netWrap.unmount();
+
+    // 3. DatabasesCenterView (+ Add DB Connection modal host selector populated from returned hosts)
+    const dbRouter = createAppRouter(createMemoryHistory());
+    await dbRouter.push('/databases?tab=connections');
+    await dbRouter.isReady();
+    const dbWrap = mount(DatabasesCenterView, {
+      global: { plugins: [dbRouter, ui] },
+      attachTo: document.body,
+    });
+    await flushPromises();
+    await nextTick();
+    expect(dbWrap.text()).not.toContain('Host inventory could not be loaded');
+
+    const addDbBtn = dbWrap.find('[data-testid="add-db-conn-btn"]');
+    expect(addDbBtn.exists()).toBe(true);
+    await addDbBtn.trigger('click');
+    await flushPromises();
+    await nextTick();
+
+    const nodeSelect = document.body.querySelector<HTMLSelectElement>('[data-testid="db-conn-node-select"]');
+    expect(nodeSelect).not.toBeNull();
+    const optionValues = Array.from(nodeSelect?.options ?? []).map((opt) => opt.value);
+    const optionLabels = Array.from(nodeSelect?.options ?? []).map((opt) => opt.textContent?.trim() ?? '');
+    expect(optionValues).toContain(NODE_1);
+    expect(optionValues).toContain(NODE_2);
+    expect(optionLabels).toContain('k8smater (online)');
+    expect(optionLabels).toContain('swarm-edge-02 (online)');
+    dbWrap.unmount();
+
+    // 4. CicdCenterView
+    const cicdRouter = createAppRouter(createMemoryHistory());
+    await cicdRouter.push('/cicd');
+    await cicdRouter.isReady();
+    const cicdWrap = mount(CicdCenterView, { global: { plugins: [cicdRouter, ui] } });
+    await flushPromises();
+    await nextTick();
+    expect(cicdWrap.text()).not.toContain('Host inventory could not be loaded');
+    cicdWrap.unmount();
+
+    // 5. Standalone FleetSysOpsTab (no hosts prop -> triggers fallback host fetch)
+    const sysopsWrap = mount(FleetSysOpsTab, { global: { plugins: [ui] } });
+    await flushPromises();
+    await nextTick();
+    expect(sysopsWrap.find('[data-testid="fleet-node-chip-k8smater"]').exists()).toBe(true);
+    expect(sysopsWrap.find('[data-testid="fleet-node-chip-swarm-edge-02"]').exists()).toBe(true);
+    sysopsWrap.unmount();
+
+    // Strict wire contract assertions across all 5 Stage 12 callers
+    expect(allHostListUrls).toHaveLength(5);
+    expect(allHostListUrls.filter((u) => u.includes('limit=200'))).toEqual([]);
+    for (const url of allHostListUrls) {
+      const params = new URLSearchParams(url.split('?')[1] ?? '');
+      expect(params.get('limit')).toBe('100');
+    }
   });
 });
